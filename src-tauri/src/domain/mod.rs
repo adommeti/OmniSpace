@@ -1,0 +1,16 @@
+//! Core domain types shared by every service (ARCHITECTURE.md §4).
+//!
+//! This module has no dependency on Tauri, SQLite, or Windows APIs.
+
+mod aggregates;
+mod ids;
+mod records;
+mod scan;
+
+pub use aggregates::{AgeBucket, DirectoryStats, ExtensionStat, OwnerStat, ScanMetadata};
+pub use ids::{DuplicateRunId, NodeId, OperationId, ScanId};
+pub use records::{FileRecord, ObjectType, ScanErrorRecord};
+pub use scan::{
+    CancellationToken, PerformancePreset, ReparsePolicy, ScanOptions, ScanPhase, ScanProfile,
+    ScanProgress, ScanSource, ScanState, ScanTarget, TargetKind,
+};

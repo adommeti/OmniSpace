@@ -1,0 +1,457 @@
+import type {
+  AppError,
+  AppSettings,
+  LocationAccess,
+  LocationValidation,
+  SavedLocation,
+  SavedLocationPatch,
+  SaveLocationRequest,
+  StartScansRequest,
+  StartScansResponse,
+  TargetKind,
+  ValidateLocationRequest,
+} from "@/lib/tauri";
+import { AppErrorException, DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "@/lib/tauri";
+import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
+
+import type { OmniSpaceBackend } from "../types";
+import { MockScanEngine } from "./engine";
+import { MOCK_VOLUMES, createSeedLocations, createSeedScans } from "./seed";
+import { type KeyValueStorage, defaultStorage, readJson, writeJson } from "./storage";
+
+export interface MockBackendOptions {
+  /** Interval between simulated scan steps; `null` disables timers (tests call `tick()`). */
+  tickMs?: number | null;
+  /** Artificial IPC latency for realistic loading states. */
+  latencyMs?: number;
+  now?: () => Date;
+  storage?: KeyValueStorage;
+  /** Start with the demo scans/locations. */
+  seed?: boolean;
+}
+
+export interface MockBackend extends OmniSpaceBackend {
+  readonly kind: "mock";
+  /** Advance every active scan by `steps` simulated ticks (tests/dev tooling). */
+  tick(steps?: number): void;
+  /** Stop timers; safe to call repeatedly. */
+  dispose(): void;
+}
+
+const SETTINGS_KEY = "omnispace.mock.settings.v1";
+const LOCATIONS_KEY = "omnispace.mock.saved-locations.v1";
+
+function validationError(code: string, message: string, path?: string): AppError {
+  return { code, category: "validation", message, retryable: false, path };
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null;
+}
+
+function isSettings(v: unknown): v is AppSettings {
+  return isRecord(v) && v.version === 1 && isRecord(v.scanDefaults) && isRecord(v.performance);
+}
+
+function isLocationList(v: unknown): v is SavedLocation[] {
+  return Array.isArray(v) && v.every((l) => isRecord(l) && typeof l.locationId === "string");
+}
+
+function clampSettings(input: AppSettings): AppSettings {
+  const performance = { ...DEFAULT_APP_SETTINGS.performance };
+  for (const key of Object.keys(PERFORMANCE_LIMITS) as (keyof typeof PERFORMANCE_LIMITS)[]) {
+    const { min, max } = PERFORMANCE_LIMITS[key];
+    const raw = Number(input.performance[key]);
+    performance[key] = Number.isFinite(raw) ? Math.min(max, Math.max(min, Math.round(raw))) : min;
+  }
+  return {
+    version: 1,
+    scanDefaults: {
+      ...DEFAULT_APP_SETTINGS.scanDefaults,
+      ...input.scanDefaults,
+      exclusions: [...(input.scanDefaults.exclusions ?? [])],
+    },
+    performance,
+  };
+}
+
+/** Access rules for the mock network: deterministic by host/share name. */
+function probeNetwork(server: string, share: string): { access: LocationAccess; error?: AppError } {
+  const host = server.toLowerCase();
+  const path = `\\\\${server}\\${share}`;
+  if (host === "nas-old" || host.startsWith("offline") || host.endsWith(".invalid")) {
+    return {
+      access: "unavailable",
+      error: {
+        code: "TARGET_UNREACHABLE",
+        category: "network",
+        message: "The network path was not found.",
+        details: "The server did not respond to an SMB connection using your current identity.",
+        retryable: true,
+        path,
+        osCode: 53,
+      },
+    };
+  }
+  if (share.toLowerCase().includes("denied") || (host.startsWith("fs02") && share.endsWith("$"))) {
+    return {
+      access: "denied",
+      error: {
+        code: "ACCESS_DENIED",
+        category: "permission",
+        message: "Access is denied for your current Windows identity.",
+        details:
+          "OmniSpace never stores network credentials; connect to the share in Windows first.",
+        retryable: true,
+        path,
+        osCode: 5,
+      },
+    };
+  }
+  return { access: "available" };
+}
+
+export function createMockBackend(options: MockBackendOptions = {}): MockBackend {
+  const now = options.now ?? (() => new Date());
+  const tickMs = options.tickMs === undefined ? 600 : options.tickMs;
+  const latencyMs = options.latencyMs ?? 120;
+  const storage = options.storage ?? defaultStorage();
+  const seed = options.seed ?? true;
+
+  let settings: AppSettings = clampSettings(
+    readJson(storage, SETTINGS_KEY, isSettings) ?? DEFAULT_APP_SETTINGS,
+  );
+  let locations: SavedLocation[] =
+    readJson(storage, LOCATIONS_KEY, isLocationList) ?? (seed ? createSeedLocations() : []);
+
+  const engine = new MockScanEngine(
+    now,
+    () => settings.performance.globalScanConcurrency,
+    seed ? createSeedScans(now()) : [],
+  );
+
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let counter = 0;
+
+  const persistLocations = () => writeJson(storage, LOCATIONS_KEY, locations);
+
+  const delay = <T>(value: T): Promise<T> =>
+    latencyMs > 0
+      ? new Promise((resolve) => setTimeout(() => resolve(value), latencyMs))
+      : Promise.resolve(value);
+
+  const ensureTimer = () => {
+    if (tickMs === null || tickMs <= 0 || timer !== undefined) return;
+    timer = setInterval(() => {
+      engine.tick();
+      if (!engine.hasActiveScans() && timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+    }, tickMs);
+  };
+
+  // Keep saved-location freshness in step with scan completion.
+  engine.onEvent((event) => {
+    if (event.kind !== "state") return;
+    const done = event.scan.state === "completed" || event.scan.state === "completedWithErrors";
+    if (!done) return;
+    const idx = locations.findIndex(
+      (l) => l.displayPath.toLowerCase() === event.scan.displayPath.toLowerCase(),
+    );
+    const existing = locations[idx];
+    if (existing) {
+      locations[idx] = { ...existing, lastScannedAt: event.scan.completedAt, access: "available" };
+      persistLocations();
+    }
+  });
+
+  ensureTimer();
+
+  function classify(displayPath: string, syntaxKind: TargetKind): TargetKind {
+    if (syntaxKind !== "localVolume") return syntaxKind;
+    const volume = MOCK_VOLUMES.find((v) => v.rootPath === displayPath);
+    return volume?.kind === "mapped" ? "mappedDrive" : "localVolume";
+  }
+
+  function validate(path: string): LocationValidation {
+    const parsed = parseWindowsPath(path);
+    if (!parsed.ok) {
+      throw new AppErrorException(validationError(`PATH_${parsed.code}`, parsed.message, path));
+    }
+    const { value } = parsed;
+    const checkedAt = now().toISOString();
+    if (value.targetKind === "uncPath") {
+      const probe = probeNetwork(value.server ?? "", value.share ?? "");
+      return {
+        displayPath: value.displayPath,
+        targetKind: "uncPath",
+        access: probe.access,
+        filesystem: probe.access === "available" ? "NTFS (SMB)" : undefined,
+        capacityBytes: probe.access === "available" ? 40_000_000_000_000 : null,
+        freeBytes: probe.access === "available" ? 6_200_000_000_000 : null,
+        checkedAt,
+        warnings: value.warnings,
+        error: probe.error,
+      };
+    }
+    const volume = MOCK_VOLUMES.find((v) => v.driveLetter === value.driveLetter);
+    const targetKind = classify(`${value.driveLetter}:\\`, "localVolume");
+    if (!volume) {
+      return {
+        displayPath: value.displayPath,
+        targetKind: value.targetKind,
+        access: "unavailable",
+        capacityBytes: null,
+        freeBytes: null,
+        checkedAt,
+        warnings: [],
+        error: {
+          code: "DRIVE_NOT_FOUND",
+          category: "filesystem",
+          message: `There is no drive ${value.driveLetter}: on this computer.`,
+          retryable: false,
+          path: value.displayPath,
+          osCode: 3,
+        },
+      };
+    }
+    if (!volume.ready) {
+      return {
+        displayPath: value.displayPath,
+        targetKind: value.targetKind === "localVolume" ? targetKind : value.targetKind,
+        access: "unavailable",
+        capacityBytes: null,
+        freeBytes: null,
+        checkedAt,
+        warnings: [],
+        error: {
+          code: volume.kind === "mapped" ? "MAPPED_DRIVE_DISCONNECTED" : "DEVICE_NOT_READY",
+          category: volume.kind === "mapped" ? "network" : "filesystem",
+          message:
+            volume.kind === "mapped"
+              ? `Mapped drive ${volume.driveLetter}: (${volume.remotePath}) is disconnected.`
+              : `Drive ${volume.driveLetter}: has no media inserted.`,
+          retryable: true,
+          path: value.displayPath,
+          osCode: volume.kind === "mapped" ? 53 : 21,
+        },
+      };
+    }
+    return {
+      displayPath: value.displayPath,
+      targetKind: value.targetKind === "localVolume" ? targetKind : value.targetKind,
+      access: "available",
+      filesystem: volume.filesystem,
+      capacityBytes: volume.capacityBytes,
+      freeBytes: volume.freeBytes,
+      checkedAt,
+      warnings: [],
+    };
+  }
+
+  function upsertLocation(request: SaveLocationRequest): SavedLocation {
+    const key = request.displayPath.toLowerCase();
+    const idx = locations.findIndex((l) => l.displayPath.toLowerCase() === key);
+    const existing = locations[idx];
+    const next: SavedLocation = {
+      locationId: existing?.locationId ?? `loc-${hash(request.displayPath)}`,
+      displayName: request.displayName.trim() || request.displayPath,
+      displayPath: request.displayPath,
+      targetKind: request.targetKind,
+      pinned: request.pinned ?? existing?.pinned ?? false,
+      defaultProfile:
+        request.defaultProfile ?? existing?.defaultProfile ?? settings.scanDefaults.profile,
+      defaultExclusions: request.defaultExclusions ?? existing?.defaultExclusions ?? [],
+      lastScannedAt: existing?.lastScannedAt,
+      access: existing?.access ?? "unknown",
+    };
+    if (existing) locations[idx] = next;
+    else locations = [...locations, next];
+    persistLocations();
+    return { ...next };
+  }
+
+  const backend: MockBackend = {
+    kind: "mock",
+
+    listVolumes: () => delay(MOCK_VOLUMES.map((v) => ({ ...v }))),
+
+    validateLocation: async (request: ValidateLocationRequest) => delay(validate(request.path)),
+
+    listSavedLocations: () => delay(locations.map((l) => ({ ...l }))),
+
+    saveLocation: async (request) => delay(upsertLocation(request)),
+
+    updateSavedLocation: (locationId, patch: SavedLocationPatch) => {
+      const idx = locations.findIndex((l) => l.locationId === locationId);
+      const existing = locations[idx];
+      if (!existing) {
+        return Promise.reject(
+          new AppErrorException(
+            validationError("LOCATION_NOT_FOUND", "That saved location no longer exists."),
+          ),
+        );
+      }
+      const next = { ...existing, ...patch };
+      locations[idx] = next;
+      persistLocations();
+      return delay({ ...next });
+    },
+
+    removeSavedLocation: (locationId) => {
+      locations = locations.filter((l) => l.locationId !== locationId);
+      persistLocations();
+      return delay(undefined);
+    },
+
+    listScans: () => delay(engine.list()),
+
+    getScan: (scanId) => {
+      const scan = engine.get(scanId);
+      if (!scan) {
+        return Promise.reject(
+          new AppErrorException(validationError("SCAN_NOT_FOUND", "That scan does not exist.")),
+        );
+      }
+      return delay(scan);
+    },
+
+    startScans: async (request: StartScansRequest) => {
+      const response: StartScansResponse = { started: [], rejected: [] };
+      const invalidExclusion = request.options.exclusions
+        .map((e) => validateExclusion(e))
+        .find((e): e is string => e !== null);
+      if (invalidExclusion) {
+        return Promise.reject(
+          new AppErrorException(validationError("INVALID_EXCLUSION", invalidExclusion)),
+        );
+      }
+      if (request.targets.length === 0) {
+        return Promise.reject(
+          new AppErrorException(
+            validationError("NO_TARGETS", "Choose at least one location to scan."),
+          ),
+        );
+      }
+      const seenPaths = new Set<string>();
+      for (const target of request.targets) {
+        let validation: LocationValidation;
+        try {
+          validation = validate(target.displayPath);
+        } catch (raw) {
+          const error =
+            raw instanceof AppErrorException
+              ? raw.error
+              : validationError("PATH_INVALID", "That path is not valid.", target.displayPath);
+          response.rejected.push({ displayPath: target.displayPath, error });
+          continue;
+        }
+        const displayPath = validation.displayPath;
+        const key = displayPath.toLowerCase();
+        if (seenPaths.has(key)) {
+          response.rejected.push({
+            displayPath,
+            error: validationError(
+              "DUPLICATE_TARGET",
+              "This location is listed twice.",
+              displayPath,
+            ),
+          });
+          continue;
+        }
+        seenPaths.add(key);
+        if (validation.access === "unavailable" && validation.error) {
+          response.rejected.push({ displayPath, error: validation.error });
+          continue;
+        }
+        if (engine.isPathActive(displayPath)) {
+          response.rejected.push({
+            displayPath,
+            error: {
+              code: "SCAN_ALREADY_RUNNING",
+              category: "validation",
+              message: "A scan of this location is already running.",
+              retryable: false,
+              path: displayPath,
+            },
+          });
+          continue;
+        }
+        counter += 1;
+        const scanId = `scan-${now().getTime().toString(36)}-${counter}`;
+        const displayName =
+          target.displayName?.trim() || defaultDisplayName(displayPath, validation.targetKind);
+        engine.start({
+          scanId,
+          displayName,
+          displayPath,
+          targetKind: validation.targetKind,
+          options: request.options,
+          estimatedObjects: engine.knownObjectCount(displayPath),
+          failure: validation.access === "denied" ? validation.error : undefined,
+        });
+        if (target.saveLocation) {
+          upsertLocation({
+            displayPath,
+            targetKind: validation.targetKind,
+            displayName,
+            defaultProfile: request.options.profile,
+            defaultExclusions: request.options.exclusions,
+          });
+        }
+        response.started.push({ scanId, displayPath });
+      }
+      ensureTimer();
+      return delay(response);
+    },
+
+    cancelScan: (scanId) => {
+      if (!engine.cancel(scanId)) {
+        return Promise.reject(
+          new AppErrorException(
+            validationError("SCAN_NOT_ACTIVE", "That scan is not running any more.", undefined),
+          ),
+        );
+      }
+      return delay(undefined);
+    },
+
+    onScanEvent: (listener) => engine.onEvent(listener),
+
+    getAppSettings: () => delay(structuredClone(settings)),
+
+    updateAppSettings: (next) => {
+      settings = clampSettings(next);
+      writeJson(storage, SETTINGS_KEY, settings);
+      return delay(structuredClone(settings));
+    },
+
+    tick(steps = 1) {
+      for (let i = 0; i < steps; i++) engine.tick();
+    },
+
+    dispose() {
+      if (timer !== undefined) clearInterval(timer);
+      timer = undefined;
+    },
+  };
+  return backend;
+}
+
+function defaultDisplayName(displayPath: string, kind: TargetKind): string {
+  if (kind === "uncPath") {
+    const parts = displayPath.replace(/^\\\\/, "").split("\\");
+    return `${parts[0] ?? ""} ${parts.slice(1).join("\\")}`.trim();
+  }
+  const volume = MOCK_VOLUMES.find((v) => v.rootPath === displayPath);
+  if (volume)
+    return `${volume.driveLetter}: ${volume.label || (volume.kind === "mapped" ? "Mapped drive" : "Volume")}`;
+  return displayPath;
+}
+
+function hash(input: string): string {
+  let h = 5381;
+  for (let i = 0; i < input.length; i++) h = (h * 33) ^ input.charCodeAt(i);
+  return (h >>> 0).toString(36);
+}

@@ -1,0 +1,411 @@
+# OmniSpace AI — Responsive UX/UI Specification
+
+## 1. UX objective
+
+OmniSpace should feel like a modern 2026 administration tool rather than a legacy filesystem utility:
+
+- fast;
+- quiet;
+- data dense;
+- legible;
+- discoverable;
+- keyboard friendly;
+- trustworthy around destructive actions.
+
+The design should avoid both extremes:
+
+- not a consumer "storage cleaner" full of oversized cards;
+- not a 2005-era grid application.
+
+## 2. Information architecture
+
+Primary navigation:
+
+1. **Home**
+2. **Scans**
+3. **Analyze**
+4. **Duplicates**
+5. **Operations**
+6. **AI Analyst**
+7. **Settings**
+
+Contextual navigation inside a scan:
+
+- Overview;
+- Explorer;
+- Files;
+- Extensions;
+- Age;
+- Owners;
+- Errors.
+
+## 3. Application shell
+
+### Large desktop >= 1600px
+
+- 64–72px icon/navigation rail or 220px expanded sidebar.
+- main workspace.
+- optional right AI panel 360–440px.
+- explorer pages may contain left directory tree 280–340px.
+
+### Standard desktop 1200–1599px
+
+- collapsible navigation.
+- directory tree may collapse.
+- AI is a slide-over panel.
+
+### Narrow desktop 1024–1199px
+
+- navigation becomes icon rail/drawer.
+- directory tree becomes drawer.
+- data table keeps minimum usable column widths and horizontal scroll.
+- charts stack vertically.
+- command bar prioritizes primary actions; overflow menu contains secondary actions.
+
+Never target mobile touch layout as a V1 requirement.
+
+## 4. Home screen
+
+Header:
+
+- product name;
+- theme toggle;
+- settings;
+- diagnostics/help.
+
+Hero is compact, not marketing-heavy.
+
+Primary actions:
+
+- **Add location**
+- **Import scan**
+
+Sections:
+
+- Active scans;
+- Recent scans;
+- Saved locations.
+
+Active scan card:
+
+- target/friendly name;
+- state;
+- phase progress;
+- files/folders;
+- logical + allocated bytes;
+- error count;
+- cancel/pause action;
+- open.
+
+## 5. Add Location experience
+
+Dialog/wizard should require no more than two screens.
+
+Screen 1:
+
+- detected local drives as compact cards;
+- removable drives;
+- mapped drives;
+- "UNC path" input;
+- multi-select.
+
+UNC input:
+
+- validates syntax immediately;
+- connection test on explicit action or debounce;
+- does not ask for/store credentials;
+- shows access state.
+
+Screen 2:
+
+- scan profile;
+- owner toggle;
+- follow-reparse policy;
+- exclusions;
+- performance preset;
+- Start Scan.
+
+Advanced settings collapse by default.
+
+## 6. Scan workspace
+
+Top:
+
+- breadcrumb;
+- scan state;
+- logical/allocated toggle;
+- filter button;
+- export;
+- operations overflow;
+- AI Analyst button.
+
+Left:
+
+- lazy tree;
+- search tree;
+- size bars;
+- error/reparse badges.
+
+Main overview:
+
+- summary cards;
+- treemap;
+- extension breakdown;
+- age chart;
+- owner chart;
+- top files.
+
+Charts are selection controls: clicking filters/drills the file table.
+
+## 7. Files table
+
+Use a professional data-grid interaction model.
+
+Default columns:
+
+- checkbox;
+- name;
+- logical size;
+- allocated;
+- modified;
+- owner;
+- extension;
+- path.
+
+Optional:
+
+- created;
+- attributes;
+- identity/link info;
+- duplicate group;
+- error.
+
+Rules:
+
+- database-backed sorting/filtering;
+- sticky header;
+- row virtualization/pagination;
+- keyboard selection;
+- shift multi-select where practical;
+- path tooltip/copy action;
+- column chooser;
+- density setting.
+
+Batch command bar appears when selection exists:
+
+- Copy;
+- Move;
+- Rename (single item);
+- Archive;
+- Delete menu.
+
+## 8. Treemap
+
+- use selected scope;
+- color by top-level child or extension mode;
+- size by selected logical/allocated mode;
+- aggregate tiny nodes into "Other";
+- breadcrumb drill navigation;
+- tooltips include both logical and allocated size.
+
+Do not render hundreds of unreadable labels.
+
+## 9. Analyze views
+
+### Age
+
+- bucket bar chart;
+- custom "older than" threshold;
+- stale total callout;
+- owner breakdown for selected bucket;
+- file drill-through.
+
+### Owners
+
+- top owners table;
+- allocated/logical toggle;
+- stale percentage;
+- owner search;
+- unresolved SID grouping.
+
+### Extensions
+
+- top extensions;
+- capacity;
+- file count;
+- average file size;
+- drill-through.
+
+## 10. Duplicate workspace
+
+Top:
+
+- root-scope picker;
+- status/progress;
+- Start/Cancel analysis;
+- hashing performance preset.
+
+Summary:
+
+- confirmed duplicate groups;
+- duplicate files;
+- potential redundant bytes;
+- bytes read during verification.
+
+Group:
+
+- hash;
+- size;
+- members;
+- owners;
+- modified times;
+- path comparison.
+
+No default "delete duplicates" one-click action.
+
+## 11. AI Analyst
+
+Can be:
+
+- global nav workspace;
+- context side panel attached to current scan/folder.
+
+Panel header:
+
+- provider/model;
+- current scan;
+- current scope;
+- privacy indicator.
+
+Starter questions:
+
+- "What is consuming the most allocated space here?"
+- "Which owners have the most data older than one year?"
+- "Summarize the duplicate profile."
+- "Show the largest stale files."
+
+Answer behavior:
+
+- show tool/query chips such as "Owner analysis · 365d";
+- display scan timestamp and scope;
+- support links that navigate to the related folder/filter;
+- AI never renders destructive action buttons in V1.
+
+## 12. Operations UX
+
+### Preview drawer/modal
+
+Show:
+
+- operation type;
+- source count;
+- total bytes;
+- destination;
+- changed/missing items;
+- collisions;
+- recoverability.
+
+Danger hierarchy:
+
+- Copy: neutral.
+- Move/Rename/Archive: caution only when overwrite risk.
+- Recycle: warning.
+- SMB Quarantine: warning + destination.
+- Permanent Delete: destructive red treatment + typed or explicit confirm for high-risk batches.
+
+Never style Quarantine/Recycle and Permanent Delete identically.
+
+## 13. Import/export UX
+
+Import:
+
+- drag/drop `.omniscan`;
+- browse;
+- validate state;
+- package version;
+- source scan metadata;
+- import progress;
+- offline snapshot badge.
+
+Export:
+
+- Full scan snapshot `.omniscan`;
+- Current view CSV;
+- Analysis workbook XLSX.
+
+Explain that scan snapshots contain metadata, paths, filenames, owners, and hashes but no file contents.
+
+## 14. Empty/loading/error states
+
+Every main feature must implement:
+
+- empty;
+- loading/skeleton;
+- partial;
+- error;
+- permission denied;
+- offline network;
+- cancelled;
+- no results.
+
+Avoid generic "Something went wrong" when actionable details exist.
+
+## 15. Visual design system
+
+Use CSS variables/design tokens:
+
+- background/surface/elevated;
+- text primary/muted;
+- border;
+- accent;
+- success/warning/destructive/info;
+- chart categorical tokens;
+- focus ring.
+
+Prefer:
+
+- 4/8px spacing rhythm;
+- 8–12px panel radii;
+- subtle shadows;
+- 13–14px dense data text;
+- 16px normal body;
+- 20–28px screen headings.
+
+Animation:
+
+- 120–220ms;
+- opacity/transform;
+- respect reduced motion;
+- no decorative scan animations that waste CPU.
+
+## 16. Accessibility acceptance
+
+- Tab through full Add Location flow.
+- Expand tree by keyboard.
+- Operate table selection without mouse.
+- Announce scan state/progress changes without excessive screen-reader chatter.
+- Icon buttons have accessible names.
+- 200% zoom remains usable.
+- status never communicated by color alone.
+
+## 17. Responsive test matrix
+
+At minimum test:
+
+- 1024×768 @ 100%;
+- 1366×768 @ 100%;
+- 1440×900 @ 100%;
+- 1920×1080 @ 100/125%;
+- 2560×1440 @ 125/150%;
+- 3840×2160 @ 150/200%.
+
+Key flows:
+
+- add location;
+- active scan;
+- explorer;
+- table filtering;
+- duplicate group;
+- AI drawer;
+- operation preview;
+- import/export.

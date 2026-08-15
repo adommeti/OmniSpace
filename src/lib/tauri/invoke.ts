@@ -1,0 +1,60 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+
+import { AppErrorException, RUNTIME_UNAVAILABLE, toAppError } from "./errors";
+
+/**
+ * Names of every Tauri command the frontend may call. Adding a command means
+ * adding it here AND to `src-tauri/src/commands/mod.rs`.
+ */
+export const COMMANDS = {
+  getAppInfo: "get_app_info",
+  // Locations (Phase 02 contract; Rust handlers land with the Windows scanner).
+  listVolumes: "list_volumes",
+  validateLocation: "validate_location",
+  listSavedLocations: "list_saved_locations",
+  saveLocation: "save_location",
+  updateSavedLocation: "update_saved_location",
+  removeSavedLocation: "remove_saved_location",
+  // Scans
+  listScans: "list_scans",
+  getScan: "get_scan",
+  startScans: "start_scans",
+  cancelScan: "cancel_scan",
+  // Query service (Phase 03)
+  getScopeSummary: "get_scope_summary",
+  listChildren: "list_children",
+  getLargestFiles: "get_largest_files",
+  searchNodes: "search_nodes",
+  getExtensionBreakdown: "get_extension_breakdown",
+  getAgeBreakdown: "get_age_breakdown",
+  getOwnerBreakdown: "get_owner_breakdown",
+  getScanErrors: "get_scan_errors",
+  // Non-secret settings
+  getAppSettings: "get_app_settings",
+  updateAppSettings: "update_app_settings",
+} as const;
+
+export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
+
+export function isBackendAvailable(): boolean {
+  return isTauri();
+}
+
+/**
+ * Single choke point for IPC. Feature code must never import `@tauri-apps/api`
+ * directly (enforced by ESLint); it calls typed functions in `./commands/*`
+ * which delegate here.
+ */
+export async function invokeCommand<TResult, TArgs extends Record<string, unknown> | undefined>(
+  command: CommandName,
+  args?: TArgs,
+): Promise<TResult> {
+  if (!isBackendAvailable()) {
+    throw new AppErrorException(RUNTIME_UNAVAILABLE);
+  }
+  try {
+    return await invoke<TResult>(command, args);
+  } catch (raw) {
+    throw new AppErrorException(toAppError(raw));
+  }
+}

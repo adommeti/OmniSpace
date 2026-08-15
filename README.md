@@ -1,0 +1,119 @@
+# OmniSpace AI
+
+Open-source Windows storage analysis for power users and infrastructure
+administrators. Tauri 2 desktop app: React + TypeScript frontend, Rust core,
+one SQLite database per scan, read-only AI analyst.
+
+Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
+`SECURITY_AND_PRIVACY.md`, `TEST_STRATEGY.md`. Decisions: `docs/adr/`.
+
+## Status
+
+Phases 00–03 done: shell and design system, add-location wizard against a
+simulated backend, and the Rust data foundation (catalog + per-scan SQLite,
+batch writer, query service, typed query commands). Windows enumeration,
+duplicates, file operations, import/export and AI arrive in later phases. The
+production filesystem scanner is Windows-only; macOS/Linux builds use mock and
+fixture scanners for development and tests.
+
+## Prerequisites
+
+- Node.js ≥ 22 and pnpm 9 (`corepack enable`)
+- Rust stable (≥ 1.85) via rustup
+- Tauri 2 platform prerequisites: https://tauri.app/start/prerequisites/
+  - Windows: Microsoft C++ Build Tools + WebView2 (preinstalled on Win 10/11)
+  - macOS: Xcode command line tools
+  - Linux: `libwebkit2gtk-4.1-dev` and friends (see CI workflow)
+
+## Local development
+
+```sh
+pnpm install
+pnpm tauri dev          # desktop app with hot reload
+pnpm dev                # frontend only in a browser (backend shows "not connected")
+```
+
+## Checks
+
+```sh
+pnpm lint
+pnpm typecheck
+pnpm test               # vitest (jsdom, Testing Library)
+pnpm format:check
+pnpm build              # frontend production build
+
+pnpm rust:fmt           # cargo fmt --check
+pnpm rust:clippy        # cargo clippy -D warnings
+pnpm rust:test          # cargo test
+
+pnpm check              # all of the above
+```
+
+Query benchmark on a generated 2,000,001-row scan database (built once into
+`src-tauri/target/fixtures/`, ~600 MiB, git-ignored; pass a file count to
+shrink it):
+
+```sh
+cd src-tauri && cargo run --release --example query_bench            # 2M rows
+cd src-tauri && cargo run --release --example query_bench -- 100000  # ~104k rows
+```
+
+It prints write throughput, per-query medians and `EXPLAIN QUERY PLAN` for the
+statement shapes; index decisions are recorded in `docs/adr/ADR-003`.
+
+Build the desktop binary without an installer: `pnpm tauri build --no-bundle`.
+Installer (MSI/NSIS) generation is only authoritative from Windows CI.
+
+## UI development notes
+
+- Routes are hash-based (`#/home`, `#/scans`, …). In dev builds a **Design system**
+  route (`#/design`) catalogues shared components and every mock scan state; it
+  stands in for Storybook, which the repo does not use.
+- Shortcuts: `Ctrl/Cmd+B` toggles the navigation rail, `Ctrl/Cmd+J` toggles the AI panel.
+- Breakpoints (UX_SPEC §3): rail is icon-only below 1280px; the AI panel docks
+  inline at ≥1600px and is a slide-over below. Test layouts at 1024×768 first.
+- Scan detail lives at `#/scans/<scanId>` and can be opened while a scan runs.
+
+## Backend selection (mock vs Rust)
+
+Features talk to one typed interface, `OmniSpaceBackend` (`src/lib/backend`).
+Two implementations exist:
+
+- `createTauriBackend()` maps every method onto a Tauri command / event
+  (`src/lib/tauri/commands/*`). The Rust handlers land with the Windows scanner.
+- `createMockBackend()` simulates volumes, path probing, saved locations,
+  settings and concurrent scans in-process. It is the default everywhere until
+  the Rust commands exist, so `pnpm dev`, `pnpm tauri dev` and tests all show
+  the same behaviour on macOS/Linux/Windows.
+
+Set `VITE_OMNISPACE_BACKEND=tauri` to opt into the real IPC early. The mock
+persists only non-secret data (saved locations, scan defaults, worker budgets)
+under `omnispace.mock.*` keys in `localStorage`; it never stores credentials.
+Mock rules worth knowing: `\\nas-old\…`/`\\offline*` are unreachable,
+`\\fs02…\home$` and any share containing `denied` are access-denied,
+`Y:` is a disconnected mapped drive and `F:` has no media.
+
+## Repository layout
+
+```
+src/                 React frontend
+  app/               shell, providers, routing
+  components/ui/     shadcn/ui-compatible primitives
+  features/*/        feature-owned components, hooks, query keys, tests
+  lib/tauri/         the ONLY place that talks to the Tauri runtime (DTOs, commands, events)
+  lib/backend/       OmniSpaceBackend interface + Tauri and mock implementations
+  lib/validation/    pure validators (Windows path syntax, exclusions)
+src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
+  src/db/            catalog.db + per-scan SQLite: migrations, ScanWriter, codec
+  src/query/         QueryService trait + SQLite implementation (sole read path)
+  src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
+  src/commands/      thin Tauri commands (app info, query)
+  examples/          query_bench (2M-row fixture + timings + query plans)
+  tests/             database integration tests
+docs/adr/            architecture decision records
+.github/workflows/   CI: ubuntu/macOS checks + Windows build job
+```
+
+Frontend code must call the backend through typed wrappers in `src/lib/tauri`
+(enforced by ESLint). Tauri commands are thin; business logic lives in Rust
+service modules.

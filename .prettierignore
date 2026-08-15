@@ -1,0 +1,14 @@
+dist
+coverage
+node_modules
+pnpm-lock.yaml
+src-tauri/target
+src-tauri/gen
+# Product/spec documents are owned by product; do not reformat.
+CLAUDE.md
+PRD.md
+ARCHITECTURE.md
+UX_SPEC.md
+SECURITY_AND_PRIVACY.md
+TEST_STRATEGY.md
+.claude/

@@ -1,0 +1,876 @@
+//! `QueryService` over per-scan SQLite databases.
+//!
+//! One cached read-only connection per scan (WAL lets it read while the scan's
+//! writer commits). Every statement is parameterised and every list is bounded.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, Row};
+
+use crate::db::{AppDirs, ScanDb};
+use crate::domain::{
+    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, NodeId, ObjectType, OwnerStat, ScanId,
+    ScanMetadata,
+};
+use crate::error::{AppError, AppResult};
+
+use super::{
+    AgeBreakdown, AgeBreakdownRequest, Breakdown, NodeEntry, NodeFilter, NodeSortKey,
+    OwnerBreakdownRequest, Page, PageRequest, QueryService, ScanErrorEntry, ScopeSummary,
+    SearchRequest, SearchResult, SearchTotals, SortDirection, SortSpec,
+    DEFAULT_AGE_THRESHOLDS_DAYS, MAX_BREAKDOWN_LIMIT,
+};
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Resolves a scan id to its database file. `AppDirs` is the production
+/// locator; tests point at temp files.
+pub trait ScanDbLocator: Send + Sync {
+    fn locate(&self, scan_id: &ScanId) -> AppResult<PathBuf>;
+}
+
+impl ScanDbLocator for AppDirs {
+    fn locate(&self, scan_id: &ScanId) -> AppResult<PathBuf> {
+        self.scan_db(scan_id)
+    }
+}
+
+pub struct SqliteQueryService {
+    locator: Box<dyn ScanDbLocator>,
+    connections: Mutex<HashMap<ScanId, Arc<Mutex<ScanDb>>>>,
+}
+
+impl SqliteQueryService {
+    pub fn new(locator: impl ScanDbLocator + 'static) -> Self {
+        Self {
+            locator: Box::new(locator),
+            connections: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Drop the cached connection (call before deleting a scan database).
+    pub fn evict(&self, scan_id: &ScanId) {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(scan_id);
+    }
+
+    fn db(&self, scan_id: &ScanId) -> AppResult<Arc<Mutex<ScanDb>>> {
+        let mut map = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(db) = map.get(scan_id) {
+            return Ok(Arc::clone(db));
+        }
+        let path = self.locator.locate(scan_id)?;
+        let db = Arc::new(Mutex::new(ScanDb::open_read_only(&path)?));
+        map.insert(scan_id.clone(), Arc::clone(&db));
+        Ok(db)
+    }
+
+    /// Run `f` against the scan's connection with fresh metadata.
+    fn with_db<T>(
+        &self,
+        scan_id: &ScanId,
+        f: impl FnOnce(&Connection, &ScanMetadata) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let db = self.db(scan_id)?;
+        let guard = db.lock().unwrap_or_else(PoisonError::into_inner);
+        let meta = guard.metadata()?;
+        f(guard.connection(), &meta)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SQL building blocks
+// ---------------------------------------------------------------------------
+
+/// Columns for a node row (aliases `n` = nodes, `s` = directory_stats).
+const NODE_COLUMNS: &str =
+    "n.id, n.parent_id, n.depth, n.name, n.display_path, n.extension, n.object_type,
+    n.logical_size, n.allocated_size, n.created_at, n.modified_at, n.attributes,
+    n.reparse_tag, n.owner_sid, n.file_identity, n.hard_link_count,
+    s.file_count, s.folder_count, s.logical_bytes, s.allocated_bytes_known,
+    s.allocated_unknown_count, s.error_count, s.newest_modified_at,
+    (SELECT COUNT(*) FROM scan_errors e WHERE e.node_id = n.id)";
+
+const NODE_FROM: &str = "FROM nodes n LEFT JOIN directory_stats s ON s.node_id = n.id";
+
+/// Recursive CTE enumerating a directory subtree (directories only; files are
+/// then matched through `parent_id IN sub`). Binds one parameter.
+///
+/// The unary `+` on `object_type` stops the planner from walking the
+/// `(object_type, depth)` index for every recursion step — measured at 82 s vs
+/// 0.4 s on the 2M-row fixture before `ANALYZE` statistics exist (ADR-003).
+const SUBTREE_CTE: &str = "WITH RECURSIVE sub(id) AS (
+    SELECT ? UNION ALL
+    SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE +n2.object_type = 1
+)";
+
+fn node_from_row(r: &Row<'_>) -> rusqlite::Result<NodeEntry> {
+    let object_type = ObjectType::from_db(r.get(6)?);
+    let dir_file_count: Option<i64> = r.get(16)?;
+    let stats = match dir_file_count {
+        Some(file_count) if object_type == ObjectType::Directory => Some(DirectoryStats {
+            node_id: NodeId(r.get(0)?),
+            file_count: to_u64(file_count),
+            folder_count: to_u64(r.get(17)?),
+            logical_bytes: to_u64(r.get(18)?),
+            allocated_bytes_known: to_u64(r.get(19)?),
+            allocated_unknown_count: to_u64(r.get(20)?),
+            error_count: to_u64(r.get(21)?),
+            newest_modified_at: r.get(22)?,
+        }),
+        _ => None,
+    };
+    let own_errors: i64 = r.get(23)?;
+    let error_count = stats.map_or(to_u64(own_errors), |s| s.error_count);
+    Ok(NodeEntry {
+        node: FileRecord {
+            node_id: NodeId(r.get(0)?),
+            parent_id: r.get::<_, Option<i64>>(1)?.map(NodeId),
+            depth: r.get::<_, i64>(2)?.try_into().unwrap_or(0),
+            name: r.get(3)?,
+            display_path: r.get(4)?,
+            object_type,
+            logical_size: to_u64(r.get(7)?),
+            allocated_size: r.get::<_, Option<i64>>(8)?.map(to_u64),
+            created_at: r.get(9)?,
+            modified_at: r.get(10)?,
+            attributes: r.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+            reparse_tag: r.get::<_, Option<i64>>(12)?.map(|v| v as u32),
+            owner_sid: r.get(13)?,
+            file_identity: r.get(14)?,
+            hard_link_count: r.get::<_, Option<i64>>(15)?.map(|v| v as u32),
+        },
+        extension: r.get(5)?,
+        stats,
+        error_count,
+    })
+}
+
+fn to_u64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn order_clause(sort: SortSpec) -> String {
+    let dir = match sort.direction {
+        SortDirection::Asc => "ASC",
+        SortDirection::Desc => "DESC",
+    };
+    let expr = match sort.key {
+        NodeSortKey::Name => "n.name COLLATE NOCASE".to_string(),
+        NodeSortKey::LogicalSize => "COALESCE(s.logical_bytes, n.logical_size)".to_string(),
+        NodeSortKey::AllocatedSize => {
+            // Unknown allocated sizes always sort last.
+            return format!(
+                "COALESCE(s.allocated_bytes_known, n.allocated_size) IS NULL ASC, \
+                 COALESCE(s.allocated_bytes_known, n.allocated_size) {dir}, n.name COLLATE NOCASE ASC"
+            );
+        }
+        NodeSortKey::ModifiedAt => "n.modified_at".to_string(),
+        NodeSortKey::CreatedAt => "n.created_at".to_string(),
+        NodeSortKey::Extension => "n.extension IS NULL ASC, n.extension".to_string(),
+        NodeSortKey::Path => "n.display_path COLLATE NOCASE".to_string(),
+    };
+    format!("{expr} {dir}, n.name COLLATE NOCASE ASC, n.id ASC")
+}
+
+/// Escape `%`, `_` and the escape char for a `LIKE ... ESCAPE '!'` pattern.
+fn like_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    for ch in text.chars() {
+        if matches!(ch, '%' | '_' | '!') {
+            out.push('!');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Accumulates `WHERE` fragments and their positional parameters.
+#[derive(Default)]
+struct Where {
+    clauses: Vec<String>,
+    params: Vec<Value>,
+}
+
+impl Where {
+    fn push(&mut self, clause: &str, values: impl IntoIterator<Item = Value>) {
+        self.clauses.push(clause.to_string());
+        self.params.extend(values);
+    }
+
+    fn sql(&self) -> String {
+        if self.clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", self.clauses.join(" AND "))
+        }
+    }
+}
+
+/// `INDEXED BY` hint for root-scope file aggregates. SQLite otherwise tends
+/// to pick a *non-covering* partial index and pays one table lookup per row
+/// (ADR-003). Only valid once finalize created the secondary indexes.
+fn files_index_hint(scope: Option<NodeId>, aggregates_ready: bool, index: &str) -> String {
+    if scope.is_none() && aggregates_ready {
+        format!("INDEXED BY {index}")
+    } else {
+        String::new()
+    }
+}
+
+/// Build the scope prefix (CTE) and the scope predicate for descendants of
+/// `scope`. Returns `(cte_sql, cte_params)`; the predicate goes into `w`.
+fn apply_scope(scope: Option<NodeId>, w: &mut Where) -> (String, Vec<Value>) {
+    match scope {
+        Some(id) => {
+            w.push("n.parent_id IN (SELECT id FROM sub)", []);
+            (SUBTREE_CTE.to_string(), vec![Value::Integer(id.0)])
+        }
+        None => (String::new(), Vec::new()),
+    }
+}
+
+fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
+    if let Some(text) = non_empty(&filter.path_contains) {
+        w.push(
+            "n.display_path LIKE ? ESCAPE '!'",
+            [Value::Text(format!("%{}%", like_escape(text)))],
+        );
+    }
+    if let Some(text) = non_empty(&filter.path_starts_with) {
+        w.push(
+            "n.display_path LIKE ? ESCAPE '!'",
+            [Value::Text(format!("{}%", like_escape(text)))],
+        );
+    }
+    if let Some(text) = non_empty(&filter.name_contains) {
+        w.push(
+            "n.name LIKE ? ESCAPE '!'",
+            [Value::Text(format!("%{}%", like_escape(text)))],
+        );
+    }
+    if !filter.extensions.is_empty() {
+        if filter.extensions.len() > 200 {
+            return Err(AppError::validation(
+                "FILTER_TOO_MANY_EXTENSIONS",
+                "At most 200 extensions may be filtered at once",
+            ));
+        }
+        let mut with_ext: Vec<Value> = Vec::new();
+        let mut none = false;
+        for ext in &filter.extensions {
+            let ext = ext.trim().trim_start_matches('.').to_lowercase();
+            if ext.is_empty() {
+                none = true;
+            } else {
+                with_ext.push(Value::Text(ext));
+            }
+        }
+        let mut parts = Vec::new();
+        if !with_ext.is_empty() {
+            let marks = vec!["?"; with_ext.len()].join(", ");
+            parts.push(format!("n.extension IN ({marks})"));
+        }
+        if none {
+            parts.push("(n.extension IS NULL AND n.object_type <> 1)".to_string());
+        }
+        w.push(&format!("({})", parts.join(" OR ")), with_ext);
+    }
+    if !filter.object_types.is_empty() {
+        // Dedupe: the list comes from IPC and must not inflate the SQL text.
+        let mut types: Vec<i64> = filter.object_types.iter().map(|t| t.to_db()).collect();
+        types.sort_unstable();
+        types.dedup();
+        let marks = vec!["?"; types.len()].join(", ");
+        w.push(
+            &format!("n.object_type IN ({marks})"),
+            types.into_iter().map(Value::Integer),
+        );
+    }
+    if let Some(v) = filter.min_logical_size {
+        w.push("n.logical_size >= ?", [Value::Integer(to_i64(v))]);
+    }
+    if let Some(v) = filter.max_logical_size {
+        w.push("n.logical_size <= ?", [Value::Integer(to_i64(v))]);
+    }
+    if let Some(v) = filter.min_allocated_size {
+        w.push("n.allocated_size >= ?", [Value::Integer(to_i64(v))]);
+    }
+    if let Some(v) = filter.max_allocated_size {
+        w.push("n.allocated_size <= ?", [Value::Integer(to_i64(v))]);
+    }
+    if let Some(v) = filter.modified_after {
+        w.push("n.modified_at >= ?", [Value::Integer(v)]);
+    }
+    if let Some(v) = filter.modified_before {
+        w.push("n.modified_at < ?", [Value::Integer(v)]);
+    }
+    if let Some(v) = filter.created_after {
+        w.push("n.created_at >= ?", [Value::Integer(v)]);
+    }
+    if let Some(v) = filter.created_before {
+        w.push("n.created_at < ?", [Value::Integer(v)]);
+    }
+    if !filter.owner_sids.is_empty() {
+        if filter.owner_sids.len() > 200 {
+            return Err(AppError::validation(
+                "FILTER_TOO_MANY_OWNERS",
+                "At most 200 owners may be filtered at once",
+            ));
+        }
+        let marks = vec!["?"; filter.owner_sids.len()].join(", ");
+        w.push(
+            &format!("n.owner_sid IN ({marks})"),
+            filter.owner_sids.iter().map(|s| Value::Text(s.clone())),
+        );
+    }
+    match filter.has_errors {
+        Some(true) => w.push(
+            "EXISTS (SELECT 1 FROM scan_errors e WHERE e.node_id = n.id)",
+            [],
+        ),
+        Some(false) => w.push(
+            "NOT EXISTS (SELECT 1 FROM scan_errors e WHERE e.node_id = n.id)",
+            [],
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
+fn non_empty(text: &Option<String>) -> Option<&str> {
+    text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+}
+
+fn clamp_limit(limit: u32) -> u32 {
+    limit.clamp(1, MAX_BREAKDOWN_LIMIT)
+}
+
+fn query_nodes(conn: &Connection, sql: &str, params: &[Value]) -> AppResult<Vec<NodeEntry>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params_from_iter(params.iter()), node_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// QueryService implementation
+// ---------------------------------------------------------------------------
+
+impl QueryService for SqliteQueryService {
+    fn scope_summary(&self, scan_id: &ScanId, node_id: Option<NodeId>) -> AppResult<ScopeSummary> {
+        self.with_db(scan_id, |conn, meta| {
+            let partial = meta.is_partial();
+            let mut summary = ScopeSummary {
+                scan_id: scan_id.clone(),
+                node_id,
+                file_count: 0,
+                folder_count: 0,
+                logical_bytes: 0,
+                allocated_bytes_known: 0,
+                allocated_unknown_count: 0,
+                error_count: 0,
+                newest_modified_at: None,
+                partial,
+            };
+            match (node_id, meta.aggregates_ready) {
+                (Some(id), true) => {
+                    // Directory: one indexed row. File/reparse: its own values.
+                    let row = conn
+                        .query_row(
+                            "SELECT n.object_type, n.logical_size, n.allocated_size, n.modified_at,
+                                    s.file_count, s.folder_count, s.logical_bytes,
+                                    s.allocated_bytes_known, s.allocated_unknown_count,
+                                    s.error_count, s.newest_modified_at,
+                                    (SELECT COUNT(*) FROM scan_errors e WHERE e.node_id = n.id)
+                             FROM nodes n LEFT JOIN directory_stats s ON s.node_id = n.id
+                             WHERE n.id = ?1",
+                            params![id.0],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, i64>(1)?,
+                                    r.get::<_, Option<i64>>(2)?,
+                                    r.get::<_, Option<i64>>(3)?,
+                                    r.get::<_, Option<i64>>(4)?,
+                                    r.get::<_, Option<i64>>(5)?,
+                                    r.get::<_, Option<i64>>(6)?,
+                                    r.get::<_, Option<i64>>(7)?,
+                                    r.get::<_, Option<i64>>(8)?,
+                                    r.get::<_, Option<i64>>(9)?,
+                                    r.get::<_, Option<i64>>(10)?,
+                                    r.get::<_, i64>(11)?,
+                                ))
+                            },
+                        )
+                        .map_err(|e| match e {
+                            rusqlite::Error::QueryReturnedNoRows => node_not_found(id),
+                            other => AppError::from(other),
+                        })?;
+                    if ObjectType::from_db(row.0) == ObjectType::Directory && row.4.is_some() {
+                        summary.file_count = to_u64(row.4.unwrap_or(0));
+                        summary.folder_count = to_u64(row.5.unwrap_or(0));
+                        summary.logical_bytes = to_u64(row.6.unwrap_or(0));
+                        summary.allocated_bytes_known = to_u64(row.7.unwrap_or(0));
+                        summary.allocated_unknown_count = to_u64(row.8.unwrap_or(0));
+                        summary.error_count = to_u64(row.9.unwrap_or(0));
+                        summary.newest_modified_at = row.10;
+                    } else {
+                        summary.file_count = 1;
+                        summary.logical_bytes = to_u64(row.1);
+                        summary.allocated_bytes_known = row.2.map_or(0, to_u64);
+                        summary.allocated_unknown_count = u64::from(row.2.is_none());
+                        summary.error_count = to_u64(row.11);
+                        summary.newest_modified_at = row.3;
+                    }
+                }
+                (None, true) => {
+                    // Whole scan: roots' rollups + top-level files, cheap.
+                    let row = conn.query_row(
+                        "SELECT
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN s.file_count ELSE 1 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN s.folder_count + 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN s.logical_bytes ELSE n.logical_size END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN s.allocated_bytes_known ELSE n.allocated_size END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN s.allocated_unknown_count
+                                              WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0),
+                            MAX(CASE WHEN n.object_type = 1 THEN s.newest_modified_at ELSE n.modified_at END)
+                         FROM nodes n LEFT JOIN directory_stats s ON s.node_id = n.id
+                         WHERE n.parent_id IS NULL",
+                        [],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                                r.get::<_, Option<i64>>(5)?,
+                            ))
+                        },
+                    )?;
+                    summary.file_count = to_u64(row.0);
+                    summary.folder_count = to_u64(row.1);
+                    summary.logical_bytes = to_u64(row.2);
+                    summary.allocated_bytes_known = to_u64(row.3);
+                    summary.allocated_unknown_count = to_u64(row.4);
+                    summary.newest_modified_at = row.5;
+                    summary.error_count = meta.error_count;
+                }
+                (None, false) => {
+                    // Running scan, whole-scan scope: the writer keeps these
+                    // counters current from throttled progress snapshots, so the
+                    // (polled) root summary is O(1) instead of a 2M-row table scan.
+                    // Allocated-unknown count and newest mtime are not tracked
+                    // until finalize; they read as 0 / None while partial.
+                    summary.file_count = meta.file_count;
+                    summary.folder_count = meta.folder_count;
+                    summary.logical_bytes = meta.logical_bytes;
+                    summary.allocated_bytes_known = meta.allocated_bytes;
+                    summary.error_count = meta.error_count;
+                }
+                (scope @ Some(_), false) => {
+                    // Partial scan, subtree scope: aggregate live over the subtree.
+                    let mut w = Where::default();
+                    let (cte, cte_params) = apply_scope(scope, &mut w);
+                    let mut params = cte_params;
+                    params.append(&mut w.params);
+                    let sql = format!(
+                        "{cte} SELECT
+                            COALESCE(SUM(CASE WHEN n.object_type <> 1 THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type = 1 THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type <> 1 THEN n.logical_size ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type <> 1 THEN n.allocated_size ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN n.object_type <> 1 AND n.allocated_size IS NULL THEN 1 ELSE 0 END), 0),
+                            MAX(CASE WHEN n.object_type <> 1 THEN n.modified_at END)
+                         FROM nodes n {}",
+                        w.sql()
+                    );
+                    let row = conn.query_row(&sql, params_from_iter(params.iter()), |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                        ))
+                    })?;
+                    summary.file_count = to_u64(row.0);
+                    summary.folder_count = to_u64(row.1);
+                    summary.logical_bytes = to_u64(row.2);
+                    summary.allocated_bytes_known = to_u64(row.3);
+                    summary.allocated_unknown_count = to_u64(row.4);
+                    summary.newest_modified_at = row.5;
+                    if let Some(id) = scope {
+                        let sql = format!(
+                            "{SUBTREE_CTE} SELECT COUNT(*) FROM scan_errors e
+                             WHERE e.node_id = ? OR e.node_id IN
+                                (SELECT n.id FROM nodes n WHERE n.parent_id IN (SELECT id FROM sub))"
+                        );
+                        summary.error_count = conn.query_row(&sql, params![id.0, id.0], |r| {
+                            r.get::<_, i64>(0).map(to_u64)
+                        })?;
+                    }
+                }
+            }
+            Ok(summary)
+        })
+    }
+
+    fn list_children(
+        &self,
+        scan_id: &ScanId,
+        parent_id: Option<NodeId>,
+        sort: SortSpec,
+        page: PageRequest,
+    ) -> AppResult<Page<NodeEntry>> {
+        let page = page.clamped();
+        self.with_db(scan_id, |conn, meta| {
+            let (predicate, params): (&str, Vec<Value>) = match parent_id {
+                Some(id) => ("n.parent_id = ?", vec![Value::Integer(id.0)]),
+                None => ("n.parent_id IS NULL", vec![]),
+            };
+            let total: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM nodes n WHERE {predicate}"),
+                params_from_iter(params.iter()),
+                |r| r.get(0),
+            )?;
+            let sql = format!(
+                "SELECT {NODE_COLUMNS} {NODE_FROM} WHERE {predicate} ORDER BY {} LIMIT ? OFFSET ?",
+                order_clause(sort)
+            );
+            let mut all = params;
+            all.push(Value::Integer(i64::from(page.limit)));
+            all.push(Value::Integer(to_i64(page.offset)));
+            let items = query_nodes(conn, &sql, &all)?;
+            Ok(Page {
+                items,
+                offset: page.offset,
+                total: Some(to_u64(total)),
+                partial: meta.is_partial(),
+            })
+        })
+    }
+
+    fn largest_files(
+        &self,
+        scan_id: &ScanId,
+        scope: Option<NodeId>,
+        limit: u32,
+    ) -> AppResult<Breakdown<NodeEntry>> {
+        let limit = clamp_limit(limit);
+        self.with_db(scan_id, |conn, meta| {
+            let mut w = Where::default();
+            let (cte, mut params) = apply_scope(scope, &mut w);
+            w.push("n.object_type <> 1", []);
+            params.append(&mut w.params);
+            params.push(Value::Integer(i64::from(limit)));
+            let sql = format!(
+                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM} {} ORDER BY n.logical_size DESC, n.id ASC LIMIT ?",
+                w.sql()
+            );
+            Ok(Breakdown {
+                items: query_nodes(conn, &sql, &params)?,
+                partial: meta.is_partial(),
+            })
+        })
+    }
+
+    fn search_nodes(&self, scan_id: &ScanId, request: &SearchRequest) -> AppResult<SearchResult> {
+        let page = request.page.clamped();
+        self.with_db(scan_id, |conn, meta| {
+            let mut w = Where::default();
+            let (cte, cte_params) = apply_scope(request.filter.scope, &mut w);
+            apply_filter(&request.filter, &mut w)?;
+            let mut params = cte_params;
+            params.extend(w.params.iter().cloned());
+            let where_sql = w.sql();
+
+            let totals = if request.include_totals {
+                let sql = format!(
+                    "{cte} SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN n.object_type <> 1 THEN n.logical_size ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN n.object_type <> 1 THEN n.allocated_size ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN n.object_type <> 1 AND n.allocated_size IS NULL THEN 1 ELSE 0 END), 0)
+                     FROM nodes n {where_sql}"
+                );
+                let t = conn.query_row(&sql, params_from_iter(params.iter()), |r| {
+                    Ok(SearchTotals {
+                        matched: to_u64(r.get(0)?),
+                        logical_bytes: to_u64(r.get(1)?),
+                        allocated_bytes_known: to_u64(r.get(2)?),
+                        allocated_unknown_count: to_u64(r.get(3)?),
+                    })
+                })?;
+                Some(t)
+            } else {
+                None
+            };
+
+            let sql = format!(
+                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM} {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
+                order_clause(request.sort)
+            );
+            params.push(Value::Integer(i64::from(page.limit)));
+            params.push(Value::Integer(to_i64(page.offset)));
+            let items = query_nodes(conn, &sql, &params)?;
+            Ok(SearchResult {
+                page: Page {
+                    items,
+                    offset: page.offset,
+                    total: totals.map(|t| t.matched),
+                    partial: meta.is_partial(),
+                },
+                totals,
+            })
+        })
+    }
+
+    fn extension_breakdown(
+        &self,
+        scan_id: &ScanId,
+        scope: Option<NodeId>,
+        limit: u32,
+    ) -> AppResult<Breakdown<ExtensionStat>> {
+        let limit = clamp_limit(limit);
+        self.with_db(scan_id, |conn, meta| {
+            let mut w = Where::default();
+            let (cte, mut params) = apply_scope(scope, &mut w);
+            w.push("n.object_type <> 1", []);
+            params.append(&mut w.params);
+            params.push(Value::Integer(i64::from(limit)));
+            let hint = files_index_hint(scope, meta.aggregates_ready, "idx_nodes_extension");
+            let sql = format!(
+                "{cte} SELECT n.extension, COUNT(*), COALESCE(SUM(n.logical_size), 0),
+                        COALESCE(SUM(n.allocated_size), 0),
+                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0)
+                 FROM nodes n {hint} {} GROUP BY n.extension
+                 ORDER BY 3 DESC, 2 DESC, n.extension LIMIT ?",
+                w.sql()
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                Ok(ExtensionStat {
+                    extension: r.get(0)?,
+                    file_count: to_u64(r.get(1)?),
+                    logical_bytes: to_u64(r.get(2)?),
+                    allocated_bytes_known: to_u64(r.get(3)?),
+                    allocated_unknown_count: to_u64(r.get(4)?),
+                })
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(Breakdown {
+                items,
+                partial: meta.is_partial(),
+            })
+        })
+    }
+
+    fn age_breakdown(
+        &self,
+        scan_id: &ScanId,
+        request: &AgeBreakdownRequest,
+    ) -> AppResult<AgeBreakdown> {
+        let mut thresholds: Vec<u32> = if request.thresholds_days.is_empty() {
+            DEFAULT_AGE_THRESHOLDS_DAYS.to_vec()
+        } else {
+            request.thresholds_days.clone()
+        };
+        thresholds.sort_unstable();
+        thresholds.dedup();
+        if thresholds.len() > 12 || thresholds.first() == Some(&0) {
+            return Err(AppError::validation(
+                "AGE_THRESHOLDS_INVALID",
+                "Provide 1-12 distinct thresholds greater than zero days",
+            ));
+        }
+        self.with_db(scan_id, |conn, meta| {
+            let mut w = Where::default();
+            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            w.push("n.object_type <> 1", []);
+            params.append(&mut w.params);
+            // Bucket expression: -1 unknown, 0 newest ... k oldest.
+            let mut case = String::from("CASE WHEN n.modified_at IS NULL THEN -1");
+            for (i, days) in thresholds.iter().enumerate() {
+                let cutoff = request
+                    .now
+                    .saturating_sub(i64::from(*days).saturating_mul(DAY_MS));
+                case.push_str(&format!(" WHEN n.modified_at >= {cutoff} THEN {i}"));
+            }
+            case.push_str(&format!(" ELSE {} END", thresholds.len()));
+            let hint = files_index_hint(request.scope, meta.aggregates_ready, "idx_nodes_modified");
+            let sql = format!(
+                "{cte} SELECT {case} AS bucket, COUNT(*), COALESCE(SUM(n.logical_size), 0),
+                        COALESCE(SUM(n.allocated_size), 0),
+                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0)
+                 FROM nodes n {hint} {} GROUP BY bucket",
+                w.sql()
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    to_u64(r.get(1)?),
+                    to_u64(r.get(2)?),
+                    to_u64(r.get(3)?),
+                    to_u64(r.get(4)?),
+                ))
+            })?;
+            let mut buckets: Vec<AgeBucket> = (0..=thresholds.len())
+                .map(|i| AgeBucket {
+                    min_age_days: if i == 0 { 0 } else { thresholds[i - 1] },
+                    max_age_days: thresholds.get(i).copied(),
+                    file_count: 0,
+                    logical_bytes: 0,
+                    allocated_bytes_known: 0,
+                    allocated_unknown_count: 0,
+                })
+                .collect();
+            let mut unknown = (0u64, 0u64);
+            for row in rows {
+                let (bucket, count, logical, alloc, unknown_alloc) = row?;
+                if bucket < 0 {
+                    unknown = (count, logical);
+                } else if let Some(b) = buckets.get_mut(bucket as usize) {
+                    b.file_count = count;
+                    b.logical_bytes = logical;
+                    b.allocated_bytes_known = alloc;
+                    b.allocated_unknown_count = unknown_alloc;
+                }
+            }
+            Ok(AgeBreakdown {
+                buckets,
+                unknown_file_count: unknown.0,
+                unknown_logical_bytes: unknown.1,
+                partial: meta.is_partial(),
+            })
+        })
+    }
+
+    fn owner_breakdown(
+        &self,
+        scan_id: &ScanId,
+        request: &OwnerBreakdownRequest,
+    ) -> AppResult<Breakdown<OwnerStat>> {
+        let limit = clamp_limit(request.limit);
+        let stale_cutoff = request
+            .now
+            .saturating_sub(i64::from(request.stale_after_days).saturating_mul(DAY_MS));
+        self.with_db(scan_id, |conn, meta| {
+            let mut w = Where::default();
+            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            w.push("n.object_type <> 1", []);
+            params.append(&mut w.params);
+            params.push(Value::Integer(stale_cutoff));
+            params.push(Value::Integer(stale_cutoff));
+            params.push(Value::Integer(i64::from(limit)));
+            let hint = files_index_hint(request.scope, meta.aggregates_ready, "idx_nodes_owner");
+            let sql = format!(
+                "{cte} SELECT n.owner_sid, COUNT(*), COALESCE(SUM(n.logical_size), 0),
+                        COALESCE(SUM(n.allocated_size), 0),
+                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN n.logical_size ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN 1 ELSE 0 END), 0)
+                 FROM nodes n {hint} {} GROUP BY n.owner_sid
+                 ORDER BY 3 DESC, 2 DESC, n.owner_sid LIMIT ?",
+                w.sql()
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                Ok(OwnerStat {
+                    owner_sid: r.get(0)?,
+                    file_count: to_u64(r.get(1)?),
+                    logical_bytes: to_u64(r.get(2)?),
+                    allocated_bytes_known: to_u64(r.get(3)?),
+                    allocated_unknown_count: to_u64(r.get(4)?),
+                    stale_logical_bytes: to_u64(r.get(5)?),
+                    stale_file_count: to_u64(r.get(6)?),
+                })
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(Breakdown {
+                items,
+                partial: meta.is_partial(),
+            })
+        })
+    }
+
+    fn scan_errors(&self, scan_id: &ScanId, page: PageRequest) -> AppResult<Page<ScanErrorEntry>> {
+        let page = page.clamped();
+        self.with_db(scan_id, |conn, meta| {
+            let total: i64 =
+                conn.query_row("SELECT COUNT(*) FROM scan_errors", [], |r| r.get(0))?;
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, node_id, path, phase, os_code, message FROM scan_errors
+                 ORDER BY id LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt.query_map(params![page.limit, to_i64(page.offset)], |r| {
+                Ok(ScanErrorEntry {
+                    error_id: r.get(0)?,
+                    node_id: r.get::<_, Option<i64>>(1)?.map(NodeId),
+                    path: r.get(2)?,
+                    phase: r.get(3)?,
+                    os_code: r.get(4)?,
+                    message: r.get(5)?,
+                })
+            })?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            Ok(Page {
+                items,
+                offset: page.offset,
+                total: Some(to_u64(total)),
+                partial: meta.is_partial(),
+            })
+        })
+    }
+}
+
+fn node_not_found(id: NodeId) -> AppError {
+    AppError::validation(
+        "NODE_NOT_FOUND",
+        format!("Node {id} does not exist in this scan"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_escaping() {
+        assert_eq!(like_escape("100%_done!"), "100!%!_done!!");
+        assert_eq!(like_escape("C:\\Users"), "C:\\Users");
+    }
+
+    #[test]
+    fn order_clause_is_stable() {
+        let sql = order_clause(SortSpec::default());
+        assert!(sql.starts_with("COALESCE(s.logical_bytes, n.logical_size) DESC"));
+        assert!(sql.ends_with("n.id ASC"));
+    }
+}

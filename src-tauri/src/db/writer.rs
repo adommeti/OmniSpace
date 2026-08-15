@@ -1,0 +1,532 @@
+//! Transactional batch writer for a per-scan database.
+//!
+//! Implements [`ScanSink`] so any `Scanner` (mock, fixture generator, Windows)
+//! can stream straight into SQLite. Each `records` batch is one transaction;
+//! rollups (`directory_stats`) and totals are computed in SQL at finalize —
+//! nothing is accumulated in Rust collections.
+
+use rusqlite::{params, Connection, Transaction};
+
+use crate::domain::{
+    FileRecord, ObjectType, ScanErrorRecord, ScanMetadata, ScanProgress, ScanState,
+};
+use crate::error::{AppError, AppResult};
+use crate::scan::ScanSink;
+
+use super::codec::{enum_to_text, u64_to_db};
+use super::scan_db::{read_metadata, ScanDb, SCAN_DB_SECONDARY_INDEXES};
+
+pub struct ScanWriter {
+    db: ScanDb,
+    records_written: u64,
+    errors_written: u64,
+    finalized: bool,
+}
+
+impl std::fmt::Debug for ScanWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScanWriter")
+            .field("db", &self.db)
+            .field("records_written", &self.records_written)
+            .field("errors_written", &self.errors_written)
+            .finish()
+    }
+}
+
+/// Derive the lower-case extension (no dot) the way the query service groups
+/// it. Directories never have one; dot-files (`.gitignore`) count as none.
+pub fn extension_of(name: &str, object_type: ObjectType) -> Option<String> {
+    if object_type == ObjectType::Directory {
+        return None;
+    }
+    let idx = name.rfind('.')?;
+    if idx == 0 || idx + 1 == name.len() {
+        return None;
+    }
+    let ext = &name[idx + 1..];
+    if ext.chars().any(char::is_whitespace) || ext.len() > 32 {
+        return None;
+    }
+    Some(ext.to_lowercase())
+}
+
+impl ScanWriter {
+    /// Wrap a writable scan database. Marks the scan `running`.
+    pub fn new(db: ScanDb) -> AppResult<Self> {
+        if db.is_read_only() {
+            return Err(AppError::database(
+                "SCAN_DB_READ_ONLY",
+                "Cannot write to a read-only scan database",
+            ));
+        }
+        let mut writer = Self {
+            db,
+            records_written: 0,
+            errors_written: 0,
+            finalized: false,
+        };
+        writer.set_state(ScanState::Running)?;
+        Ok(writer)
+    }
+
+    pub fn db(&self) -> &ScanDb {
+        &self.db
+    }
+
+    pub fn records_written(&self) -> u64 {
+        self.records_written
+    }
+
+    pub fn errors_written(&self) -> u64 {
+        self.errors_written
+    }
+
+    /// Insert one batch inside a single transaction.
+    pub fn write_records(&mut self, batch: &[FileRecord]) -> AppResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut files = 0i64;
+        let mut folders = 0i64;
+        let mut logical = 0i64;
+        let mut allocated = 0i64;
+        let tx = self.db.connection_mut().transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO nodes (
+                    id, parent_id, depth, name, display_path, extension, object_type,
+                    logical_size, allocated_size, created_at, modified_at, attributes,
+                    reparse_tag, owner_sid, file_identity, hard_link_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            for r in batch {
+                if r.object_type == ObjectType::Directory {
+                    folders += 1;
+                } else {
+                    files += 1;
+                    logical = logical.saturating_add(u64_to_db(r.logical_size));
+                    allocated = allocated.saturating_add(r.allocated_size.map_or(0, u64_to_db));
+                }
+                stmt.execute(params![
+                    r.node_id.0,
+                    r.parent_id.map(|p| p.0),
+                    i64::from(r.depth),
+                    r.name,
+                    r.display_path,
+                    extension_of(&r.name, r.object_type),
+                    r.object_type.to_db(),
+                    u64_to_db(r.logical_size),
+                    r.allocated_size.map(u64_to_db),
+                    r.created_at,
+                    r.modified_at,
+                    r.attributes.map(i64::from),
+                    r.reparse_tag.map(i64::from),
+                    r.owner_sid,
+                    r.file_identity,
+                    r.hard_link_count.map(i64::from),
+                ])?;
+            }
+        }
+        // Provisional totals live in the same transaction as the rows, so a
+        // reader of a running scan sees counters that match the committed rows
+        // (the root scope summary is served from these while partial).
+        tx.execute(
+            "UPDATE scan_metadata SET
+                file_count = file_count + ?1, folder_count = folder_count + ?2,
+                logical_bytes = logical_bytes + ?3, allocated_bytes = allocated_bytes + ?4",
+            params![files, folders, logical, allocated],
+        )?;
+        tx.commit()?;
+        self.records_written += batch.len() as u64;
+        Ok(())
+    }
+
+    /// Insert scan errors (one transaction for the slice).
+    pub fn write_errors(&mut self, errors: &[ScanErrorRecord]) -> AppResult<()> {
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let tx = self.db.connection_mut().transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO scan_errors (node_id, path, phase, os_code, message)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for e in errors {
+                stmt.execute(params![
+                    e.node_id.map(|n| n.0),
+                    e.path,
+                    e.phase,
+                    e.os_code,
+                    e.message
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE scan_metadata SET error_count = error_count + ?1",
+            params![errors.len() as i64],
+        )?;
+        tx.commit()?;
+        self.errors_written += errors.len() as u64;
+        Ok(())
+    }
+
+    pub fn set_state(&mut self, state: ScanState) -> AppResult<()> {
+        self.db.connection().execute(
+            "UPDATE scan_metadata SET state = ?1",
+            params![enum_to_text(&state)?],
+        )?;
+        Ok(())
+    }
+
+    /// Build secondary indexes, materialise `directory_stats`, recompute totals
+    /// from the rows actually stored, and record the terminal state. Consumes
+    /// the writer. Runs for every terminal state (including cancelled) so the
+    /// partial result stays queryable.
+    pub fn finalize(mut self, state: ScanState, completed_at: i64) -> AppResult<ScanDb> {
+        if !state.is_terminal() {
+            return Err(AppError::internal(
+                "SCAN_FINALIZE_STATE",
+                format!("finalize requires a terminal state, got {state:?}"),
+            ));
+        }
+        let tx = self.db.connection_mut().transaction()?;
+        for (_, sql) in SCAN_DB_SECONDARY_INDEXES {
+            tx.execute_batch(sql)?;
+        }
+        build_directory_stats(&tx)?;
+        let totals = Totals::compute(&tx)?;
+        tx.execute(
+            "UPDATE scan_metadata SET
+                state = ?1, completed_at = ?2, logical_bytes = ?3, allocated_bytes = ?4,
+                file_count = ?5, folder_count = ?6, error_count = ?7, aggregates_ready = 1",
+            params![
+                enum_to_text(&state)?,
+                completed_at,
+                totals.logical_bytes,
+                totals.allocated_bytes,
+                totals.file_count,
+                totals.folder_count,
+                totals.error_count,
+            ],
+        )?;
+        tx.commit()?;
+        // Planner statistics so subtree/aggregate queries choose the right
+        // indexes on large trees. Cheap relative to the scan itself.
+        self.db.connection().execute_batch("ANALYZE;")?;
+        self.finalized = true;
+        Ok(self.db)
+    }
+
+    /// Current metadata row (useful for tests and progress reporting).
+    pub fn metadata(&self) -> AppResult<ScanMetadata> {
+        read_metadata(self.db.connection())
+    }
+}
+
+impl ScanSink for ScanWriter {
+    fn records(&mut self, batch: Vec<FileRecord>) -> Result<(), AppError> {
+        self.write_records(&batch)
+    }
+
+    fn error(&mut self, error: ScanErrorRecord) -> Result<(), AppError> {
+        self.write_errors(std::slice::from_ref(&error))
+    }
+
+    fn progress(&mut self, _progress: ScanProgress) -> Result<(), AppError> {
+        // Counters are maintained transactionally in `write_records` /
+        // `write_errors`; progress snapshots are for the event stream only.
+        Ok(())
+    }
+}
+
+struct Totals {
+    logical_bytes: i64,
+    allocated_bytes: i64,
+    file_count: i64,
+    folder_count: i64,
+    error_count: i64,
+}
+
+impl Totals {
+    fn compute(conn: &Connection) -> AppResult<Self> {
+        let (logical_bytes, allocated_bytes, file_count, folder_count) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN object_type <> 1 THEN logical_size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN object_type <> 1 THEN allocated_size ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN object_type <> 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN object_type = 1 THEN 1 ELSE 0 END), 0)
+             FROM nodes",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )?;
+        let error_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM scan_errors", [], |r| r.get(0))?;
+        Ok(Self {
+            logical_bytes,
+            allocated_bytes,
+            file_count,
+            folder_count,
+            error_count,
+        })
+    }
+}
+
+/// Bottom-up rollup, one statement per depth level (deepest first) so each
+/// directory's row is built from its direct children plus their already
+/// materialised stats. Runs entirely in SQLite; memory stays flat.
+fn build_directory_stats(tx: &Transaction<'_>) -> AppResult<()> {
+    tx.execute("DELETE FROM directory_stats", [])?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS err_by_node (node_id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
+         DELETE FROM err_by_node;
+         INSERT INTO err_by_node
+            SELECT node_id, COUNT(*) FROM scan_errors WHERE node_id IS NOT NULL GROUP BY node_id;",
+    )?;
+    let max_depth: Option<i64> = tx.query_row(
+        "SELECT MAX(depth) FROM nodes WHERE object_type = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    let Some(max_depth) = max_depth else {
+        tx.execute("DROP TABLE IF EXISTS err_by_node", [])?;
+        return Ok(());
+    };
+    let mut stmt = tx.prepare(
+        "INSERT INTO directory_stats (
+            node_id, file_count, folder_count, logical_bytes, allocated_bytes_known,
+            allocated_unknown_count, error_count, newest_modified_at
+         )
+         SELECT
+            d.id,
+            COALESCE(SUM(CASE WHEN c.object_type <> 1 THEN 1 ELSE 0 END), 0)
+                + COALESCE(SUM(s.file_count), 0),
+            COALESCE(SUM(CASE WHEN c.object_type = 1 THEN 1 ELSE 0 END), 0)
+                + COALESCE(SUM(s.folder_count), 0),
+            COALESCE(SUM(CASE WHEN c.object_type <> 1 THEN c.logical_size ELSE 0 END), 0)
+                + COALESCE(SUM(s.logical_bytes), 0),
+            COALESCE(SUM(CASE WHEN c.object_type <> 1 THEN c.allocated_size ELSE 0 END), 0)
+                + COALESCE(SUM(s.allocated_bytes_known), 0),
+            COALESCE(SUM(CASE WHEN c.object_type <> 1 AND c.allocated_size IS NULL THEN 1 ELSE 0 END), 0)
+                + COALESCE(SUM(s.allocated_unknown_count), 0),
+            COALESCE((SELECT n FROM err_by_node WHERE node_id = d.id), 0)
+                + COALESCE(SUM(CASE WHEN c.object_type = 1 THEN s.error_count ELSE ec.n END), 0),
+            MAX(CASE WHEN c.object_type <> 1 THEN c.modified_at ELSE s.newest_modified_at END)
+         FROM nodes d
+         LEFT JOIN nodes c ON c.parent_id = d.id
+         LEFT JOIN directory_stats s ON s.node_id = c.id
+         LEFT JOIN err_by_node ec ON ec.node_id = c.id
+         WHERE d.object_type = 1 AND d.depth = ?1
+         GROUP BY d.id",
+    )?;
+    let mut depth = max_depth;
+    while depth >= 0 {
+        stmt.execute(params![depth])?;
+        depth -= 1;
+    }
+    drop(stmt);
+    tx.execute("DROP TABLE IF EXISTS err_by_node", [])?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::db::scan_db::NewScan;
+    use crate::domain::{NodeId, ScanId, ScanProfile, TargetKind};
+
+    pub(crate) fn temp_writer(dir: &std::path::Path, id: &str) -> ScanWriter {
+        let db = ScanDb::create(
+            dir.join(format!("{id}.db")),
+            &NewScan {
+                scan_id: ScanId::new(id),
+                root_display_path: "C:\\root".into(),
+                root_internal_path: "\\\\?\\C:\\root".into(),
+                target_kind: TargetKind::LocalFolder,
+                profile: ScanProfile::Quick,
+                started_at: 1,
+                filesystem_type: None,
+                volume_identity: None,
+            },
+        )
+        .unwrap();
+        ScanWriter::new(db).unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn node(
+        id: i64,
+        parent: Option<i64>,
+        depth: u32,
+        name: &str,
+        ty: ObjectType,
+        size: u64,
+        alloc: Option<u64>,
+        modified: Option<i64>,
+    ) -> FileRecord {
+        FileRecord {
+            node_id: NodeId(id),
+            parent_id: parent.map(NodeId),
+            depth,
+            name: name.into(),
+            display_path: format!("C:\\root\\{name}"),
+            object_type: ty,
+            logical_size: size,
+            allocated_size: alloc,
+            created_at: None,
+            modified_at: modified,
+            attributes: None,
+            reparse_tag: None,
+            owner_sid: None,
+            file_identity: None,
+            hard_link_count: None,
+        }
+    }
+
+    #[test]
+    fn extension_derivation() {
+        assert_eq!(
+            extension_of("a.TXT", ObjectType::File).as_deref(),
+            Some("txt")
+        );
+        assert_eq!(
+            extension_of("archive.tar.gz", ObjectType::File).as_deref(),
+            Some("gz")
+        );
+        assert_eq!(extension_of(".gitignore", ObjectType::File), None);
+        assert_eq!(extension_of("trailing.", ObjectType::File), None);
+        assert_eq!(extension_of("noext", ObjectType::File), None);
+        assert_eq!(extension_of("dir.v2", ObjectType::Directory), None);
+    }
+
+    #[test]
+    fn writes_batches_and_materialises_rollups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = temp_writer(tmp.path(), "s1");
+        // root(1) ── a(2) ── a1.txt(3, 10, alloc 12)
+        //        │        └─ deep(4) ── x.bin(5, 100, alloc None)
+        //        └─ b.log(6, 5, alloc 8)
+        w.write_records(&[
+            node(1, None, 0, "root", ObjectType::Directory, 0, None, None),
+            node(2, Some(1), 1, "a", ObjectType::Directory, 0, None, None),
+            node(
+                3,
+                Some(2),
+                2,
+                "a1.txt",
+                ObjectType::File,
+                10,
+                Some(12),
+                Some(1_000),
+            ),
+        ])
+        .unwrap();
+        w.write_records(&[
+            node(4, Some(2), 2, "deep", ObjectType::Directory, 0, None, None),
+            node(
+                5,
+                Some(4),
+                3,
+                "x.bin",
+                ObjectType::File,
+                100,
+                None,
+                Some(5_000),
+            ),
+            node(
+                6,
+                Some(1),
+                1,
+                "b.log",
+                ObjectType::File,
+                5,
+                Some(8),
+                Some(2_000),
+            ),
+        ])
+        .unwrap();
+        w.write_errors(&[
+            ScanErrorRecord {
+                node_id: Some(NodeId(4)),
+                path: "C:\\root\\a\\deep".into(),
+                phase: "enumerate".into(),
+                os_code: Some(5),
+                message: "denied".into(),
+            },
+            ScanErrorRecord {
+                node_id: None,
+                path: "C:\\root\\ghost".into(),
+                phase: "enumerate".into(),
+                os_code: Some(2),
+                message: "not found".into(),
+            },
+        ])
+        .unwrap();
+        assert_eq!(w.records_written(), 6);
+        let partial = w.metadata().unwrap();
+        assert!(partial.is_partial());
+        assert_eq!(
+            (
+                partial.file_count,
+                partial.folder_count,
+                partial.logical_bytes,
+                partial.allocated_bytes,
+                partial.error_count
+            ),
+            (3, 3, 115, 20, 2),
+            "provisional counters track committed rows"
+        );
+
+        let db = w.finalize(ScanState::CompletedWithErrors, 99).unwrap();
+        let meta = db.metadata().unwrap();
+        assert_eq!(meta.state, ScanState::CompletedWithErrors);
+        assert_eq!(meta.completed_at, Some(99));
+        assert_eq!(meta.file_count, 3);
+        assert_eq!(meta.folder_count, 3);
+        assert_eq!(meta.logical_bytes, 115);
+        assert_eq!(meta.allocated_bytes, 20);
+        assert_eq!(meta.error_count, 2);
+        assert!(meta.aggregates_ready);
+
+        let conn = db.connection();
+        let stats = |id: i64| -> (i64, i64, i64, i64, i64, i64, Option<i64>) {
+            conn.query_row(
+                "SELECT file_count, folder_count, logical_bytes, allocated_bytes_known,
+                        allocated_unknown_count, error_count, newest_modified_at
+                 FROM directory_stats WHERE node_id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(stats(4), (1, 0, 100, 0, 1, 1, Some(5_000)));
+        assert_eq!(stats(2), (2, 1, 110, 12, 1, 1, Some(5_000)));
+        assert_eq!(stats(1), (3, 2, 115, 20, 1, 1, Some(5_000)));
+    }
+
+    #[test]
+    fn finalize_rejects_non_terminal_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = temp_writer(tmp.path(), "s2");
+        let err = w.finalize(ScanState::Running, 1).unwrap_err();
+        assert_eq!(err.code, "SCAN_FINALIZE_STATE");
+    }
+}
