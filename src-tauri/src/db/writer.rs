@@ -11,7 +11,7 @@ use crate::domain::{
     FileRecord, ObjectType, ScanErrorRecord, ScanMetadata, ScanProgress, ScanState,
 };
 use crate::error::{AppError, AppResult};
-use crate::scan::ScanSink;
+use crate::scan::{PipelineWriter, ScanSink};
 
 use super::codec::{enum_to_text, u64_to_db};
 use super::scan_db::{read_metadata, ScanDb, SCAN_DB_SECONDARY_INDEXES};
@@ -67,6 +67,24 @@ impl ScanWriter {
         };
         writer.set_state(ScanState::Running)?;
         Ok(writer)
+    }
+
+    /// Re-attach to a database left non-terminal by a previous process
+    /// (crash recovery). Does not touch the state; the caller finalizes.
+    pub fn resume(db: ScanDb) -> AppResult<Self> {
+        if db.is_read_only() {
+            return Err(AppError::database(
+                "SCAN_DB_READ_ONLY",
+                "Cannot write to a read-only scan database",
+            ));
+        }
+        let meta = db.metadata()?;
+        Ok(Self {
+            db,
+            records_written: meta.file_count + meta.folder_count,
+            errors_written: meta.error_count,
+            finalized: false,
+        })
     }
 
     pub fn db(&self) -> &ScanDb {
@@ -237,6 +255,20 @@ impl ScanSink for ScanWriter {
         // Counters are maintained transactionally in `write_records` /
         // `write_errors`; progress snapshots are for the event stream only.
         Ok(())
+    }
+}
+
+impl PipelineWriter for ScanWriter {
+    fn write_records(&mut self, batch: &[FileRecord]) -> AppResult<()> {
+        ScanWriter::write_records(self, batch)
+    }
+
+    fn write_errors(&mut self, errors: &[ScanErrorRecord]) -> AppResult<()> {
+        ScanWriter::write_errors(self, errors)
+    }
+
+    fn finalize(self: Box<Self>, state: ScanState, completed_at: i64) -> AppResult<()> {
+        ScanWriter::finalize(*self, state, completed_at).map(|_| ())
     }
 }
 

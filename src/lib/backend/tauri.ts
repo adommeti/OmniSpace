@@ -9,9 +9,11 @@ import {
 import type { OmniSpaceBackend } from "./types";
 
 /**
- * Real backend: thin mapping onto typed Tauri command wrappers. The Rust
- * handlers for these commands ship with the Windows scanner phase; until then
- * calls reject with a typed `AppError` from the IPC layer.
+ * Real backend: thin mapping onto typed Tauri command wrappers. Scan lifecycle
+ * (`list_scans`, `get_scan`, `start_scans`, `cancel_scan`, `scan://*` events)
+ * and the query family exist in Rust (Phases 03–04, mock scanner on every
+ * platform until the Windows enumerator lands); location/settings commands
+ * still reject with a typed `AppError` from the IPC layer.
  */
 export function createTauriBackend(): OmniSpaceBackend {
   return {

@@ -9,12 +9,14 @@ Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
 
 ## Status
 
-Phases 00–03 done: shell and design system, add-location wizard against a
-simulated backend, and the Rust data foundation (catalog + per-scan SQLite,
-batch writer, query service, typed query commands). Windows enumeration,
-duplicates, file operations, import/export and AI arrive in later phases. The
-production filesystem scanner is Windows-only; macOS/Linux builds use mock and
-fixture scanners for development and tests.
+Phases 00–04 done: shell and design system, add-location wizard against a
+simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
+writer, query service, typed query commands) and the scan orchestrator
+(bounded producer→writer pipeline, per-scan sessions, global worker budget,
+throttled `scan://*` events, crash recovery, `start_scans`/`cancel_scan`
+commands). Windows enumeration, duplicates, file operations, import/export
+and AI arrive in later phases. The production filesystem scanner is
+Windows-only; every platform currently scans deterministic mock trees.
 
 ## Prerequisites
 
@@ -61,6 +63,16 @@ cd src-tauri && cargo run --release --example query_bench -- 100000  # ~104k row
 It prints write throughput, per-query medians and `EXPLAIN QUERY PLAN` for the
 statement shapes; index decisions are recorded in `docs/adr/ADR-003`.
 
+Streaming a 2M-record mock scan through the bounded pipeline (no SQLite):
+
+```sh
+cd src-tauri && cargo test --release --test scan_pipeline -- --ignored
+```
+
+Scan resource bounds (batch size, queue depth, worker budget, progress event
+interval) live in `ScanResourceConfig` (`src-tauri/src/scan/config.rs`) and can
+be overridden through the catalog setting `scan.resources`; see `ADR-004`.
+
 Build the desktop binary without an installer: `pnpm tauri build --no-bundle`.
 Installer (MSI/NSIS) generation is only authoritative from Windows CI.
 
@@ -106,10 +118,11 @@ src/                 React frontend
 src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
   src/db/            catalog.db + per-scan SQLite: migrations, ScanWriter, codec
   src/query/         QueryService trait + SQLite implementation (sole read path)
+  src/scan/          ScanManager/sessions, bounded pipeline, worker budget, recovery, mock scanner
   src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
-  src/commands/      thin Tauri commands (app info, query)
+  src/commands/      thin Tauri commands (app info, scans, query)
   examples/          query_bench (2M-row fixture + timings + query plans)
-  tests/             database integration tests
+  tests/             database + scan pipeline integration tests
 docs/adr/            architecture decision records
 .github/workflows/   CI: ubuntu/macOS checks + Windows build job
 ```

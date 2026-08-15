@@ -115,10 +115,7 @@ where
     T: Send + 'static,
     F: FnOnce(&AppState) -> AppResult<T> + Send + 'static,
 {
-    let snapshot = AppState {
-        dirs: state.dirs.clone(),
-        query: state.query.clone(),
-    };
+    let snapshot = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || f(&snapshot))
         .await
         .map_err(|e| {

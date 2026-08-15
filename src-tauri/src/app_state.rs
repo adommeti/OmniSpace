@@ -3,29 +3,83 @@
 //! Constructed once in `build_app().setup` from the platform app-local data
 //! directory and registered via `app.manage(...)`. Commands borrow it through
 //! `tauri::State<'_, AppState>`; the plain-function command bodies take
-//! `&AppState` so they are testable without a Tauri runtime.
+//! `&AppState` so they are testable without a Tauri runtime. Every field is
+//! cheap to clone (`Arc`s) so command wrappers can move a copy onto the
+//! blocking pool.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::db::AppDirs;
+use crate::db::{AppDirs, CatalogDb};
 use crate::error::AppResult;
 use crate::query::SqliteQueryService;
+use crate::scan::{
+    recover_incomplete_scans, MockScannerFactory, NoopEvents, RecoveredScan, ScanEventSink,
+    ScanManager, ScanResourceConfig, ScannerFactory, SCAN_RESOURCES_SETTING_KEY,
+};
 
+#[derive(Clone)]
 pub struct AppState {
     pub dirs: AppDirs,
     /// Sole read path for the UI (ARCHITECTURE.md §9).
     pub query: Arc<SqliteQueryService>,
+    pub catalog: Arc<Mutex<CatalogDb>>,
+    pub scans: Arc<ScanManager>,
+    pub scanners: Arc<dyn ScannerFactory>,
 }
 
 impl AppState {
-    /// Ensure the storage layout under `root` exists and wire the query
-    /// service to it. The catalog DB is opened in a later phase.
+    /// Headless state (events discarded). Used by tests and tools.
     pub fn new(root: PathBuf) -> AppResult<Self> {
+        Self::with_events(root, Arc::new(NoopEvents))
+    }
+
+    /// Ensure the storage layout under `root` exists, open the catalog, load
+    /// the resource configuration and wire the query service + scan manager.
+    pub fn with_events(root: PathBuf, events: Arc<dyn ScanEventSink>) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
+        let catalog = CatalogDb::open(dirs.catalog_db())?;
+        let config = catalog
+            .get_setting::<ScanResourceConfig>(SCAN_RESOURCES_SETTING_KEY)
+            .unwrap_or(None)
+            .unwrap_or_default()
+            .validated();
+        let catalog = Arc::new(Mutex::new(catalog));
         let query = Arc::new(SqliteQueryService::new(dirs.clone()));
-        Ok(Self { dirs, query })
+        let scans = Arc::new(ScanManager::new(
+            config,
+            dirs.clone(),
+            Arc::clone(&catalog),
+            events,
+        ));
+        Ok(Self {
+            dirs,
+            query,
+            catalog,
+            scans,
+            scanners: Arc::new(MockScannerFactory::default()),
+        })
+    }
+
+    /// Discover scans left incomplete by a previous process and label them.
+    /// Holds the catalog lock for the duration; call once at start-up from a
+    /// background thread.
+    pub fn recover_incomplete_scans(&self) -> AppResult<Vec<RecoveredScan>> {
+        let live: HashSet<_> = self
+            .scans
+            .list_sessions()
+            .into_iter()
+            .map(|s| s.scan_id)
+            .collect();
+        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let recovered =
+            recover_incomplete_scans(&self.dirs, &catalog, &live, crate::scan::time::now_ms())?;
+        for r in &recovered {
+            self.query.evict(&r.scan_id);
+        }
+        Ok(recovered)
     }
 }
 
@@ -35,10 +89,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn new_creates_layout() {
+    fn new_creates_layout_and_opens_catalog() {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::new(tmp.path().join("OmniSpace")).unwrap();
         assert!(state.dirs.scans_dir().is_dir());
         assert!(state.dirs.logs_dir().is_dir());
+        assert!(state.dirs.catalog_db().is_file());
+        assert_eq!(state.scans.config().batch_size, 2_000);
+        assert!(state.recover_incomplete_scans().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resource_config_is_read_from_catalog_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("OmniSpace");
+        {
+            let dirs = AppDirs::new(&root);
+            dirs.ensure().unwrap();
+            let catalog = CatalogDb::open(dirs.catalog_db()).unwrap();
+            catalog
+                .set_setting(
+                    SCAN_RESOURCES_SETTING_KEY,
+                    &serde_json::json!({"batchSize": 500, "queueCapacityBatches": 9999}),
+                    1,
+                )
+                .unwrap();
+        }
+        let state = AppState::new(root).unwrap();
+        assert_eq!(state.scans.config().batch_size, 500);
+        assert_eq!(state.scans.config().queue_capacity_batches, 64, "clamped");
     }
 }

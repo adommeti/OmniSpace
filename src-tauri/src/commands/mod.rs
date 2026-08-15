@@ -4,6 +4,8 @@
 //! Command families:
 //!
 //! * `app` — application/diagnostic info (`get_app_info`).
+//! * `scans` — scan lifecycle (`list_scans`, `get_scan`, `start_scans`,
+//!   `cancel_scan`); events `scan://progress` and `scan://state`.
 //! * `query` — read-only scan queries over managed [`crate::app_state::AppState`]
 //!   (`get_scope_summary`, `list_children`, `get_largest_files`, `search_nodes`,
 //!   `get_extension_breakdown`, `get_age_breakdown`, `get_owner_breakdown`,
@@ -14,6 +16,7 @@
 
 mod app;
 pub mod query;
+pub mod scans;
 
 pub use app::get_app_info;
 
@@ -21,6 +24,10 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
 {
     tauri::generate_handler![
         app::get_app_info,
+        scans::list_scans,
+        scans::get_scan,
+        scans::start_scans,
+        scans::cancel_scan,
         query::get_scope_summary,
         query::list_children,
         query::get_largest_files,
