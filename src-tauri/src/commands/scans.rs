@@ -1,10 +1,12 @@
 //! `scans` command family: `list_scans`, `get_scan`, `start_scans`,
-//! `cancel_scan`. Thin wrappers over `ScanManager` / `scan::api`.
+//! `cancel_scan`, `pause_scan`, `resume_scan` and `get_scan_diagnostics`.
+//! Thin wrappers over `ScanManager` / `scan::api`.
 
 use tauri::State;
 
 use crate::app_state::AppState;
 use crate::db::paths::validate_scan_id;
+use crate::diagnostics::{scan_diagnostics, ScanDiagnostics};
 use crate::domain::ScanId;
 use crate::error::{AppError, AppResult};
 use crate::scan::{ScanSummary, StartScansRequest, StartScansResponse};
@@ -29,6 +31,23 @@ pub fn start(state: &AppState, request: &StartScansRequest) -> AppResult<StartSc
 pub fn cancel(state: &AppState, scan_id: &ScanId) -> AppResult<()> {
     validate_scan_id(scan_id)?;
     state.scans.cancel(scan_id).map(|_| ())
+}
+
+pub fn pause(state: &AppState, scan_id: &ScanId) -> AppResult<ScanSummary> {
+    validate_scan_id(scan_id)?;
+    state.scans.pause(scan_id)?;
+    state.scans.summary(scan_id)
+}
+
+pub fn resume(state: &AppState, scan_id: &ScanId) -> AppResult<ScanSummary> {
+    validate_scan_id(scan_id)?;
+    state.scans.resume(scan_id)?;
+    state.scans.summary(scan_id)
+}
+
+/// Live resource/throughput picture for the active-scan dashboard (FR-1400).
+pub fn diagnostics(state: &AppState) -> AppResult<ScanDiagnostics> {
+    Ok(scan_diagnostics(&state.scans, crate::scan::time::now_ms()))
 }
 
 // ---------------------------------------------------------------------------
@@ -70,6 +89,21 @@ pub async fn start_scans(
 #[tauri::command]
 pub async fn cancel_scan(state: State<'_, AppState>, scan_id: ScanId) -> AppResult<()> {
     blocking(&state, move |s| cancel(s, &scan_id)).await
+}
+
+#[tauri::command]
+pub async fn pause_scan(state: State<'_, AppState>, scan_id: ScanId) -> AppResult<ScanSummary> {
+    blocking(&state, move |s| pause(s, &scan_id)).await
+}
+
+#[tauri::command]
+pub async fn resume_scan(state: State<'_, AppState>, scan_id: ScanId) -> AppResult<ScanSummary> {
+    blocking(&state, move |s| resume(s, &scan_id)).await
+}
+
+#[tauri::command]
+pub async fn get_scan_diagnostics(state: State<'_, AppState>) -> AppResult<ScanDiagnostics> {
+    blocking(&state, diagnostics).await
 }
 
 #[cfg(test)]
@@ -146,6 +180,28 @@ mod tests {
             .unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].display_path, "D:\\Data");
+    }
+
+    #[test]
+    fn pause_is_refused_when_the_scan_cannot_honour_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = small_state(&tmp);
+        let response = start(&state, &request(&["D:\\Data"])).unwrap();
+        let id = response.started[0].scan_id.clone();
+        state.scans.wait(&id, Duration::from_secs(60)).unwrap();
+        // Finished scans have nothing to park: an honest error, not a no-op.
+        assert_eq!(pause(&state, &id).unwrap_err().code, "SCAN_NOT_PAUSABLE");
+        assert_eq!(resume(&state, &id).unwrap_err().code, "SCAN_NOT_PAUSED");
+        assert_eq!(
+            pause(&state, &ScanId::new("missing")).unwrap_err().code,
+            "SCAN_NOT_FOUND"
+        );
+
+        let diagnostics = diagnostics(&state).unwrap();
+        assert_eq!(diagnostics.running_scans, 0);
+        assert!(diagnostics.resources.metadata_workers.capacity >= 1);
+        assert_eq!(diagnostics.sessions.len(), 1);
+        assert!(diagnostics.sessions[0].metrics.records_written > 0);
     }
 
     #[test]

@@ -20,6 +20,9 @@ export const COMMANDS = {
   getScan: "get_scan",
   startScans: "start_scans",
   cancelScan: "cancel_scan",
+  pauseScan: "pause_scan",
+  resumeScan: "resume_scan",
+  getScanDiagnostics: "get_scan_diagnostics",
   // Query service (Phase 03)
   getScopeSummary: "get_scope_summary",
   listChildren: "list_children",

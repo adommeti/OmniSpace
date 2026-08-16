@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
 use crate::domain::{
-    CancellationToken, FileRecord, NodeId, ObjectType, ScanErrorRecord, ScanOptions, ScanPhase,
+    FileRecord, NodeId, ObjectType, ScanControl, ScanErrorRecord, ScanOptions, ScanPhase,
     ScanProgress, ScanTarget,
 };
 use crate::error::{AppError, ErrorCategory};
@@ -135,7 +135,7 @@ struct Shared<L> {
     config: EnumeratorConfig,
     options: ScanOptions,
     exclusions: Exclusions,
-    cancellation: CancellationToken,
+    control: ScanControl,
     frontier: Mutex<Frontier>,
     changed: Condvar,
     next_id: AtomicI64,
@@ -222,12 +222,20 @@ struct Worker<'a, L: DirectoryLister> {
 
 impl<L: DirectoryLister> Worker<'_, L> {
     fn run(mut self) -> Result<(), Stop> {
-        while let Some(job) = self.shared.take_job() {
+        loop {
+            // Job boundary: every directory handle is closed here, so this is
+            // the only safe place to park a paused scan (an idle SMB handle
+            // can be dropped by the server).
+            if !self.shared.control.wait_while_paused() {
+                return Err(Stop::Cancelled);
+            }
+            let Some(job) = self.shared.take_job() else {
+                return Ok(());
+            };
             let result = self.process(job);
             self.shared.finish_job();
             result?;
         }
-        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Stop> {
@@ -270,7 +278,7 @@ impl<L: DirectoryLister> Worker<'_, L> {
     }
 
     fn check_cancelled(&self) -> Result<(), Stop> {
-        if self.shared.cancellation.is_cancelled() {
+        if self.shared.control.is_cancelled() {
             Err(Stop::Cancelled)
         } else {
             Ok(())
@@ -550,11 +558,9 @@ impl Collector<'_> {
 }
 
 fn root_failure(target: &ScanTarget, err: OsError) -> AppError {
-    let category = match err.code {
-        Some(5) => ErrorCategory::Permission, // ERROR_ACCESS_DENIED
-        Some(51..=71) | Some(1231) => ErrorCategory::Network, // network family
-        _ => ErrorCategory::Filesystem,
-    };
+    let category = err
+        .os_code_i32()
+        .map_or(ErrorCategory::Filesystem, ErrorCategory::for_os_code);
     let mut app = AppError::new(
         category,
         "SCAN_ROOT_INACCESSIBLE",
@@ -574,9 +580,9 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
         target: &ScanTarget,
         options: &ScanOptions,
         sink: &mut dyn ScanSink,
-        cancellation: &CancellationToken,
+        control: &ScanControl,
     ) -> Result<ScanOutcome, ScanFailure> {
-        if cancellation.is_cancelled() {
+        if control.is_cancelled() {
             return Err(ScanFailure::Cancelled);
         }
         let root_path = WinPath::from_internal(&target.internal_path);
@@ -594,7 +600,7 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
             config: self.config,
             options: options.clone(),
             exclusions: Exclusions::new(&options.exclusions),
-            cancellation: cancellation.clone(),
+            control: control.clone(),
             frontier: Mutex::new(Frontier {
                 jobs: vec![DirJob {
                     path: root_path,
@@ -698,7 +704,7 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
         if let Some(err) = root_error {
             return Err(ScanFailure::RootInaccessible(root_failure(target, err)));
         }
-        if cancellation.is_cancelled() {
+        if control.is_cancelled() {
             return Err(ScanFailure::Cancelled);
         }
         if panicked {
@@ -754,12 +760,7 @@ mod tests {
     ) -> (Result<ScanOutcome, ScanFailure>, CollectingSink) {
         let scanner = WindowsDirectoryScanner::with_lister(Arc::clone(fs), config);
         let mut sink = CollectingSink::default();
-        let result = scanner.scan(
-            &target(display),
-            options,
-            &mut sink,
-            &CancellationToken::new(),
-        );
+        let result = scanner.scan(&target(display), options, &mut sink, &ScanControl::new());
         (result, sink)
     }
 
@@ -890,7 +891,7 @@ mod tests {
         }
         let mut sink = SizeSink(CollectingSink::default(), Vec::new());
         scanner
-            .scan(&target(ROOT), &opts, &mut sink, &CancellationToken::new())
+            .scan(&target(ROOT), &opts, &mut sink, &ScanControl::new())
             .unwrap();
         assert_eq!(sink.0.records.len(), 215);
         assert!(sink.1.iter().all(|n| *n <= 7), "{:?}", sink.1);
@@ -1002,17 +1003,17 @@ mod tests {
             ..EnumeratorConfig::default()
         };
         let scanner = WindowsDirectoryScanner::with_lister(Arc::clone(&fs), cfg);
-        let token = CancellationToken::new();
+        let control = ScanControl::new();
         let canceller = {
-            let token = token.clone();
+            let control = control.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(60));
-                token.cancel();
+                control.cancel();
             })
         };
         let started = Instant::now();
         let mut sink = CollectingSink::default();
-        let result = scanner.scan(&target(ROOT), &options(4), &mut sink, &token);
+        let result = scanner.scan(&target(ROOT), &options(4), &mut sink, &control);
         canceller.join().unwrap();
         assert!(matches!(result, Err(ScanFailure::Cancelled)));
         assert!(
@@ -1051,12 +1052,7 @@ mod tests {
         let scanner = WindowsDirectoryScanner::with_lister(Arc::clone(&fs), cfg);
         let mut sink = FailingSink(0);
         let started = Instant::now();
-        let result = scanner.scan(
-            &target(ROOT),
-            &options(4),
-            &mut sink,
-            &CancellationToken::new(),
-        );
+        let result = scanner.scan(&target(ROOT), &options(4), &mut sink, &ScanControl::new());
         assert!(matches!(result, Err(ScanFailure::Sink(e)) if e.code == "DISK_FULL"));
         assert!(started.elapsed() < Duration::from_secs(5));
     }

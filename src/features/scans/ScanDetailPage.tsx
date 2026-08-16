@@ -1,4 +1,4 @@
-import { ArrowLeft, Square } from "lucide-react";
+import { ArrowLeft, Pause, Play, Square } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 
 import type { WorkspaceView } from "@/app/routes";
@@ -14,9 +14,9 @@ import { formatDateTime, formatDuration } from "@/lib/formatting/date";
 import { formatCount } from "@/lib/formatting/number";
 import { SCAN_PROFILE_DESCRIPTORS } from "@/lib/scan-profiles";
 import { PHASE_LABELS } from "@/lib/scan-state";
-import { isActiveScan, toAppError } from "@/lib/tauri";
+import { canPauseScan, isActiveScan, toAppError } from "@/lib/tauri";
 
-import { useCancelScan, useScan } from "./hooks";
+import { useCancelScan, usePauseScan, useResumeScan, useScan } from "./hooks";
 import { scanProgressPercent } from "./progress";
 
 interface ScanDetailPageProps {
@@ -41,6 +41,8 @@ export function ScanDetailPage({
 }: ScanDetailPageProps) {
   const scan = useScan(scanId);
   const cancel = useCancelScan();
+  const pause = usePauseScan();
+  const resume = useResumeScan();
   const now = useNow(1_000);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const workspaceState = useMemo(() => workspaceStateFromRoute(view, params), [view, params]);
@@ -77,6 +79,7 @@ export function ScanDetailPage({
   const s = scan.data;
   const active = isActiveScan(s);
   const cancelling = s.state === "cancelling";
+  const paused = s.state === "paused";
   const percent = scanProgressPercent(s);
   const phase = s.progress ? PHASE_LABELS[s.progress.phase] : undefined;
 
@@ -111,15 +114,38 @@ export function ScanDetailPage({
           </span>
         </div>
         {active && (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setConfirmOpen(true)}
-            disabled={cancelling}
-            aria-label={`Cancel scan ${s.displayName}`}
-          >
-            <Square aria-hidden="true" /> {cancelling ? "Cancelling…" : "Cancel scan"}
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            {paused ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => resume.mutate(s.scanId)}
+                aria-label={`Resume scan ${s.displayName}`}
+              >
+                <Play aria-hidden="true" /> Resume
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => pause.mutate(s.scanId)}
+                disabled={!canPauseScan(s) || s.pauseRequested === true}
+                title="Park the scan and release its workers; results stay browsable"
+                aria-label={`Pause scan ${s.displayName}`}
+              >
+                <Pause aria-hidden="true" /> {s.pauseRequested === true ? "Pausing…" : "Pause scan"}
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmOpen(true)}
+              disabled={cancelling}
+              aria-label={`Cancel scan ${s.displayName}`}
+            >
+              <Square aria-hidden="true" /> {cancelling ? "Cancelling…" : "Cancel scan"}
+            </Button>
+          </div>
         )}
       </header>
 
@@ -127,14 +153,18 @@ export function ScanDetailPage({
         <div className="bg-card flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2">
           <ProgressRow
             label={`Scan progress for ${s.displayName}`}
-            value={cancelling ? null : percent}
-            tone={cancelling ? "warning" : "default"}
+            value={cancelling || paused ? null : percent}
+            tone={cancelling || paused ? "warning" : "default"}
             caption={
               cancelling
                 ? "Stopping and flushing committed batches…"
-                : `${phase ?? "Queued"} · ${formatCount(s.fileCount)} files so far · results below are provisional`
+                : paused
+                  ? `Paused · ${formatCount(s.fileCount)} files so far · workers released to other scans`
+                  : `${phase ?? "Queued"} · ${formatCount(s.fileCount)} files so far · results below are provisional`
             }
-            detail={percent === null || cancelling ? undefined : `${Math.round(percent)}%`}
+            detail={
+              percent === null || cancelling || paused ? undefined : `${Math.round(percent)}%`
+            }
           />
           {s.progress?.currentPath && (
             <p
@@ -149,7 +179,19 @@ export function ScanDetailPage({
         </div>
       )}
 
-      {s.failure && <ErrorState compact error={s.failure} title="Scan failed" />}
+      {s.failure && (
+        <ErrorState
+          compact
+          error={s.failure}
+          title={
+            s.state === "completedWithErrors"
+              ? "Scan ended early — everything scanned so far was kept"
+              : s.state === "failed"
+                ? "Scan failed"
+                : "Scan reported a problem"
+          }
+        />
+      )}
 
       {hasData ? (
         <ScanWorkspace

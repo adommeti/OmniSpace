@@ -229,7 +229,7 @@ pub async fn get_node_ancestry(
 mod tests {
     use super::*;
     use crate::db::{NewScan, ScanDb, ScanWriter};
-    use crate::domain::{CancellationToken, ScanProfile, ScanState, TargetKind};
+    use crate::domain::{ScanControl, ScanProfile, ScanState, TargetKind};
     use crate::fixtures::{generate, FixtureManifest, FixtureSpec};
     use crate::query::{NodeFilter, MAX_PAGE_SIZE};
 
@@ -253,7 +253,7 @@ mod tests {
         )
         .unwrap();
         let mut writer = ScanWriter::new(db).unwrap();
-        let manifest = generate(&spec, &mut writer, 97, &CancellationToken::new()).unwrap();
+        let manifest = generate(&spec, &mut writer, 97, &ScanControl::new()).unwrap();
         writer
             .finalize(ScanState::CompletedWithErrors, 2_000)
             .unwrap();

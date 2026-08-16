@@ -17,7 +17,7 @@ use tempfile::TempDir;
 
 use omnispace_lib::db::{AppDirs, CatalogDb, CatalogScan, NewScan, ScanDb, ScanWriter};
 use omnispace_lib::domain::{
-    CancellationToken, FileRecord, NodeId, ObjectType, ScanErrorRecord, ScanId, ScanMetadata,
+    FileRecord, NodeId, ObjectType, ScanControl, ScanErrorRecord, ScanId, ScanMetadata,
     ScanOptions, ScanPhase, ScanProfile, ScanProgress, ScanSource, ScanState, ScanTarget,
     TargetKind,
 };
@@ -94,6 +94,8 @@ fn config(
         batch_size: 100,
         queue_capacity_batches: 2,
         progress_interval_ms: 50,
+        heartbeat_interval_ms: 1_000,
+        ..ScanResourceConfig::default()
     }
 }
 
@@ -123,7 +125,7 @@ fn spec_with_files(seed: u64, files: u64) -> FixtureSpec {
 /// independently of SQL.
 fn expected(spec: &FixtureSpec) -> (FixtureManifest, CollectingSink) {
     let mut sink = CollectingSink::default();
-    let manifest = generate(spec, &mut sink, 100, &CancellationToken::new()).unwrap();
+    let manifest = generate(spec, &mut sink, 100, &ScanControl::new()).unwrap();
     (manifest, sink)
 }
 
@@ -215,7 +217,8 @@ fn run_generated_pipeline(
         target: target(),
         options: ScanOptions::default(),
         writer: Box::new(writer),
-        cancellation: CancellationToken::new(),
+        control: ScanControl::new(),
+        pause: None,
         config: pipeline_config,
         progress: ProgressCell::new(ScanPhase::Queued),
         on_progress: &mut on_progress,
@@ -309,8 +312,8 @@ fn three_concurrent_scans_complete_into_independent_databases() {
 
     assert_eq!(manager.active_count(), 0);
     assert_eq!(
-        manager.budget().available(),
-        manager.budget().capacity(),
+        manager.governor().snapshot().metadata_workers.available,
+        manager.governor().snapshot().metadata_workers.capacity,
         "every worker permit was returned"
     );
     assert_eq!(manager.prune_finished(), 3);
@@ -541,7 +544,8 @@ fn db_writer_failure_fails_the_scan_and_stops_the_scanner() {
         "only the batches that committed are stored"
     );
     assert_eq!(manager.active_count(), 0);
-    assert_eq!(manager.budget().available(), manager.budget().capacity());
+    let workers = manager.governor().snapshot().metadata_workers;
+    assert_eq!(workers.available, workers.capacity);
 }
 
 // ---------------------------------------------------------------------------
@@ -618,6 +622,7 @@ fn backpressure_bounds_queue_depth_and_memory() {
             batch_size: 100,
             queue_capacity_batches: 4,
             progress_interval: Duration::from_millis(50),
+            ..PipelineConfig::default()
         },
         CountingWriter {
             delay_per_batch: Duration::from_millis(3),
@@ -651,6 +656,7 @@ fn queue_capacity_one_still_completes() {
             batch_size: 100,
             queue_capacity_batches: 1,
             progress_interval: Duration::from_millis(50),
+            ..PipelineConfig::default()
         },
         CountingWriter {
             delay_per_batch: Duration::from_millis(5),
@@ -781,11 +787,14 @@ fn concurrency_limit_and_budget_queueing() {
     // Long enough (~1 s) that the second scan is observably held back.
     let long_spec = spec_with_files(31, 100_000);
 
-    // --- a single-slot manager refuses a second scan ------------------------
+    // --- a single-slot manager queues the second scan and runs it after ----
     {
         let events = Arc::new(CollectingEvents::default());
         let (_tmp, manager, _dirs, _catalog) = manager(
-            config(1, 4, 2),
+            ScanResourceConfig {
+                max_registered_scans: 2,
+                ..config(1, 4, 2)
+            },
             Arc::clone(&events) as Arc<dyn ScanEventSink>,
         );
         let first = start(
@@ -796,27 +805,52 @@ fn concurrency_limit_and_budget_queueing() {
         )
         .unwrap()
         .scan_id;
-        let err = start(
+        let second = start(
             &manager,
             Arc::new(MockScanner::generated(FixtureSpec::tiny(1))),
             "second",
             ScanOptions::default(),
         )
+        .unwrap()
+        .scan_id;
+        assert_eq!(manager.snapshot(&second).unwrap().state, ScanState::Queued);
+        assert_eq!(
+            manager.governor().running_scans(),
+            1,
+            "one slot, one runner"
+        );
+
+        // A third one exceeds the registered-scan cap and is refused outright
+        // rather than growing the backlog.
+        let err = start(
+            &manager,
+            Arc::new(MockScanner::generated(FixtureSpec::tiny(2))),
+            "third",
+            ScanOptions::default(),
+        )
         .unwrap_err();
         assert_eq!(err.code, "SCAN_LIMIT_REACHED");
         assert!(err.retryable, "the caller may retry once a slot frees");
-        assert_eq!(manager.list_summaries().unwrap().len(), 1);
+        assert_eq!(manager.list_summaries().unwrap().len(), 2);
 
         manager.cancel(&first).unwrap();
         assert_eq!(manager.wait(&first, WAIT), Some(ScanState::Cancelled));
+        assert_completed(manager.wait(&second, WAIT).expect("second ran after"));
     }
 
-    // --- a scan waits for worker permits before it starts running ----------
+    // --- the global budget is shared fairly, never monopolised -------------
     {
+        // Two permits, two slots: each running scan is guaranteed one worker
+        // even though both asked for two.
         let events = Arc::new(CollectingEvents::default());
         let (_tmp, manager, _dirs, _catalog) = manager(
             config(3, 2, 2),
             Arc::clone(&events) as Arc<dyn ScanEventSink>,
+        );
+        assert_eq!(
+            manager.config().max_concurrent_scans,
+            2,
+            "concurrency is clamped to the worker budget so nothing starves"
         );
         let options = ScanOptions {
             worker_budget: 2,
@@ -832,41 +866,47 @@ fn concurrency_limit_and_budget_queueing() {
         .scan_id;
         let second = start(
             &manager,
-            Arc::new(MockScanner::generated(spec_with_files(32, 500))),
-            "budget waiter",
+            Arc::new(MockScanner::generated(long_spec.clone())),
+            "budget sharer",
             options,
         )
         .unwrap()
         .scan_id;
 
         let deadline = Instant::now() + Duration::from_millis(2_000);
-        let mut saw_queued_behind_running = false;
+        let mut both_running = false;
         while Instant::now() < deadline {
-            let a = manager.snapshot(&first).unwrap().state;
-            let b = manager.snapshot(&second).unwrap().state;
-            if a == ScanState::Running && b == ScanState::Queued {
-                saw_queued_behind_running = true;
+            let a = manager.snapshot(&first).unwrap();
+            let b = manager.snapshot(&second).unwrap();
+            if a.state == ScanState::Running && b.state == ScanState::Running {
+                assert_eq!(a.workers, 1, "no scan takes more than its fair share");
+                assert_eq!(b.workers, 1);
+                assert_eq!(a.requested_workers, 2);
+                both_running = true;
                 break;
             }
             sleep(Duration::from_millis(5));
         }
-        assert!(
-            saw_queued_behind_running,
-            "the second scan must stay queued while the budget is exhausted"
-        );
-        assert_eq!(manager.budget().available(), 0);
+        assert!(both_running, "both scans must make progress simultaneously");
+        let workers = manager.governor().snapshot().metadata_workers;
+        assert_eq!(workers.in_use, 2);
+        assert_eq!(workers.available, 0, "the budget is never over-committed");
 
-        assert_completed(manager.wait(&first, WAIT).expect("first finished"));
-        assert_completed(manager.wait(&second, WAIT).expect("second finished"));
-        assert_eq!(manager.budget().available(), manager.budget().capacity());
+        manager.cancel(&first).unwrap();
+        manager.cancel(&second).unwrap();
+        assert_eq!(manager.wait(&first, WAIT), Some(ScanState::Cancelled));
+        assert_eq!(manager.wait(&second, WAIT), Some(ScanState::Cancelled));
+        let workers = manager.governor().snapshot().metadata_workers;
+        assert_eq!(workers.available, workers.capacity);
         assert_eq!(manager.active_count(), 0);
     }
 
     // --- cancelling a queued scan finalizes an empty, inspectable database --
     {
+        // One slot only, so the second scan is still waiting for admission.
         let events = Arc::new(CollectingEvents::default());
         let (_tmp, manager, dirs, catalog) = manager(
-            config(3, 2, 2),
+            config(1, 2, 2),
             Arc::clone(&events) as Arc<dyn ScanEventSink>,
         );
         let options = ScanOptions {
@@ -918,7 +958,7 @@ fn concurrency_limit_and_budget_queueing() {
 fn write_interrupted_db(dirs: &AppDirs, scan_id: &ScanId, spec: &FixtureSpec) -> FixtureManifest {
     let db = ScanDb::create(dirs.scan_db(scan_id).unwrap(), &new_scan(scan_id, spec)).unwrap();
     let mut writer = ScanWriter::new(db).unwrap();
-    let manifest = generate(spec, &mut writer, 100, &CancellationToken::new()).unwrap();
+    let manifest = generate(spec, &mut writer, 100, &ScanControl::new()).unwrap();
     drop(writer);
     manifest
 }
@@ -953,6 +993,9 @@ fn running_row(scan_id: &ScanId, started_at: i64, state: ScanState) -> CatalogSc
         allocated_bytes: None,
         error_count: 0,
         db_file: format!("scans/{}.db", scan_id.as_str()),
+        phase: Some(ScanPhase::Enumerating),
+        heartbeat_at: Some(started_at),
+        paused_ms: 0,
         failure: None,
     }
 }
@@ -987,7 +1030,7 @@ fn restart_recovery_labels_incomplete_databases() {
     )
     .unwrap();
     let mut writer = ScanWriter::new(db).unwrap();
-    generate(&spec, &mut writer, 100, &CancellationToken::new()).unwrap();
+    generate(&spec, &mut writer, 100, &ScanControl::new()).unwrap();
     writer.finalize(ScanState::Completed, 2_000).unwrap();
     let mut completed_row = running_row(&completed, 200, ScanState::Completed);
     completed_row.completed_at = Some(2_000);
@@ -1128,6 +1171,7 @@ fn two_million_record_mock_scan_streams_with_flat_memory() {
             batch_size: 2_000,
             queue_capacity_batches: 8,
             progress_interval: Duration::from_millis(250),
+            ..PipelineConfig::default()
         },
         CountingWriter::default(),
     );

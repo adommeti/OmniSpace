@@ -1,12 +1,29 @@
 import type {
   AppError,
+  PipelineMetrics,
+  ResourceSnapshot,
   ScanEvent,
   ScanOptions,
   ScanProgress,
+  ScanSessionSnapshot,
   ScanSummary,
   TargetKind,
 } from "@/lib/tauri";
 import { isActiveScan } from "@/lib/tauri";
+
+/** Mirrors the Rust governor's shape closely enough to drive the dashboard. */
+export interface MockResourceConfig {
+  /** Scans that may run at once (the rest stay queued). */
+  maxConcurrentScans: number;
+  /** Enumeration workers shared by every scan. */
+  metadataWorkers: number;
+  ownerWorkers: number;
+  networkWorkers: number;
+  maxWorkersPerScan: number;
+  maxWorkersPerNetworkScan: number;
+  batchSize: number;
+  queueCapacityBatches: number;
+}
 
 /** Deterministic 32-bit hash so the same path always simulates the same tree. */
 export function hashString(input: string): number {
@@ -97,6 +114,18 @@ interface InternalScan {
   ticks: number;
   /** Per-scan offset so concurrent scans show different synthetic paths. */
   pathSeed: number;
+  network: boolean;
+  /** Worker permits held (0 while queued or paused, like the Rust governor). */
+  workers: number;
+  requestedWorkers: number;
+  startedMs: number;
+  pausedMs: number;
+  pausedSince?: number;
+  pauses: number;
+  batches: number;
+  peakQueueDepth: number;
+  backpressureWaits: number;
+  progressEvents: number;
 }
 
 export interface StartSpec {
@@ -128,7 +157,7 @@ export class MockScanEngine {
 
   constructor(
     private readonly now: () => Date,
-    private readonly maxConcurrent: () => number,
+    private readonly resources: () => MockResourceConfig,
     seed: readonly ScanSummary[] = [],
   ) {
     for (const summary of seed) {
@@ -159,6 +188,7 @@ export class MockScanEngine {
         cancelTicks: 0,
         ticks: 0,
         pathSeed: hashString(summary.displayPath) % 13,
+        ...runtimeDefaults(summary, this.now().getTime()),
       });
     }
   }
@@ -249,6 +279,8 @@ export class MockScanEngine {
       ticks: 0,
       pathSeed: hashString(spec.displayPath) % 13,
       failure: spec.failure ? { after: 2, error: spec.failure } : undefined,
+      ...runtimeDefaults(summary, this.now().getTime()),
+      requestedWorkers: Math.max(1, RATE_BY_PRESET[spec.options.performancePreset] * 2),
     });
     this.emit("state", summary);
     this.promoteQueued();
@@ -259,8 +291,10 @@ export class MockScanEngine {
   cancel(scanId: string): boolean {
     const scan = this.scans.get(scanId);
     if (!scan || !isActiveScan(scan.summary)) return false;
-    if (scan.summary.state === "queued") {
+    if (scan.summary.state === "queued" || scan.summary.state === "paused") {
+      this.releaseWorkers(scan);
       this.finish(scan, "cancelled");
+      this.promoteQueued();
       return true;
     }
     if (scan.summary.state !== "cancelling") {
@@ -268,6 +302,70 @@ export class MockScanEngine {
       scan.cancelTicks = 0;
       this.emit("state", scan.summary);
     }
+    return true;
+  }
+
+  /**
+   * Park an enumerating scan. Like the Rust orchestrator it only works while
+   * the scan is still enumerating, and the parked scan gives its worker
+   * permits and its concurrency slot back.
+   */
+  pause(scanId: string): ScanSummary {
+    const scan = this.scans.get(scanId);
+    if (!scan) throw new Error("SCAN_NOT_FOUND");
+    if (scan.summary.state === "paused") return cloneSummary(scan.summary);
+    if (scan.summary.state !== "running" || scan.summary.progress?.phase !== "enumerating") {
+      throw new Error("SCAN_NOT_PAUSABLE");
+    }
+    this.releaseWorkers(scan);
+    scan.pauses += 1;
+    scan.pausedSince = this.now().getTime();
+    scan.summary.state = "paused";
+    delete scan.summary.pauseRequested;
+    this.emit("state", scan.summary);
+    // The freed slot goes to whoever is waiting.
+    this.promoteQueued();
+    return cloneSummary(scan.summary);
+  }
+
+  resume(scanId: string): ScanSummary {
+    const scan = this.scans.get(scanId);
+    if (!scan) throw new Error("SCAN_NOT_FOUND");
+    if (scan.summary.state !== "paused") throw new Error("SCAN_NOT_PAUSED");
+    if (scan.pausedSince !== undefined) {
+      scan.pausedMs += this.now().getTime() - scan.pausedSince;
+      scan.pausedSince = undefined;
+    }
+    // Re-queues: it runs again as soon as the machine has room.
+    scan.summary.state = "queued";
+    this.emit("state", scan.summary);
+    this.promoteQueued();
+    return cloneSummary(scan.summary);
+  }
+
+  /**
+   * Development/test hook: pretend the target share went away. The scan keeps
+   * everything committed so far and ends `completedWithErrors` with a
+   * retryable `TARGET_DISCONNECTED` failure, exactly like the Rust watchdog.
+   */
+  simulateDisconnect(scanId: string): boolean {
+    const scan = this.scans.get(scanId);
+    if (!scan || !isActiveScan(scan.summary)) return false;
+    const path = scan.summary.displayPath;
+    scan.summary.failure = {
+      code: "TARGET_DISCONNECTED",
+      category: "network",
+      message: `Lost the connection to ${path} while scanning`,
+      details:
+        "Everything scanned before the interruption was kept. Reconnect and scan again to complete it.",
+      retryable: true,
+      path,
+      osCode: 64,
+    };
+    if (scan.summary.progress) scan.summary.progress.errors += 8;
+    this.releaseWorkers(scan);
+    this.finish(scan, "completedWithErrors");
+    this.promoteQueued();
     return true;
   }
 
@@ -281,19 +379,124 @@ export class MockScanEngine {
     this.promoteQueued();
   }
 
+  /**
+   * Admission + the same fairness rule as the Rust governor: a promoted scan
+   * is guaranteed one worker and may take more only while one permit stays
+   * free for every still-empty scan slot.
+   */
   private promoteQueued(): void {
-    let running = [...this.scans.values()].filter(
-      (s) => s.summary.state === "running" || s.summary.state === "cancelling",
-    ).length;
+    const config = this.resources();
+    const runningScans = () =>
+      [...this.scans.values()].filter(
+        (s) => s.summary.state === "running" || s.summary.state === "cancelling",
+      );
+    let running = runningScans().length;
     for (const scan of this.scans.values()) {
-      if (running >= this.maxConcurrent()) break;
+      if (running >= config.maxConcurrentScans) break;
       if (scan.summary.state !== "queued") continue;
-      scan.summary.state = "running";
-      scan.summary.startedAt = this.now().toISOString();
-      if (scan.summary.progress) scan.summary.progress.phase = "enumerating";
       running += 1;
+      const used = runningScans().reduce((total, s) => total + s.workers, 0);
+      const available = Math.max(0, config.metadataWorkers - used);
+      const emptySlots = Math.max(0, config.maxConcurrentScans - running);
+      const cap = scan.network
+        ? Math.min(config.maxWorkersPerNetworkScan, config.networkWorkers)
+        : config.maxWorkersPerScan;
+      const wanted = Math.min(scan.requestedWorkers, cap);
+      scan.workers = Math.max(1, Math.min(wanted, Math.max(1, available - emptySlots)));
+      scan.summary.state = "running";
+      if (scan.summary.progress) scan.summary.progress.phase = "enumerating";
       this.emit("state", scan.summary);
     }
+  }
+
+  private releaseWorkers(scan: InternalScan): void {
+    scan.workers = 0;
+  }
+
+  /** Non-secret budget snapshot for the dashboard/diagnostics. */
+  resourceSnapshot(): ResourceSnapshot {
+    const config = this.resources();
+    const sessions = [...this.scans.values()];
+    const running = sessions.filter(
+      (s) => s.summary.state === "running" || s.summary.state === "cancelling",
+    );
+    const metadataUsed = running.reduce((total, s) => total + s.workers, 0);
+    const networkUsed = running.filter((s) => s.network).reduce((total, s) => total + s.workers, 0);
+    const ownerUsed = running.filter(
+      (s) => s.collectOwner && s.summary.progress?.phase === "enriching",
+    ).length;
+    const budget = (capacity: number, inUse: number, waits: number) => ({
+      capacity,
+      inUse: Math.min(inUse, capacity),
+      available: Math.max(0, capacity - inUse),
+      waits,
+    });
+    const queued = sessions.filter((s) => s.summary.state === "queued").length;
+    return {
+      admission: budget(config.maxConcurrentScans, running.length, queued),
+      metadataWorkers: budget(config.metadataWorkers, metadataUsed, queued),
+      networkWorkers: budget(config.networkWorkers, networkUsed, 0),
+      ownerWorkers: budget(config.ownerWorkers, ownerUsed, 0),
+      maxWorkersPerScan: config.maxWorkersPerScan,
+      maxWorkersPerNetworkScan: config.maxWorkersPerNetworkScan,
+      maxRegisteredScans: 16,
+      batchSize: config.batchSize,
+      queueCapacityBatches: config.queueCapacityBatches,
+    };
+  }
+
+  /** One entry per live session, mirroring `ScanSessionSnapshot` in Rust. */
+  sessions(): ScanSessionSnapshot[] {
+    const nowMs = this.now().getTime();
+    return [...this.scans.values()].map((scan) => {
+      const pausedMs = scan.pausedMs + (scan.pausedSince ? nowMs - scan.pausedSince : 0);
+      const workingMs = Math.max(1, nowMs - scan.startedMs - pausedMs);
+      const progress = scan.summary.progress ?? {
+        phase: "finalizing" as const,
+        filesSeen: scan.summary.fileCount,
+        foldersSeen: scan.summary.folderCount,
+        logicalBytes: scan.summary.logicalBytes,
+        allocatedBytes: scan.summary.allocatedBytes ?? 0,
+        recordsCommitted: scan.summary.fileCount + scan.summary.folderCount,
+        errors: scan.summary.errorCount,
+      };
+      const metrics: PipelineMetrics = {
+        batchesWritten: scan.batches,
+        recordsWritten: progress.recordsCommitted,
+        errorsWritten: progress.errors,
+        peakQueueDepth: scan.peakQueueDepth,
+        backpressureWaits: scan.backpressureWaits,
+        progressEvents: scan.progressEvents,
+        elapsedMs: Math.max(0, nowMs - scan.startedMs),
+        pausedMs,
+        pauses: scan.pauses,
+        networkErrorStreak: scan.summary.failure?.code === "TARGET_DISCONNECTED" ? 8 : 0,
+      };
+      return {
+        scanId: scan.summary.scanId,
+        displayName: scan.summary.displayName,
+        target: {
+          displayPath: scan.summary.displayPath,
+          internalPath: `\\?\${scan.summary.displayPath}`,
+          targetKind: scan.summary.targetKind,
+          scanProfile: scan.summary.profile,
+        },
+        state: scan.summary.state,
+        progress,
+        metrics,
+        workers: scan.workers,
+        requestedWorkers: scan.requestedWorkers,
+        waitingForResources: scan.summary.state === "queued",
+        network: scan.network,
+        pausable: scan.summary.state === "running" && progress.phase === "enumerating",
+        pauseRequested: scan.summary.pauseRequested ?? false,
+        pausedMs,
+        recordsPerSecond: (progress.recordsCommitted * 1_000) / workingMs,
+        bytesPerSecond: (progress.logicalBytes * 1_000) / workingMs,
+        heartbeatAt: nowMs,
+        failure: scan.summary.failure,
+      };
+    });
   }
 
   private step(scan: InternalScan): void {
@@ -339,6 +542,14 @@ export class MockScanEngine {
         }
         progress.recordsCommitted = progress.filesSeen + progress.foldersSeen;
         progress.errors += scan.tree.errorsPerTick;
+        const config = this.resources();
+        scan.batches += Math.max(1, Math.ceil(step / Math.max(1, config.batchSize)));
+        scan.peakQueueDepth = Math.min(
+          config.queueCapacityBatches + 1,
+          Math.max(scan.peakQueueDepth, scan.workers + 1),
+        );
+        // Network targets are the ones that make the writer wait.
+        if (scan.network && scan.ticks % 3 === 0) scan.backpressureWaits += 1;
         progress.currentPath = syntheticPath(summary.displayPath, scan.ticks + scan.pathSeed);
         if (seen + step >= scan.tree.totalObjects) {
           progress.phase = "aggregating";
@@ -367,6 +578,7 @@ export class MockScanEngine {
         return;
     }
     this.syncTotals(scan);
+    scan.progressEvents += 1;
     this.emit("progress", summary);
   }
 
@@ -382,6 +594,11 @@ export class MockScanEngine {
 
   private finish(scan: InternalScan, state: ScanSummary["state"]): void {
     this.syncTotals(scan);
+    this.releaseWorkers(scan);
+    if (scan.pausedSince !== undefined) {
+      scan.pausedMs += this.now().getTime() - scan.pausedSince;
+      scan.pausedSince = undefined;
+    }
     scan.summary.state = state;
     scan.summary.completedAt = this.now().toISOString();
     delete scan.summary.progress;
@@ -392,6 +609,38 @@ export class MockScanEngine {
     const event: ScanEvent = { kind, scan: cloneSummary(summary) };
     for (const listener of this.listeners) listener(event);
   }
+}
+
+/** Runtime counters a freshly registered/seeded scan starts with. */
+function runtimeDefaults(
+  summary: ScanSummary,
+  nowMs: number,
+): Pick<
+  InternalScan,
+  | "network"
+  | "workers"
+  | "requestedWorkers"
+  | "startedMs"
+  | "pausedMs"
+  | "pauses"
+  | "batches"
+  | "peakQueueDepth"
+  | "backpressureWaits"
+  | "progressEvents"
+> {
+  const startedMs = Date.parse(summary.startedAt);
+  return {
+    network: summary.targetKind === "uncPath" || summary.targetKind === "mappedDrive",
+    workers: summary.state === "running" ? 1 : 0,
+    requestedWorkers: 2,
+    startedMs: Number.isFinite(startedMs) ? startedMs : nowMs,
+    pausedMs: 0,
+    pauses: 0,
+    batches: 0,
+    peakQueueDepth: 0,
+    backpressureWaits: 0,
+    progressEvents: 0,
+  };
 }
 
 function cloneSummary(summary: ScanSummary): ScanSummary {

@@ -42,6 +42,24 @@ pub struct AppError {
     pub os_code: Option<i32>,
 }
 
+impl ErrorCategory {
+    /// Classify a Win32 error code. The 51–71 block plus 1231 are the network
+    /// family (`ERROR_BAD_NETPATH`, `ERROR_NETNAME_DELETED`,
+    /// `ERROR_UNEXP_NET_ERR`, `ERROR_NETWORK_UNREACHABLE`, ...), which is how a
+    /// share that goes away mid-scan reports itself.
+    pub fn for_os_code(code: i32) -> Self {
+        match code {
+            5 => ErrorCategory::Permission,
+            51..=71 | 1231 => ErrorCategory::Network,
+            _ => ErrorCategory::Filesystem,
+        }
+    }
+
+    pub fn is_network_os_code(code: i32) -> bool {
+        matches!(Self::for_os_code(code), ErrorCategory::Network)
+    }
+}
+
 pub type AppResult<T> = Result<T, AppError>;
 
 impl AppError {

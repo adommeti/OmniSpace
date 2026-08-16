@@ -20,20 +20,21 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::{AppDirs, CatalogDb, CatalogScan, NewScan, ScanDb, ScanWriter};
+use crate::db::{AppDirs, CatalogDb, CatalogScan, NewScan, ScanDb, ScanLifecycle, ScanWriter};
 use crate::domain::{
-    CancellationToken, ScanId, ScanOptions, ScanPhase, ScanProgress, ScanSource, ScanState,
-    ScanTarget,
+    ScanControl, ScanId, ScanOptions, ScanPhase, ScanProgress, ScanSource, ScanState, ScanTarget,
 };
 use crate::enrichment::{
     enrich_owners, OwnerEnricher, OwnerEnrichmentConfig, OwnerEnrichmentOutcome, SidResolver,
 };
 use crate::error::{AppError, AppResult, ErrorCategory};
 
-use super::budget::{AcquireError, WorkerBudget};
-use super::config::ScanResourceConfig;
+use super::budget::AcquireError;
+use super::config::{is_network_target, ScanResourceConfig};
+use super::governor::{ResourceSnapshot, ScanGovernor, WorkerGrant};
 use super::pipeline::{
-    run_pipeline, PipelineConfig, PipelineMetrics, PipelineOutcome, PipelineRun, ProgressCell,
+    run_pipeline, PauseCoordinator, PipelineConfig, PipelineMetrics, PipelineOutcome, PipelineRun,
+    ProgressCell,
 };
 use super::summary::{allocated_available, ScanEvent, ScanEventKind, ScanSummary};
 use super::time::now_ms;
@@ -91,17 +92,36 @@ impl ScanEventSink for CollectingEvents {
 // Session
 // ---------------------------------------------------------------------------
 
-/// Bounded, serialisable view of a live session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Bounded, serialisable view of a live session: what the active-scan
+/// dashboard and the diagnostics export are built from. Contains no secrets —
+/// paths and counters only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanSessionSnapshot {
     pub scan_id: ScanId,
+    pub display_name: String,
     pub target: ScanTarget,
     pub state: ScanState,
     pub progress: ScanProgress,
     pub metrics: PipelineMetrics,
-    /// Worker permits currently held (0 while queued or after completion).
+    /// Worker permits currently held (0 while queued, paused or finished).
     pub workers: usize,
+    /// Permits the scan asked for; smaller grants mean the machine is busy.
+    pub requested_workers: usize,
+    /// Waiting for a concurrency slot or for worker permits.
+    pub waiting_for_resources: bool,
+    /// SMB target: governed by the network budget/preset.
+    pub network: bool,
+    /// Pause is only offered while enumerating (see `ScanManager::pause`).
+    pub pausable: bool,
+    pub pause_requested: bool,
+    pub paused_ms: u64,
+    /// Records committed per second of working time (pauses excluded).
+    pub records_per_second: f64,
+    pub bytes_per_second: f64,
+    /// Unix ms of the last lifecycle heartbeat written to the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
 }
@@ -113,11 +133,20 @@ struct Session {
     source: ScanSource,
     started_at: i64,
     estimated_objects: Option<u64>,
-    cancellation: CancellationToken,
+    control: ScanControl,
     progress: Arc<ProgressCell>,
     state: Mutex<ScanState>,
     metrics: Mutex<PipelineMetrics>,
     workers: Mutex<usize>,
+    /// Permits asked for, and the count to restore when resuming.
+    requested_workers: Mutex<usize>,
+    /// Live worker permits; taken away while paused.
+    grant: Mutex<Option<WorkerGrant>>,
+    waiting_for_resources: Mutex<bool>,
+    paused_ms: Mutex<u64>,
+    paused_since: Mutex<Option<Instant>>,
+    heartbeat_at: Mutex<Option<i64>>,
+    last_heartbeat: Mutex<Option<Instant>>,
     failure: Mutex<Option<AppError>>,
     completed_at: Mutex<Option<i64>>,
     done: (Mutex<bool>, Condvar),
@@ -133,14 +162,93 @@ impl Session {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
+    fn set_workers(&self, workers: usize) {
+        *self.workers.lock().unwrap_or_else(PoisonError::into_inner) = workers;
+    }
+
+    fn set_waiting(&self, waiting: bool) {
+        *self
+            .waiting_for_resources
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = waiting;
+    }
+
+    /// Hand the worker permits back to the global budget (pause, completion).
+    fn release_grant(&self) {
+        let taken = self
+            .grant
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(taken);
+        self.set_workers(0);
+    }
+
+    fn hold_grant(&self, grant: WorkerGrant) {
+        self.set_workers(grant.workers());
+        *self.grant.lock().unwrap_or_else(PoisonError::into_inner) = Some(grant);
+    }
+
+    fn paused_total_ms(&self) -> u64 {
+        let base = *self
+            .paused_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let live = self
+            .paused_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(0, |t| t.elapsed().as_millis() as u64);
+        base + live
+    }
+
+    /// Pause is honoured at an enumeration job boundary only; once the scan is
+    /// aggregating/enriching/finalizing there is nothing left to park, so the
+    /// request is refused rather than silently ignored. `Queued` counts too:
+    /// the pipeline flips the phase to `Enumerating` a moment after the state
+    /// becomes `Running`, and a request in that window parks at the first
+    /// boundary like any other.
+    fn pausable(&self) -> bool {
+        matches!(self.state(), ScanState::Running)
+            && matches!(
+                self.progress.snapshot().phase,
+                ScanPhase::Queued | ScanPhase::Enumerating
+            )
+    }
+
     fn snapshot(&self) -> ScanSessionSnapshot {
+        let metrics = *self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
+        let progress = self.progress.snapshot();
+        let paused_ms = self.paused_total_ms();
+        let elapsed_ms = (now_ms() - self.started_at).max(0) as u64;
+        let working_ms = elapsed_ms.saturating_sub(paused_ms).max(1);
+        let records = progress.records_committed;
         ScanSessionSnapshot {
             scan_id: self.scan_id.clone(),
+            display_name: self.display_name.clone(),
             target: self.target.clone(),
             state: self.state(),
-            progress: self.progress.snapshot(),
-            metrics: *self.metrics.lock().unwrap_or_else(PoisonError::into_inner),
             workers: *self.workers.lock().unwrap_or_else(PoisonError::into_inner),
+            requested_workers: *self
+                .requested_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            waiting_for_resources: *self
+                .waiting_for_resources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            network: is_network_target(self.target.target_kind),
+            pausable: self.pausable(),
+            pause_requested: self.control.is_pause_requested(),
+            paused_ms,
+            records_per_second: records as f64 * 1_000.0 / working_ms as f64,
+            bytes_per_second: progress.logical_bytes as f64 * 1_000.0 / working_ms as f64,
+            heartbeat_at: *self
+                .heartbeat_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            progress,
+            metrics,
             failure: self
                 .failure
                 .lock()
@@ -175,6 +283,7 @@ impl Session {
             error_count: progress.errors,
             progress: (!state.is_terminal()).then_some(progress),
             estimated_objects: self.estimated_objects,
+            pause_requested: self.control.is_pause_requested() && state == ScanState::Running,
             failure: self
                 .failure
                 .lock()
@@ -206,7 +315,7 @@ pub struct StartScan {
 /// Owns every live `ScanSession`. Thread-safe; share via `Arc` in Tauri state.
 pub struct ScanManager {
     config: ScanResourceConfig,
-    budget: WorkerBudget,
+    governor: Arc<ScanGovernor>,
     dirs: AppDirs,
     catalog: Arc<Mutex<CatalogDb>>,
     events: Arc<dyn ScanEventSink>,
@@ -241,7 +350,7 @@ impl std::fmt::Debug for ScanManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScanManager")
             .field("config", &self.config)
-            .field("budget_available", &self.budget.available())
+            .field("resources", &self.governor.snapshot())
             .finish()
     }
 }
@@ -256,7 +365,7 @@ impl ScanManager {
         let config = config.validated();
         let (owner_enricher, sid_resolver) = default_owner_providers();
         Self {
-            budget: WorkerBudget::new(config.global_worker_budget),
+            governor: Arc::new(ScanGovernor::new(config)),
             config,
             dirs,
             catalog,
@@ -283,8 +392,14 @@ impl ScanManager {
         &self.config
     }
 
-    pub fn budget(&self) -> &WorkerBudget {
-        &self.budget
+    /// Global resource manager (worker budgets + admission control).
+    pub fn governor(&self) -> &Arc<ScanGovernor> {
+        &self.governor
+    }
+
+    /// Non-secret snapshot of the global budgets for diagnostics/dashboard.
+    pub fn resources(&self) -> ResourceSnapshot {
+        self.governor.snapshot()
     }
 
     pub fn dirs(&self) -> &AppDirs {
@@ -295,11 +410,15 @@ impl ScanManager {
         &self.catalog
     }
 
-    fn pipeline_config(&self) -> PipelineConfig {
+    fn pipeline_config(&self, kind: crate::domain::TargetKind) -> PipelineConfig {
         PipelineConfig {
             batch_size: self.config.batch_size,
             queue_capacity_batches: self.config.queue_capacity_batches,
             progress_interval: Duration::from_millis(self.config.progress_interval_ms),
+            // Only network targets can be "disconnected"; a burst of the same
+            // errors locally is not a reason to stop.
+            network_error_streak_limit: is_network_target(kind)
+                .then_some(self.config.network_error_streak_limit),
         }
     }
 
@@ -338,13 +457,16 @@ impl ScanManager {
                 .values()
                 .filter(|s| !s.state().is_terminal())
                 .count();
-            if active >= self.config.max_concurrent_scans {
+            // Running scans are capped by the governor (extra scans wait in
+            // `Queued`); this cap bounds how long that queue may get, so the
+            // process never accumulates unbounded waiting runner threads.
+            if active >= self.config.max_registered_scans {
                 return Err(AppError::new(
                     ErrorCategory::Operation,
                     "SCAN_LIMIT_REACHED",
                     format!(
-                        "At most {} scans may run concurrently",
-                        self.config.max_concurrent_scans
+                        "At most {} scans may be queued or running at once ({} run at a time)",
+                        self.config.max_registered_scans, self.config.max_concurrent_scans
                     ),
                 )
                 .retryable(true));
@@ -370,11 +492,18 @@ impl ScanManager {
                 source: ScanSource::Local,
                 started_at,
                 estimated_objects,
-                cancellation: CancellationToken::new(),
+                control: ScanControl::new(),
                 progress: ProgressCell::new(ScanPhase::Queued),
                 state: Mutex::new(ScanState::Queued),
                 metrics: Mutex::new(PipelineMetrics::default()),
                 workers: Mutex::new(0),
+                requested_workers: Mutex::new(0),
+                grant: Mutex::new(None),
+                waiting_for_resources: Mutex::new(true),
+                paused_ms: Mutex::new(0),
+                paused_since: Mutex::new(None),
+                heartbeat_at: Mutex::new(None),
+                last_heartbeat: Mutex::new(None),
                 failure: Mutex::new(None),
                 completed_at: Mutex::new(None),
                 done: (Mutex::new(false), Condvar::new()),
@@ -433,6 +562,9 @@ impl ScanManager {
             allocated_bytes: None,
             error_count: 0,
             db_file,
+            phase: Some(ScanPhase::Queued),
+            heartbeat_at: Some(started_at),
+            paused_ms: 0,
             failure: None,
         };
         if let Err(err) = self.with_catalog(|c| c.upsert_scan(&catalog_row)) {
@@ -468,7 +600,7 @@ impl ScanManager {
         Ok(session.summary())
     }
 
-    /// Runner thread body: acquire budget, run the pipeline, persist outcome.
+    /// Runner thread body: wait for resources, run the pipeline, persist outcome.
     fn run_session(
         self: Arc<Self>,
         session: Arc<Session>,
@@ -479,9 +611,17 @@ impl ScanManager {
         let manager = Arc::clone(&self);
         let s = Arc::clone(&session);
         let result = catch_unwind(AssertUnwindSafe(move || {
-            let requested = manager.config.workers_for(options.worker_budget);
-            let permit = match manager.budget.acquire(requested, &s.cancellation) {
-                Ok(p) => p,
+            let kind = s.target.target_kind;
+            let requested = manager
+                .config
+                .workers_for_target(kind, options.worker_budget);
+            *s.requested_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = requested;
+            // Blocks while the machine is at its concurrency limit: the scan
+            // stays `Queued` and holds nothing.
+            let grant = match manager.governor.grant(kind, requested, &s.control) {
+                Ok(grant) => grant,
                 Err(AcquireError::Cancelled) => {
                     // Cancelled while queued: persist an empty, inspectable DB.
                     let outcome = match writer.finalize(ScanState::Cancelled, now_ms()) {
@@ -491,8 +631,10 @@ impl ScanManager {
                     return outcome;
                 }
             };
-            options.worker_budget = permit.count();
-            *s.workers.lock().unwrap_or_else(PoisonError::into_inner) = permit.count();
+            let granted = grant.workers();
+            options.worker_budget = granted;
+            s.hold_grant(grant);
+            s.set_waiting(false);
             // A cancel that raced the acquire keeps `Cancelling`.
             if s.state() == ScanState::Queued {
                 s.set_state(ScanState::Running);
@@ -500,8 +642,16 @@ impl ScanManager {
             manager.emit(ScanEventKind::State, &s);
 
             let progress = Arc::clone(&s.progress);
-            let mut on_progress = |_: &ScanProgress| manager.emit(ScanEventKind::Progress, &s);
+            let mut on_progress = |_: &ScanProgress| {
+                manager.heartbeat(&s, false);
+                manager.emit(ScanEventKind::Progress, &s);
+            };
             let mut on_finalizing = || manager.emit(ScanEventKind::Progress, &s);
+            let mut pause = SessionPause {
+                manager: &manager,
+                session: &s,
+                workers: granted,
+            };
             let collect_owner = options.collect_owner;
             let PipelineOutcome {
                 mut state,
@@ -513,8 +663,9 @@ impl ScanManager {
                 target: s.target.clone(),
                 options,
                 writer: Box::new(writer),
-                cancellation: s.cancellation.clone(),
-                config: manager.pipeline_config(),
+                control: s.control.clone(),
+                config: manager.pipeline_config(kind),
+                pause: Some(&mut pause),
                 progress: Arc::clone(&progress),
                 on_progress: &mut on_progress,
                 on_finalizing: &mut on_finalizing,
@@ -522,15 +673,16 @@ impl ScanManager {
             });
             *s.metrics.lock().unwrap_or_else(PoisonError::into_inner) = metrics;
 
-            // Second phase: owner enrichment over the committed rows, still
-            // holding the scan's worker permits (PRD FR-402, ARCHITECTURE §12).
+            // Second phase: owner enrichment over the committed rows. It runs
+            // on its own budget (PRD FR-402, ARCHITECTURE §12) while the scan
+            // keeps its enumeration permits, which are dropped straight after.
             if collect_owner
                 && matches!(state, ScanState::Completed | ScanState::CompletedWithErrors)
-                && !s.cancellation.is_cancelled()
+                && !s.control.is_cancelled()
             {
                 progress.update(|p| p.phase = ScanPhase::Enriching);
                 manager.emit(ScanEventKind::Progress, &s);
-                match manager.run_owner_enrichment(&s, permit.count(), &progress) {
+                match manager.run_owner_enrichment(&s, &progress) {
                     Ok(outcome) => {
                         if outcome.errors > 0 {
                             state = ScanState::CompletedWithErrors;
@@ -544,8 +696,7 @@ impl ScanManager {
                     }
                 }
             }
-            drop(permit);
-            *s.workers.lock().unwrap_or_else(PoisonError::into_inner) = 0;
+            s.release_grant();
             (state, failure)
         }));
         let (state, failure) = result.unwrap_or_else(|_| {
@@ -563,12 +714,24 @@ impl ScanManager {
     fn run_owner_enrichment(
         &self,
         session: &Session,
-        workers: usize,
         progress: &ProgressCell,
     ) -> AppResult<OwnerEnrichmentOutcome> {
         let mut db = ScanDb::open(self.dirs.scan_db(&session.scan_id)?)?;
+        // Owner lookups are their own (small) budget: they hit the domain
+        // controller, not the disk, so they must not be sized by the
+        // enumeration grant.
+        let owners = self
+            .governor
+            .grant_owner(self.config.owner_worker_budget, &session.control)
+            .map_err(|AcquireError::Cancelled| {
+                AppError::new(
+                    ErrorCategory::Operation,
+                    "SCAN_CANCELLED",
+                    "Owner enrichment was cancelled",
+                )
+            })?;
         let config = OwnerEnrichmentConfig {
-            workers,
+            workers: owners.workers(),
             page_size: self.config.batch_size,
             ..OwnerEnrichmentConfig::default()
         };
@@ -586,10 +749,11 @@ impl ScanManager {
             self.owner_enricher.as_ref(),
             self.sid_resolver.as_ref(),
             config,
-            &session.cancellation,
+            session.control.cancellation(),
             &mut on_progress,
             now_ms,
         )?;
+        drop(owners);
         progress.update(|snap| {
             snap.enriched_nodes = outcome.nodes_visited;
             snap.errors = snap.errors.saturating_add(outcome.errors);
@@ -598,14 +762,95 @@ impl ScanManager {
         Ok(outcome)
     }
 
+    /// Persist lifecycle/recovery metadata for a live scan (PRD §12): phase,
+    /// heartbeat time and the counters committed so far. Throttled to
+    /// `heartbeat_interval_ms` so the shared catalog is touched rarely.
+    fn heartbeat(&self, session: &Session, force: bool) {
+        let interval = Duration::from_millis(self.config.heartbeat_interval_ms);
+        {
+            let mut last = session
+                .last_heartbeat
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !force && last.is_some_and(|t| t.elapsed() < interval) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let now = now_ms();
+        let progress = session.progress.snapshot();
+        let lifecycle = ScanLifecycle {
+            state: session.state(),
+            phase: Some(progress.phase),
+            heartbeat_at: Some(now),
+            paused_ms: session.paused_total_ms(),
+            file_count: progress.files_seen,
+            folder_count: progress.folders_seen,
+            logical_bytes: progress.logical_bytes,
+            error_count: progress.errors,
+        };
+        if self
+            .with_catalog(|c| c.update_scan_lifecycle(&session.scan_id, &lifecycle))
+            .is_ok()
+        {
+            *session
+                .heartbeat_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(now);
+        }
+    }
+
+    /// Ask a running scan to park at its next enumeration job boundary.
+    ///
+    /// Only enumerating scans can be paused: after that there is no producer
+    /// left to park, and a request that cannot be honoured is refused rather
+    /// than silently accepted.
+    pub fn pause(&self, scan_id: &ScanId) -> AppResult<ScanState> {
+        let session = self
+            .session(scan_id)
+            .ok_or_else(|| Self::not_found(scan_id))?;
+        let state = session.state();
+        if state == ScanState::Paused || session.control.is_pause_requested() {
+            return Ok(state);
+        }
+        if !session.pausable() {
+            return Err(AppError::new(
+                ErrorCategory::Operation,
+                "SCAN_NOT_PAUSABLE",
+                "This scan can no longer be paused; it has finished enumerating",
+            ));
+        }
+        session.control.request_pause();
+        // Visible immediately as "pausing" while the scanner reaches a
+        // boundary; the `paused` state event follows.
+        self.emit(ScanEventKind::State, &session);
+        Ok(session.state())
+    }
+
+    /// Resume a paused scan. It re-queues for the same worker allowance.
+    pub fn resume(&self, scan_id: &ScanId) -> AppResult<ScanState> {
+        let session = self
+            .session(scan_id)
+            .ok_or_else(|| Self::not_found(scan_id))?;
+        if session.state().is_terminal() {
+            return Err(AppError::new(
+                ErrorCategory::Operation,
+                "SCAN_NOT_PAUSED",
+                "This scan has already finished",
+            ));
+        }
+        session.control.request_resume();
+        self.emit(ScanEventKind::State, &session);
+        Ok(session.state())
+    }
+
     /// Record the terminal state in the session and catalog, emit the final
     /// state event and wake waiters.
     fn complete_session(&self, session: &Session, state: ScanState, failure: Option<AppError>) {
         let completed_at = now_ms();
-        *session
-            .workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = 0;
+        // Whatever happened, the scan's resources go back to the global pool.
+        session.release_grant();
+        session.set_waiting(false);
         *session
             .failure
             .lock()
@@ -643,6 +888,9 @@ impl ScanManager {
             row.state = state;
             row.completed_at = Some(completed_at);
             row.failure = failure.clone();
+            row.phase = None;
+            row.heartbeat_at = Some(completed_at);
+            row.paused_ms = session.paused_total_ms();
             catalog.upsert_scan(&row)
         });
         if let Err(err) = catalog_result {
@@ -694,7 +942,7 @@ impl ScanManager {
             Some(session) => {
                 let state = session.state();
                 if !state.is_terminal() {
-                    session.cancellation.cancel();
+                    session.control.cancel();
                     session.set_state(ScanState::Cancelling);
                     self.emit(ScanEventKind::State, &session);
                     return Ok(ScanState::Cancelling);
@@ -824,6 +1072,74 @@ impl ScanManager {
 
     fn not_found(scan_id: &ScanId) -> AppError {
         AppError::validation("SCAN_NOT_FOUND", format!("Scan {scan_id} not found"))
+    }
+}
+
+/// How often a parked writer thread re-checks the resume/cancel flags.
+const PAUSE_POLL: Duration = Duration::from_millis(25);
+
+/// Bridges the pipeline's pause protocol to the session and the governor: the
+/// scan gives its concurrency slot and workers back while parked, and queues
+/// for the same allowance when the user resumes.
+struct SessionPause<'a> {
+    manager: &'a Arc<ScanManager>,
+    session: &'a Arc<Session>,
+    workers: usize,
+}
+
+impl PauseCoordinator for SessionPause<'_> {
+    fn park(&mut self) -> bool {
+        let session = self.session;
+        session.release_grant();
+        *session
+            .paused_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        session.set_state(ScanState::Paused);
+        self.manager.heartbeat(session, true);
+        self.manager.emit(ScanEventKind::State, session);
+
+        while !session.control.is_cancelled() && !session.control.is_resume_requested() {
+            thread::sleep(PAUSE_POLL);
+        }
+        if let Some(since) = session
+            .paused_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            *session
+                .paused_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) += since.elapsed().as_millis() as u64;
+        }
+        if session.control.is_cancelled() {
+            return false;
+        }
+
+        // Resuming means queueing again: the enumeration threads are still
+        // alive, so the scan needs its full allowance back before they run.
+        session.set_state(ScanState::Queued);
+        session.set_waiting(true);
+        self.manager.emit(ScanEventKind::State, session);
+        match self.manager.governor.regrant(
+            session.target.target_kind,
+            self.workers,
+            &session.control,
+        ) {
+            Ok(grant) => {
+                session.hold_grant(grant);
+                session.set_waiting(false);
+                session.set_state(ScanState::Running);
+                self.manager.heartbeat(session, true);
+                self.manager.emit(ScanEventKind::State, session);
+                true
+            }
+            Err(AcquireError::Cancelled) => {
+                session.set_waiting(false);
+                false
+            }
+        }
     }
 }
 

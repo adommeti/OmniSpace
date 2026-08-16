@@ -16,9 +16,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use omnispace_lib::db::{NewScan, ScanDb, ScanWriter};
-use omnispace_lib::domain::{
-    CancellationToken, NodeId, ScanId, ScanProfile, ScanState, TargetKind,
-};
+use omnispace_lib::domain::{NodeId, ScanControl, ScanId, ScanProfile, ScanState, TargetKind};
 use omnispace_lib::fixtures::{generate, FixtureSpec};
 use omnispace_lib::query::{
     AgeBreakdownRequest, NodeFilter, NodeSortKey, OwnerBreakdownRequest, PageRequest, QueryService,
@@ -69,7 +67,7 @@ fn main() {
         )
         .unwrap();
         let mut writer = ScanWriter::new(db).unwrap();
-        let manifest = generate(&spec, &mut writer, 5_000, &CancellationToken::new()).unwrap();
+        let manifest = generate(&spec, &mut writer, 5_000, &ScanControl::new()).unwrap();
         let write_secs = started.elapsed().as_secs_f64();
         let fin = Instant::now();
         writer.finalize(ScanState::CompletedWithErrors, 1).unwrap();

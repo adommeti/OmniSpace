@@ -11,8 +11,8 @@
 use std::time::Duration;
 
 use crate::domain::{
-    CancellationToken, FileRecord, ObjectType, ScanErrorRecord, ScanOptions, ScanPhase,
-    ScanProgress, ScanTarget,
+    FileRecord, ObjectType, ScanControl, ScanErrorRecord, ScanOptions, ScanPhase, ScanProgress,
+    ScanTarget,
 };
 use crate::fixtures::{generate, FixtureSpec};
 
@@ -102,7 +102,7 @@ impl Scanner for MockScanner {
         _target: &ScanTarget,
         options: &ScanOptions,
         sink: &mut dyn ScanSink,
-        cancellation: &CancellationToken,
+        control: &ScanControl,
     ) -> Result<ScanOutcome, ScanFailure> {
         let batch_size = options.batch_size.max(1);
         let mut paced = PacedSink {
@@ -111,7 +111,7 @@ impl Scanner for MockScanner {
         };
         match &self.source {
             Source::Generated(spec) => {
-                let manifest = generate(spec, &mut paced, batch_size, cancellation)?;
+                let manifest = generate(spec, &mut paced, batch_size, control)?;
                 Ok(ScanOutcome {
                     files_seen: manifest.file_count,
                     folders_seen: manifest.folder_count,
@@ -123,7 +123,7 @@ impl Scanner for MockScanner {
             Source::Prebuilt { records, errors } => {
                 let mut outcome = ScanOutcome::default();
                 for chunk in records.chunks(batch_size) {
-                    if cancellation.is_cancelled() {
+                    if !control.wait_while_paused() {
                         return Err(ScanFailure::Cancelled);
                     }
                     for record in chunk {
@@ -150,7 +150,7 @@ impl Scanner for MockScanner {
                         .map_err(ScanFailure::Sink)?;
                 }
                 for error in errors {
-                    if cancellation.is_cancelled() {
+                    if !control.wait_while_paused() {
                         return Err(ScanFailure::Cancelled);
                     }
                     outcome.errors += 1;
@@ -242,7 +242,7 @@ mod tests {
         };
         let mut sink = Collector::default();
         let outcome = scanner
-            .scan(&target(), &options, &mut sink, &CancellationToken::new())
+            .scan(&target(), &options, &mut sink, &ScanControl::new())
             .unwrap();
 
         assert_eq!(sink.batches, vec![2, 1]);
@@ -257,10 +257,10 @@ mod tests {
     #[test]
     fn honours_cancellation() {
         let scanner = MockScanner::new(vec![record(1, ObjectType::File, 1)], vec![]);
-        let token = CancellationToken::new();
-        token.cancel();
+        let control = ScanControl::new();
+        control.cancel();
         let mut sink = Collector::default();
-        let result = scanner.scan(&target(), &ScanOptions::default(), &mut sink, &token);
+        let result = scanner.scan(&target(), &ScanOptions::default(), &mut sink, &control);
         assert_eq!(result, Err(ScanFailure::Cancelled));
         assert!(sink.batches.is_empty());
     }
@@ -275,11 +275,11 @@ mod tests {
         };
         let mut a = CollectingSink::default();
         let out_a = scanner
-            .scan(&target(), &options, &mut a, &CancellationToken::new())
+            .scan(&target(), &options, &mut a, &ScanControl::new())
             .unwrap();
         let mut b = CollectingSink::default();
         let out_b = MockScanner::generated(spec)
-            .scan(&target(), &options, &mut b, &CancellationToken::new())
+            .scan(&target(), &options, &mut b, &ScanControl::new())
             .unwrap();
         assert_eq!(a.records, b.records);
         assert_eq!(out_a, out_b);

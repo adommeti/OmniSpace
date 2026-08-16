@@ -29,6 +29,9 @@ export function createTauriBackend(): OmniSpaceBackend {
     getScan: scanCommands.getScan,
     startScans: scanCommands.startScans,
     cancelScan: scanCommands.cancelScan,
+    pauseScan: scanCommands.pauseScan,
+    resumeScan: scanCommands.resumeScan,
+    getScanDiagnostics: scanCommands.getScanDiagnostics,
     onScanEvent(listener) {
       let disposed = false;
       let unlisten: (() => void) | undefined;

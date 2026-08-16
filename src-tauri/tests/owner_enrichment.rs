@@ -368,6 +368,7 @@ fn manager_with(
         batch_size: 500,
         queue_capacity_batches: 2,
         progress_interval_ms: 50,
+        ..ScanResourceConfig::default()
     };
     let manager = Arc::new(
         ScanManager::new(config, dirs.clone(), catalog, events.clone())

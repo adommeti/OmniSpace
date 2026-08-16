@@ -17,6 +17,9 @@ import {
   RecentScansTable,
   partitionScans,
   useCancelScan,
+  usePauseScan,
+  useResumeScan,
+  useScanDiagnostics,
   useScans,
 } from "@/features/scans";
 import { useNow } from "@/hooks/use-now";
@@ -58,6 +61,8 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
   const scans = useScans();
   const locations = useSavedLocations();
   const cancel = useCancelScan();
+  const pause = usePauseScan();
+  const resume = useResumeScan();
   const updateLocation = useUpdateSavedLocation();
   const removeLocation = useRemoveSavedLocation();
   const now = useNow(1_000);
@@ -87,6 +92,8 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
     });
 
   const { active, recent } = partitionScans(scans.data ?? []);
+  const diagnostics = useScanDiagnostics(active.length > 0);
+  const sessions = new Map(diagnostics.data?.sessions.map((s) => [s.scanId, s]) ?? []);
 
   return (
     <div className="mx-auto flex max-w-[1600px] flex-col gap-6">
@@ -136,8 +143,11 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
               <ActiveScanCard
                 key={scan.scanId}
                 scan={scan}
+                session={sessions.get(scan.scanId)}
                 now={now}
                 onCancel={(id) => cancel.mutate(id)}
+                onPause={(id) => pause.mutate(id)}
+                onResume={(id) => resume.mutate(id)}
                 onOpen={onOpenScan}
               />
             ))}

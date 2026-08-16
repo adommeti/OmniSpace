@@ -15,7 +15,7 @@ import { AppErrorException, DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "@/l
 import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
-import { MockScanEngine } from "./engine";
+import { MockScanEngine, type MockResourceConfig } from "./engine";
 import { MockQueryEngine } from "./query";
 import { MOCK_VOLUMES, createSeedLocations, createSeedScans } from "./seed";
 import { type KeyValueStorage, defaultStorage, readJson, writeJson } from "./storage";
@@ -35,6 +35,8 @@ export interface MockBackend extends OmniSpaceBackend {
   readonly kind: "mock";
   /** Advance every active scan by `steps` simulated ticks (tests/dev tooling). */
   tick(steps?: number): void;
+  /** Pretend the target of `scanId` went offline mid-scan (tests/dev tooling). */
+  simulateDisconnect(scanId: string): void;
   /** Stop timers; safe to call repeatedly. */
   dispose(): void;
 }
@@ -44,6 +46,22 @@ const LOCATIONS_KEY = "omnispace.mock.saved-locations.v1";
 
 function validationError(code: string, message: string, path?: string): AppError {
   return { code, category: "validation", message, retryable: false, path };
+}
+
+/** Engine lifecycle refusals carry the same codes as the Rust orchestrator. */
+function lifecycleError(error: unknown): AppError {
+  const code = error instanceof Error ? error.message : "SCAN_NOT_FOUND";
+  const messages: Record<string, string> = {
+    SCAN_NOT_FOUND: "That scan does not exist.",
+    SCAN_NOT_PAUSABLE: "This scan can no longer be paused; it has finished enumerating.",
+    SCAN_NOT_PAUSED: "That scan is not paused.",
+  };
+  return {
+    code,
+    category: "operation",
+    message: messages[code] ?? "That scan cannot be changed.",
+    retryable: false,
+  };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -125,11 +143,24 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
   let locations: SavedLocation[] =
     readJson(storage, LOCATIONS_KEY, isLocationList) ?? (seed ? createSeedLocations() : []);
 
-  const engine = new MockScanEngine(
-    now,
-    () => settings.performance.globalScanConcurrency,
-    seed ? createSeedScans(now()) : [],
-  );
+  // The mock mirrors the Rust governor closely enough to drive the dashboard:
+  // concurrency and worker budgets come from the same settings the backend
+  // stores, and the network budget is a fraction of the metadata one.
+  const resources = (): MockResourceConfig => ({
+    maxConcurrentScans: settings.performance.globalScanConcurrency,
+    metadataWorkers: Math.max(
+      settings.performance.globalScanConcurrency,
+      settings.performance.metadataWorkers,
+    ),
+    ownerWorkers: settings.performance.ownerWorkers,
+    networkWorkers: Math.max(1, Math.floor(settings.performance.metadataWorkers / 2)),
+    maxWorkersPerScan: Math.max(1, Math.ceil(settings.performance.metadataWorkers / 2)),
+    maxWorkersPerNetworkScan: 2,
+    batchSize: 2_000,
+    queueCapacityBatches: 8,
+  });
+
+  const engine = new MockScanEngine(now, resources, seed ? createSeedScans(now()) : []);
 
   const query = new MockQueryEngine({ getScan: (id) => engine.get(id) }, now);
 
@@ -429,6 +460,46 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       return delay(undefined);
     },
 
+    pauseScan: (scanId) => {
+      try {
+        return delay(engine.pause(scanId));
+      } catch (error) {
+        return Promise.reject(new AppErrorException(lifecycleError(error)));
+      }
+    },
+
+    resumeScan: (scanId) => {
+      try {
+        return delay(engine.resume(scanId));
+      } catch (error) {
+        return Promise.reject(new AppErrorException(lifecycleError(error)));
+      }
+    },
+
+    getScanDiagnostics: () => {
+      const sessions = engine.sessions();
+      const running = sessions.filter((s) => s.state === "running" || s.state === "cancelling");
+      return delay({
+        app: {
+          name: "OmniSpace AI",
+          version: "0.1.0",
+          platform: "windows" as const,
+          debugBuild: true,
+          scannerAvailable: false,
+        },
+        generatedAt: now().toISOString(),
+        resources: engine.resourceSnapshot(),
+        sessions,
+        runningScans: running.length,
+        queuedScans: sessions.filter((s) => s.state === "queued").length,
+        pausedScans: sessions.filter((s) => s.state === "paused").length,
+        recordsPerSecond: running.reduce((total, s) => total + s.recordsPerSecond, 0),
+        bytesPerSecond: running.reduce((total, s) => total + s.bytesPerSecond, 0),
+        peakQueueDepth: sessions.reduce((peak, s) => Math.max(peak, s.metrics.peakQueueDepth), 0),
+        backpressureWaits: sessions.reduce((total, s) => total + s.metrics.backpressureWaits, 0),
+      });
+    },
+
     onScanEvent: (listener) => engine.onEvent(listener),
 
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
@@ -454,6 +525,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
 
     tick(steps = 1) {
       for (let i = 0; i < steps; i++) engine.tick();
+    },
+
+    simulateDisconnect(scanId) {
+      engine.simulateDisconnect(scanId);
     },
 
     dispose() {

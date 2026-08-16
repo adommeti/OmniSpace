@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Clock,
   Loader2,
+  PauseCircle,
   RefreshCw,
   XCircle,
   type LucideIcon,
@@ -23,6 +24,7 @@ interface ScanStateDescriptor {
 export const SCAN_STATE_DESCRIPTORS: Record<ScanState, ScanStateDescriptor> = {
   queued: { label: "Queued", tone: "neutral", icon: Clock },
   running: { label: "Scanning", tone: "info", icon: Loader2, spinning: true },
+  paused: { label: "Paused", tone: "warning", icon: PauseCircle },
   cancelling: { label: "Cancelling", tone: "warning", icon: Loader2, spinning: true },
   cancelled: { label: "Cancelled", tone: "neutral", icon: Ban },
   completed: { label: "Completed", tone: "success", icon: CheckCircle2 },

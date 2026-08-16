@@ -10,7 +10,7 @@ use std::thread;
 
 use omnispace_lib::db::{NewScan, ScanDb, ScanWriter};
 use omnispace_lib::domain::{
-    CancellationToken, FileRecord, NodeId, ObjectType, ScanId, ScanProfile, ScanState, TargetKind,
+    FileRecord, NodeId, ObjectType, ScanControl, ScanId, ScanProfile, ScanState, TargetKind,
 };
 use omnispace_lib::fixtures::{generate, CollectingSink, FixtureManifest, FixtureSpec};
 use omnispace_lib::query::{
@@ -50,13 +50,13 @@ fn build_scan(dir: &Path, id: &str, spec: &FixtureSpec) -> (FixtureManifest, Col
     )
     .unwrap();
     let mut writer = ScanWriter::new(db).unwrap();
-    let manifest = generate(spec, &mut writer, 97, &CancellationToken::new()).unwrap();
+    let manifest = generate(spec, &mut writer, 97, &ScanControl::new()).unwrap();
     writer
         .finalize(ScanState::CompletedWithErrors, 2_000)
         .unwrap();
 
     let mut collected = CollectingSink::default();
-    let again = generate(spec, &mut collected, 1_000, &CancellationToken::new()).unwrap();
+    let again = generate(spec, &mut collected, 1_000, &ScanControl::new()).unwrap();
     assert_eq!(manifest, again);
     (manifest, collected)
 }
@@ -120,8 +120,7 @@ fn two_scan_databases_are_written_concurrently_and_stay_isolated() {
                 let db =
                     ScanDb::create(dir.join(format!("{id}.db")), &new_scan(&id, "E:\\")).unwrap();
                 let mut writer = ScanWriter::new(db).unwrap();
-                let manifest =
-                    generate(&spec, &mut writer, 500, &CancellationToken::new()).unwrap();
+                let manifest = generate(&spec, &mut writer, 500, &ScanControl::new()).unwrap();
                 writer.finalize(ScanState::Completed, 5).unwrap();
                 (id, manifest)
             })
@@ -621,13 +620,7 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
     let mut writer = ScanWriter::new(db).unwrap();
 
     let mut sink = CollectingSink::default();
-    generate(
-        &FixtureSpec::tiny(5),
-        &mut sink,
-        1_000,
-        &CancellationToken::new(),
-    )
-    .unwrap();
+    generate(&FixtureSpec::tiny(5), &mut sink, 1_000, &ScanControl::new()).unwrap();
     let (first, rest) = sink.records.split_at(120);
     writer.write_records(first).unwrap();
 
@@ -1006,7 +999,7 @@ fn two_million_row_fixture_answers_the_explorer_request_set_bounded() {
         let started = Instant::now();
         let db = ScanDb::create(&db_path, &new_scan("big", "D:\\Big")).unwrap();
         let mut writer = ScanWriter::new(db).unwrap();
-        let manifest = generate(&spec, &mut writer, 2_000, &CancellationToken::new()).unwrap();
+        let manifest = generate(&spec, &mut writer, 2_000, &ScanControl::new()).unwrap();
         writer
             .finalize(ScanState::CompletedWithErrors, 2_000)
             .unwrap();

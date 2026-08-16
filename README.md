@@ -9,7 +9,7 @@ Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
 
 ## Status
 
-Phases 00–07 done: shell and design system, add-location wizard against a
+Phases 00–08 done: shell and design system, add-location wizard against a
 simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
 writer, query service, typed query commands), the scan orchestrator (bounded
 producer→writer pipeline, per-scan sessions, global worker budget, throttled
@@ -24,7 +24,15 @@ scope, global logical/allocated toggle, summary cards, virtualized files grid
 with server-side sort/filter/paging, squarified treemap with "Other", extension
 / age / owner / error views, all restorable from the URL — every request is a
 bounded page or breakdown, proven against a synthetic 2M-row backend in
-`src/features/explorer/__tests__`). Phases 05–06 are implemented and unit-tested on every platform
+`src/features/explorer/__tests__`), and multi-scan governance (a global
+resource manager with separate admission, enumeration, network and owner
+budgets; extra scans queue instead of being refused; every running scan is
+guaranteed a worker so one SMB scan cannot starve a local one; pause/resume
+that really hands the workers and the scan slot back; a disconnect watchdog
+that keeps and labels partial results; lifecycle heartbeats for honest crash
+recovery; and a `get_scan_diagnostics` command behind the active-scan
+dashboard with worker meters, throughput and queue/backpressure metrics).
+Phases 05–06 are implemented and unit-tested on every platform
 against fake adapters, but their Windows integration suite
 (`src-tauri/tests/windows_scanner.rs`) still has to pass on Windows before
 they are called complete; see `docs/windows-filesystem-semantics.md` for the

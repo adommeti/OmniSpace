@@ -9,6 +9,7 @@ pub mod api;
 pub mod budget;
 pub mod config;
 pub mod factory;
+pub mod governor;
 pub mod mock;
 pub mod orchestrator;
 pub mod pipeline;
@@ -23,8 +24,9 @@ pub use api::{
     StartScansResponse, StartedScan,
 };
 pub use budget::{Permit, WorkerBudget};
-pub use config::{ScanResourceConfig, SCAN_RESOURCES_SETTING_KEY};
+pub use config::{is_network_target, ScanResourceConfig, SCAN_RESOURCES_SETTING_KEY};
 pub use factory::{MockScannerFactory, ScannerFactory};
+pub use governor::{BudgetSnapshot, OwnerGrant, ResourceSnapshot, ScanGovernor, WorkerGrant};
 pub use mock::MockScanner;
 pub use orchestrator::{
     CollectingEvents, NoopEvents, ScanEventSink, ScanManager, ScanManagerConfig,

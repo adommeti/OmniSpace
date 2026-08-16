@@ -18,6 +18,7 @@ import type {
   SavedLocation,
   SavedLocationPatch,
   SaveLocationRequest,
+  ScanDiagnostics,
   ScanEvent,
   ScanSummary,
   StartScansRequest,
@@ -50,6 +51,11 @@ export interface OmniSpaceBackend {
   getScan(scanId: string): Promise<ScanSummary>;
   startScans(request: StartScansRequest): Promise<StartScansResponse>;
   cancelScan(scanId: string): Promise<void>;
+  /** Park an enumerating scan (rejects with `SCAN_NOT_PAUSABLE` if too late). */
+  pauseScan(scanId: string): Promise<ScanSummary>;
+  resumeScan(scanId: string): Promise<ScanSummary>;
+  /** Worker budgets, queue pressure and throughput for the scan dashboard. */
+  getScanDiagnostics(): Promise<ScanDiagnostics>;
   /** Bounded stream of scan state/progress changes. */
   onScanEvent(listener: (event: ScanEvent) => void): Unsubscribe;
 

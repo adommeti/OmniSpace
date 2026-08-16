@@ -36,8 +36,15 @@ pub struct ScanSummary {
     pub progress: Option<ScanProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_objects: Option<u64>,
+    /// A pause was requested and the scanner has not parked yet (live only).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pause_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl ScanSummary {
@@ -59,6 +66,7 @@ impl ScanSummary {
             error_count: row.error_count,
             progress: None,
             estimated_objects: None,
+            pause_requested: false,
             failure: row.failure,
         }
     }
@@ -120,6 +128,7 @@ mod tests {
             error_count: 0,
             progress: None,
             estimated_objects: Some(10),
+            pause_requested: false,
             failure: None,
         };
         let json = serde_json::to_value(&ScanEvent {
@@ -135,5 +144,6 @@ mod tests {
         assert!(json["scan"].get("completedAt").is_none());
         assert!(json["scan"].get("progress").is_none());
         assert!(json["scan"].get("failure").is_none());
+        assert!(json["scan"].get("pauseRequested").is_none());
     }
 }

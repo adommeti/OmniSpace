@@ -22,7 +22,7 @@ use tempfile::TempDir;
 
 use omnispace_lib::db::{AppDirs, CatalogDb};
 use omnispace_lib::domain::{
-    CancellationToken, ObjectType, ScanOptions, ScanProfile, ScanState, ScanTarget, TargetKind,
+    ObjectType, ScanControl, ScanOptions, ScanProfile, ScanState, ScanTarget, TargetKind,
 };
 use omnispace_lib::fixtures::CollectingSink;
 use omnispace_lib::query::{QueryService, SqliteQueryService};
@@ -154,7 +154,7 @@ fn scan(
     CollectingSink,
 ) {
     let mut sink = CollectingSink::default();
-    let result = scanner().scan(&sb.target(), opts, &mut sink, &CancellationToken::new());
+    let result = scanner().scan(&sb.target(), opts, &mut sink, &ScanControl::new());
     (result, sink)
 }
 
@@ -242,7 +242,7 @@ fn volume_root_style_target_with_trailing_separator_works() {
     };
     let mut sink = CollectingSink::default();
     let outcome = scanner()
-        .scan(&target, &options(2), &mut sink, &CancellationToken::new())
+        .scan(&target, &options(2), &mut sink, &ScanControl::new())
         .unwrap();
     assert_eq!(outcome.files_seen, sb.manifest.files);
     assert!(sink
@@ -371,7 +371,7 @@ fn root_that_cannot_be_opened_fails_typed() {
         scan_profile: ScanProfile::Quick,
     };
     let mut sink = CollectingSink::default();
-    let result = scanner().scan(&missing, &options(1), &mut sink, &CancellationToken::new());
+    let result = scanner().scan(&missing, &options(1), &mut sink, &ScanControl::new());
     match result {
         Err(ScanFailure::RootInaccessible(err)) => {
             assert_eq!(err.code, "SCAN_ROOT_INACCESSIBLE");
@@ -460,7 +460,7 @@ fn unc_fixture_when_available() {
         scan_profile: ScanProfile::Standard,
     };
     let mut sink = CollectingSink::default();
-    match scanner().scan(&target, &options(4), &mut sink, &CancellationToken::new()) {
+    match scanner().scan(&target, &options(4), &mut sink, &ScanControl::new()) {
         Ok(outcome) => {
             assert!(!sink.records.is_empty());
             assert!(sink
@@ -532,7 +532,7 @@ fn independent_concurrent_scans_through_the_manager() {
 #[test]
 fn cancellation_stops_a_running_scan() {
     let sb = sandbox(40, 200);
-    let token = CancellationToken::new();
+    let token = ScanControl::new();
     let scanner = Arc::new(scanner());
     let target = sb.target();
     let opts = options(2);

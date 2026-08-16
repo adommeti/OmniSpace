@@ -14,6 +14,6 @@ pub use aggregates::{
 pub use ids::{DuplicateRunId, NodeId, OperationId, ScanId};
 pub use records::{FileRecord, ObjectType, ScanErrorRecord};
 pub use scan::{
-    CancellationToken, PerformancePreset, ReparsePolicy, ScanOptions, ScanPhase, ScanProfile,
-    ScanProgress, ScanSource, ScanState, ScanTarget, TargetKind,
+    CancellationToken, PerformancePreset, ReparsePolicy, ScanControl, ScanOptions, ScanPhase,
+    ScanProfile, ScanProgress, ScanSource, ScanState, ScanTarget, TargetKind,
 };

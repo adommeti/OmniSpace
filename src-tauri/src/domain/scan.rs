@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,6 +118,9 @@ pub enum ScanPhase {
 pub enum ScanState {
     Queued,
     Running,
+    /// Enumeration parked by the user; worker permits have been returned to
+    /// the global budget (PRD FR-202 "paused where supported").
+    Paused,
     Cancelling,
     Cancelled,
     Completed,
@@ -127,6 +131,11 @@ pub enum ScanState {
 }
 
 impl ScanState {
+    /// Whether the scan is holding (or waiting for) scan resources.
+    pub fn is_running(self) -> bool {
+        matches!(self, ScanState::Running | ScanState::Cancelling)
+    }
+
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -175,7 +184,123 @@ impl CancellationToken {
     }
 }
 
+/// How often a parked thread re-checks the pause/cancel flags.
+const PAUSE_SLICE: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Default)]
+struct PauseState {
+    /// Scanner threads park while this is set. Cleared by the pipeline once it
+    /// has re-acquired the scan's worker permits, never by the requester.
+    parked: bool,
+    /// The user asked to resume; the pipeline acts on it.
+    resume_requested: bool,
+}
+
+/// Cancellation plus a pause gate, handed to every [`crate::scan::Scanner`].
+///
+/// Pause is cooperative and coarse on purpose: a scanner parks at a *job*
+/// boundary (a fully enumerated directory, handles already closed) so a paused
+/// scan holds no filesystem handle — important for SMB targets, where a server
+/// may drop an idle handle. The pipeline observes the parked scanner, returns
+/// the scan's worker permits to the global budget and parks its writer loop, so
+/// a paused scan consumes no scan resources at all.
+#[derive(Debug, Clone, Default)]
+pub struct ScanControl {
+    cancellation: CancellationToken,
+    pause: Arc<(Mutex<PauseState>, Condvar)>,
+}
+
+impl ScanControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wrap an existing token (keeps its cancellation state shared).
+    pub fn with_cancellation(cancellation: CancellationToken) -> Self {
+        Self {
+            cancellation,
+            pause: Arc::default(),
+        }
+    }
+
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+        // Never leave a parked scanner behind: cancellation wins over pause.
+        self.pause.1.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PauseState> {
+        self.pause.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ask the scanner to park at its next job boundary.
+    pub fn request_pause(&self) {
+        let mut state = self.lock();
+        state.parked = true;
+        state.resume_requested = false;
+    }
+
+    /// Ask a paused scan to continue. Scanner threads stay parked until the
+    /// pipeline calls [`ScanControl::release_pause`] (after re-acquiring permits).
+    pub fn request_resume(&self) {
+        let mut state = self.lock();
+        state.resume_requested = true;
+        drop(state);
+        self.pause.1.notify_all();
+    }
+
+    /// Set by [`ScanControl::request_pause`], cleared by `release_pause`.
+    pub fn is_pause_requested(&self) -> bool {
+        self.lock().parked
+    }
+
+    pub fn is_resume_requested(&self) -> bool {
+        self.lock().resume_requested
+    }
+
+    /// Un-park scanner threads. Called by the pipeline only.
+    pub fn release_pause(&self) {
+        let mut state = self.lock();
+        state.parked = false;
+        state.resume_requested = false;
+        drop(state);
+        self.pause.1.notify_all();
+    }
+
+    /// Park while a pause is in force. Returns `false` if the scan was
+    /// cancelled while parked (the caller must stop).
+    pub fn wait_while_paused(&self) -> bool {
+        if !self.lock().parked {
+            return !self.is_cancelled();
+        }
+        loop {
+            if self.is_cancelled() {
+                return false;
+            }
+            let state = self.lock();
+            if !state.parked {
+                return true;
+            }
+            let (guard, _timeout) = self
+                .pause
+                .1
+                .wait_timeout(state, PAUSE_SLICE)
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(guard);
+        }
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -193,5 +318,50 @@ mod tests {
         assert!(ScanState::Completed.is_terminal());
         assert!(!ScanState::Running.is_terminal());
         assert!(!ScanState::Cancelling.is_terminal());
+        assert!(!ScanState::Paused.is_terminal());
+        assert!(
+            !ScanState::Paused.is_running(),
+            "a paused scan holds no permits"
+        );
+        assert!(ScanState::Cancelling.is_running());
+    }
+
+    #[test]
+    fn pause_parks_until_released_and_cancel_always_wins() {
+        let control = ScanControl::new();
+        assert!(
+            control.wait_while_paused(),
+            "not paused: returns immediately"
+        );
+        control.request_pause();
+        assert!(control.is_pause_requested());
+        let parked = {
+            let control = control.clone();
+            std::thread::spawn(move || control.wait_while_paused())
+        };
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!parked.is_finished(), "still parked");
+        control.request_resume();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !parked.is_finished(),
+            "a resume request alone does not un-park: the pipeline re-acquires permits first"
+        );
+        control.release_pause();
+        assert!(parked.join().unwrap());
+        assert!(!control.is_pause_requested());
+
+        let control = ScanControl::new();
+        control.request_pause();
+        let parked = {
+            let control = control.clone();
+            std::thread::spawn(move || control.wait_while_paused())
+        };
+        std::thread::sleep(Duration::from_millis(40));
+        control.cancel();
+        assert!(
+            !parked.join().unwrap(),
+            "cancellation releases parked threads"
+        );
     }
 }

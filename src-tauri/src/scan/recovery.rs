@@ -46,6 +46,35 @@ pub fn interrupted_error() -> AppError {
     )
 }
 
+/// Same error enriched with the lifecycle metadata the scan persisted while it
+/// ran (PRD §12): which phase it was in, when it was last alive and how far it
+/// had got. Without it a recovered scan can only say "something happened".
+fn interrupted_error_for(row: &CatalogScan) -> AppError {
+    let phase = row
+        .phase
+        .map(|p| enum_label(p).to_string())
+        .unwrap_or_else(|| "starting".to_string());
+    let seen = row.file_count + row.folder_count;
+    let last_alive = row
+        .heartbeat_at
+        .map(super::time::iso8601_utc)
+        .unwrap_or_else(|| "unknown".to_string());
+    interrupted_error().with_details(format!(
+        "Last alive {last_alive} while {phase}; {seen} objects had been committed"
+    ))
+}
+
+fn enum_label(phase: crate::domain::ScanPhase) -> &'static str {
+    use crate::domain::ScanPhase;
+    match phase {
+        ScanPhase::Queued => "queued",
+        ScanPhase::Enumerating => "enumerating",
+        ScanPhase::Aggregating => "aggregating folder sizes",
+        ScanPhase::Enriching => "resolving owners",
+        ScanPhase::Finalizing => "finalizing",
+    }
+}
+
 /// Discover and label incomplete scans. `skip` holds ids of live sessions.
 pub fn recover_incomplete_scans(
     dirs: &AppDirs,
@@ -76,7 +105,7 @@ pub fn recover_incomplete_scans(
                 "The scan database is missing; the scan cannot be inspected",
             )
         } else {
-            interrupted_error()
+            interrupted_error_for(&row)
         });
         catalog.upsert_scan(&labelled)?;
         recovered.push(RecoveredScan {
@@ -142,6 +171,9 @@ pub fn recover_incomplete_scans(
             allocated_bytes: None,
             error_count: 0,
             db_file: format!("scans/{}.db", scan_id.as_str()),
+            phase: (!interrupted).then_some(crate::domain::ScanPhase::Finalizing),
+            heartbeat_at: meta.completed_at,
+            paused_ms: 0,
             failure: interrupted.then(interrupted_error),
         };
         row.apply_metadata(&meta, allocated_available(&meta));
@@ -172,11 +204,13 @@ pub fn recover_incomplete_scans(
             Ok(meta) => updated.apply_metadata(&meta, allocated_available(&meta)),
             Err(err) => {
                 updated.failure = Some(
-                    interrupted_error().with_details(format!("recovery finalize failed: {err}")),
+                    interrupted_error_for(&row)
+                        .with_details(format!("recovery finalize failed: {err}")),
                 );
             }
         }
         updated.state = ScanState::Failed;
+        updated.phase = None;
         catalog.upsert_scan(&updated)?;
         if let Some(r) = recovered.iter_mut().find(|r| r.scan_id == row.scan_id) {
             r.failure = updated.failure.clone();
