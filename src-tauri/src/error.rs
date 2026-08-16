@@ -181,11 +181,19 @@ mod tests {
         assert_eq!(back, err);
     }
 
+    /// `ERROR_ACCESS_DENIED` on Windows, `EACCES` elsewhere. The number must be
+    /// the platform's own: 13 is `ERROR_INVALID_DATA` on Windows and does not
+    /// classify as a permission failure there.
+    #[cfg(windows)]
+    const ACCESS_DENIED: i32 = 5;
+    #[cfg(not(windows))]
+    const ACCESS_DENIED: i32 = 13;
+
     #[test]
     fn io_errors_preserve_os_code_and_permission_category() {
-        let io = std::io::Error::from_raw_os_error(13);
+        let io = std::io::Error::from_raw_os_error(ACCESS_DENIED);
         let err: AppError = io.into();
-        assert_eq!(err.os_code, Some(13));
+        assert_eq!(err.os_code, Some(ACCESS_DENIED));
         assert_eq!(err.category, ErrorCategory::Permission);
     }
 }
