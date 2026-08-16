@@ -43,7 +43,9 @@ app scans deterministic mock trees.
 ## Prerequisites
 
 - Node.js ≥ 22 and pnpm 9 (`corepack enable`)
-- Rust stable (≥ 1.85) via rustup
+- Rust via rustup — not a Homebrew or distro `cargo`, which cannot read
+  `/rust-toolchain.toml`. The exact pinned version is in that file; rustup
+  installs it automatically.
 - Tauri 2 platform prerequisites: https://tauri.app/start/prerequisites/
   - Windows: Microsoft C++ Build Tools + WebView2 (preinstalled on Win 10/11)
   - macOS: Xcode command line tools
@@ -80,12 +82,23 @@ pnpm test               # vitest (jsdom, Testing Library)
 pnpm format:check
 pnpm build              # frontend production build
 
+pnpm rust:toolchain     # verify local rustc matches rust-toolchain.toml
 pnpm rust:fmt           # cargo fmt --check
 pnpm rust:clippy        # cargo clippy -D warnings
 pnpm rust:test          # cargo test
 
 pnpm check              # all of the above
 ```
+
+`pnpm check` now refuses to run any cargo command until `pnpm rust:toolchain`
+confirms the active `rustc` matches the pin in `/rust-toolchain.toml`. A
+non-rustup `cargo` ignores that pin silently and keeps compiling with
+whatever version it shipped with, so its clippy output is not evidence about
+what CI's pinned clippy will say; this is what let a locally-clean run pass
+here and then fail CI (issue #5). Even a fully green `pnpm check` says
+nothing about `#[cfg(windows)]` code — no job it runs compiles a single line
+of it. The Windows CI job is the only thing that does. See CONTRIBUTING.md
+and `docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
 
 Query benchmark on a generated 2,000,001-row scan database (built once into
 `src-tauri/target/fixtures/`, ~600 MiB, git-ignored; pass a file count to
@@ -123,6 +136,9 @@ reads `OMNISPACE_TEST_UNC_ROOT` or tries `\\localhost\<drive>$`):
 ```powershell
 cd src-tauri; cargo test --test windows_scanner
 ```
+
+This suite only runs on the Windows CI job or a Windows machine; no macOS or
+Linux job in this repository compiles it.
 
 Build the desktop binary without an installer: `pnpm tauri build --no-bundle`.
 Installer (MSI/NSIS) generation is only authoritative from Windows CI.
