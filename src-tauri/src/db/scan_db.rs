@@ -139,6 +139,14 @@ pub const SCAN_DB_SECONDARY_INDEXES: &[(&str, &str)] = &[
         "idx_nodes_hardlink",
         "CREATE INDEX IF NOT EXISTS idx_nodes_hardlink ON nodes(file_identity, logical_size, allocated_size) WHERE hard_link_count > 1",
     ),
+    (
+        // Covers the subtree CTE every scoped query starts with. Without it
+        // the recursion has to read the table row of all 2M children just to
+        // test `object_type`: 3.25 s vs 0.047 s for the whole tree of the 2M
+        // fixture (docs/adr/ADR-003).
+        "idx_nodes_dir_parent",
+        "CREATE INDEX IF NOT EXISTS idx_nodes_dir_parent ON nodes(parent_id) WHERE object_type = 1",
+    ),
 ];
 
 /// Newest schema version this build understands.

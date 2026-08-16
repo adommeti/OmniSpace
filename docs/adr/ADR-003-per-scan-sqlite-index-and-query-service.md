@@ -99,6 +99,44 @@ A hostile-review pass added, with tests:
   and timestamp arithmetic saturates.
 - `CatalogDb::set_setting` rejects keys that name secrets.
 
+## Review hardening (Phase 08 hostile review)
+
+A second review pass measured the _scoped_ request set (the user picks a folder
+in the tree, everything re-queries with `filter.scope = <node>`), which the
+original benchmark only covered for a small subdirectory:
+
+- **`idx_nodes_dir_parent`** (`CREATE INDEX ... ON nodes(parent_id) WHERE
+object_type = 1`) was added to `SCAN_DB_SECONDARY_INDEXES`. Without it the
+  subtree CTE has to fetch the table row of _every_ child — 2M random row
+  lookups — only to test `object_type`, because `idx_nodes_parent` covers the
+  id but not the type. On the 2M-row fixture, whole-tree scope:
+
+  | statement                              | before |   after |
+  | -------------------------------------- | -----: | ------: |
+  | subtree CTE alone                      | 3.96 s | 0.050 s |
+  | largest files (scoped)                 | 7.71 s |  3.68 s |
+  | extension breakdown (scoped)           | 8.32 s |  4.51 s |
+  | scope summary aggregate (145k subtree) | 0.27 s | 0.014 s |
+
+- The unary `+` hint on `object_type` (decision 3 above) _prevents_ the partial
+  index from being used, so the CTE now has two forms and
+  `query::sqlite::subtree_cte(aggregates_ready)` picks one. A finalized scan has
+  the index and uses the plain predicate; a scan that is still running has no
+  secondary indexes and no `ANALYZE` statistics, so it keeps the `+` and the
+  protection this ADR originally documented. Databases finalized by an older
+  build simply have neither index nor hint benefit — measured neutral.
+- What is _not_ fixed: the second half of a scoped query (fanning out
+  `parent_id IN sub` across 2M rows and sorting them) still costs seconds when
+  the scope is the entire tree. Scoping to the root node is the pathological
+  case; ordinary subtrees are far below the PR-3 budget. A per-directory
+  materialisation would be the next step if it becomes a real complaint.
+- **Connection cache bound.** `SqliteQueryService` cached one open connection
+  per scan id and never released it; each carries a file handle and up to
+  `cache_size` (64 MiB) of page cache, so a session that browsed many scans grew
+  without limit (PR-2 is explicit that memory must be bounded by window sizes,
+  not retention). It is now an LRU of `MAX_CACHED_CONNECTIONS` (4); an evicted
+  handle stays alive through its `Arc` until the query using it finishes.
+
 ## Consequences
 
 - Queries against a scan that is still running use live aggregation over the

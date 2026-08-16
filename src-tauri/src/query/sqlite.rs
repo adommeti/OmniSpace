@@ -3,7 +3,7 @@
 //! One cached read-only connection per scan (WAL lets it read while the scan's
 //! writer commits). Every statement is parameterised and every list is bounded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -38,16 +38,64 @@ impl ScanDbLocator for AppDirs {
     }
 }
 
+/// How many scan connections stay open at once.
+///
+/// Each one is an open file handle plus up to `cache_size` (64 MiB) of SQLite
+/// page cache, so the cache has to be bounded rather than grow with every scan
+/// the user ever opens (PRD PR-2: memory bounded by window sizes, not by
+/// retention). Comfortably more than the workspace (one scan) plus the compare
+/// views that will follow.
+const MAX_CACHED_CONNECTIONS: usize = 4;
+
+#[derive(Default)]
+struct ConnectionCache {
+    open: HashMap<ScanId, Arc<Mutex<ScanDb>>>,
+    /// Least-recently-used first.
+    order: VecDeque<ScanId>,
+}
+
+impl ConnectionCache {
+    fn touch(&mut self, scan_id: &ScanId) {
+        if let Some(pos) = self.order.iter().position(|id| id == scan_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(scan_id.clone());
+    }
+
+    fn remove(&mut self, scan_id: &ScanId) {
+        self.open.remove(scan_id);
+        if let Some(pos) = self.order.iter().position(|id| id == scan_id) {
+            self.order.remove(pos);
+        }
+    }
+
+    /// Insert and drop the least recently used entries over the cap. A handle
+    /// still in use by a running query stays alive through its `Arc`; only the
+    /// cache stops holding it.
+    fn insert(&mut self, scan_id: ScanId, db: Arc<Mutex<ScanDb>>) {
+        self.open.insert(scan_id.clone(), db);
+        self.touch(&scan_id);
+        while self.open.len() > MAX_CACHED_CONNECTIONS {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.open.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 pub struct SqliteQueryService {
     locator: Box<dyn ScanDbLocator>,
-    connections: Mutex<HashMap<ScanId, Arc<Mutex<ScanDb>>>>,
+    connections: Mutex<ConnectionCache>,
 }
 
 impl SqliteQueryService {
     pub fn new(locator: impl ScanDbLocator + 'static) -> Self {
         Self {
             locator: Box::new(locator),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::new(ConnectionCache::default()),
         }
     }
 
@@ -59,17 +107,28 @@ impl SqliteQueryService {
             .remove(scan_id);
     }
 
+    /// Scan databases currently held open (bounded by `MAX_CACHED_CONNECTIONS`).
+    pub fn cached_connections(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .len()
+    }
+
     fn db(&self, scan_id: &ScanId) -> AppResult<Arc<Mutex<ScanDb>>> {
-        let mut map = self
+        let mut cache = self
             .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(db) = map.get(scan_id) {
-            return Ok(Arc::clone(db));
+        if let Some(db) = cache.open.get(scan_id) {
+            let db = Arc::clone(db);
+            cache.touch(scan_id);
+            return Ok(db);
         }
         let path = self.locator.locate(scan_id)?;
         let db = Arc::new(Mutex::new(ScanDb::open_read_only(&path)?));
-        map.insert(scan_id.clone(), Arc::clone(&db));
+        cache.insert(scan_id.clone(), Arc::clone(&db));
         Ok(db)
     }
 
@@ -104,13 +163,32 @@ const NODE_FROM: &str = "FROM nodes n LEFT JOIN directory_stats s ON s.node_id =
 /// Recursive CTE enumerating a directory subtree (directories only; files are
 /// then matched through `parent_id IN sub`). Binds one parameter.
 ///
-/// The unary `+` on `object_type` stops the planner from walking the
-/// `(object_type, depth)` index for every recursion step — measured at 82 s vs
-/// 0.4 s on the 2M-row fixture before `ANALYZE` statistics exist (ADR-003).
-const SUBTREE_CTE: &str = "WITH RECURSIVE sub(id) AS (
+/// Two forms, chosen by whether the scan has been finalized:
+///
+/// * **finalized** — `idx_nodes_dir_parent` (partial index on directory rows)
+///   covers the recursion, so it never leaves the index. Measured on the 2M-row
+///   fixture, whole-tree scope: 3.25 s → 0.047 s (ADR-003).
+/// * **running** — a scan in progress has no secondary indexes and no `ANALYZE`
+///   statistics. There the unary `+` is still required to keep the planner off
+///   `idx_nodes_type_depth`, which costs 82 s on the same tree.
+const SUBTREE_CTE_INDEXED: &str = "WITH RECURSIVE sub(id) AS (
+    SELECT ? UNION ALL
+    SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE n2.object_type = 1
+)";
+
+const SUBTREE_CTE_UNINDEXED: &str = "WITH RECURSIVE sub(id) AS (
     SELECT ? UNION ALL
     SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE +n2.object_type = 1
 )";
+
+/// `aggregates_ready` means finalize ran, so the secondary indexes exist.
+fn subtree_cte(aggregates_ready: bool) -> &'static str {
+    if aggregates_ready {
+        SUBTREE_CTE_INDEXED
+    } else {
+        SUBTREE_CTE_UNINDEXED
+    }
+}
 
 fn node_from_row(r: &Row<'_>) -> rusqlite::Result<NodeEntry> {
     let object_type = ObjectType::from_db(r.get(6)?);
@@ -247,11 +325,18 @@ fn files_index_hint(scope: Option<NodeId>, aggregates_ready: bool, index: &str) 
 
 /// Build the scope prefix (CTE) and the scope predicate for descendants of
 /// `scope`. Returns `(cte_sql, cte_params)`; the predicate goes into `w`.
-fn apply_scope(scope: Option<NodeId>, w: &mut Where) -> (String, Vec<Value>) {
+fn apply_scope(
+    scope: Option<NodeId>,
+    aggregates_ready: bool,
+    w: &mut Where,
+) -> (String, Vec<Value>) {
     match scope {
         Some(id) => {
             w.push("n.parent_id IN (SELECT id FROM sub)", []);
-            (SUBTREE_CTE.to_string(), vec![Value::Integer(id.0)])
+            (
+                subtree_cte(aggregates_ready).to_string(),
+                vec![Value::Integer(id.0)],
+            )
         }
         None => (String::new(), Vec::new()),
     }
@@ -534,7 +619,7 @@ impl QueryService for SqliteQueryService {
                 (scope @ Some(_), false) => {
                     // Partial scan, subtree scope: aggregate live over the subtree.
                     let mut w = Where::default();
-                    let (cte, cte_params) = apply_scope(scope, &mut w);
+                    let (cte, cte_params) = apply_scope(scope, meta.aggregates_ready, &mut w);
                     let mut params = cte_params;
                     params.append(&mut w.params);
                     let sql = format!(
@@ -565,8 +650,9 @@ impl QueryService for SqliteQueryService {
                     summary.allocated_unknown_count = to_u64(row.4);
                     summary.newest_modified_at = row.5;
                     if let Some(id) = scope {
+                        let cte = subtree_cte(false);
                         let sql = format!(
-                            "{SUBTREE_CTE} SELECT COUNT(*) FROM scan_errors e
+                            "{cte} SELECT COUNT(*) FROM scan_errors e
                              WHERE e.node_id = ? OR e.node_id IN
                                 (SELECT n.id FROM nodes n WHERE n.parent_id IN (SELECT id FROM sub))"
                         );
@@ -624,7 +710,7 @@ impl QueryService for SqliteQueryService {
         let limit = clamp_limit(limit);
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(scope, &mut w);
+            let (cte, mut params) = apply_scope(scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(i64::from(limit)));
@@ -643,7 +729,7 @@ impl QueryService for SqliteQueryService {
         let page = request.page.clamped();
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, cte_params) = apply_scope(request.filter.scope, &mut w);
+            let (cte, cte_params) = apply_scope(request.filter.scope, meta.aggregates_ready, &mut w);
             apply_filter(&request.filter, &mut w)?;
             let mut params = cte_params;
             params.extend(w.params.iter().cloned());
@@ -714,7 +800,7 @@ impl QueryService for SqliteQueryService {
         let limit = clamp_limit(limit);
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(scope, &mut w);
+            let (cte, mut params) = apply_scope(scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(i64::from(limit)));
@@ -768,7 +854,7 @@ impl QueryService for SqliteQueryService {
         }
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            let (cte, mut params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             // Bucket expression: -1 unknown, 0 newest ... k oldest.
@@ -840,7 +926,7 @@ impl QueryService for SqliteQueryService {
             .saturating_sub(i64::from(request.stale_after_days).saturating_mul(DAY_MS));
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            let (cte, mut params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(stale_cutoff));

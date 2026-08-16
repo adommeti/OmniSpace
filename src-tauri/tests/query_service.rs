@@ -697,8 +697,8 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
     writer.finalize(ScanState::Completed, 9).unwrap();
     assert_eq!(
         index_count(&path),
-        7,
-        "secondary covering indexes (incl. hard-link) built at finalize"
+        8,
+        "secondary covering indexes (incl. hard-link and directory-parent) built at finalize"
     );
     let summary = service.scope_summary(&scan, None).unwrap();
     assert!(!summary.partial);
@@ -1348,4 +1348,103 @@ fn two_million_row_fixture_answers_the_explorer_request_set_bounded() {
     println!("slowest request: {slowest:.1?}");
     // Every result is bounded by what the UI asked for; nothing returned "all rows".
     assert!(timings.iter().all(|t| t.2 <= 250));
+}
+
+/// Every scoped query starts with the same recursive CTE. It must run entirely
+/// inside a covering index once the scan is finalized: without
+/// `idx_nodes_dir_parent` the recursion reads the table row of *every* child
+/// just to test `object_type`, which is 3.25 s instead of 0.047 s for the whole
+/// tree of the 2M-row fixture (docs/adr/ADR-003).
+#[test]
+fn the_subtree_cte_of_a_finalized_scan_runs_inside_a_covering_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let spec = FixtureSpec::tiny(11);
+
+    // While the scan is running there are no secondary indexes at all, so the
+    // planner must be steered away from `idx_nodes_type_depth` by hand.
+    let db = ScanDb::create(
+        dir.join("cte.db"),
+        &new_scan("cte", &spec.root_display_path),
+    )
+    .unwrap();
+    let mut writer = ScanWriter::new(db).unwrap();
+    generate(&spec, &mut writer, 97, &ScanControl::new()).unwrap();
+    assert!(
+        !index_exists(writer.db().connection(), "idx_nodes_dir_parent"),
+        "secondary indexes are only built at finalize"
+    );
+    writer.finalize(ScanState::Completed, 2_000).unwrap();
+
+    let db = ScanDb::open_read_only(dir.join("cte.db")).unwrap();
+    assert!(index_exists(db.connection(), "idx_nodes_dir_parent"));
+    let plan = query_plan(
+        db.connection(),
+        "WITH RECURSIVE sub(id) AS (
+            SELECT 1 UNION ALL
+            SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE n2.object_type = 1
+         ) SELECT COUNT(*) FROM sub",
+    );
+    assert!(
+        plan.contains("COVERING INDEX idx_nodes_dir_parent"),
+        "the subtree recursion must stay inside the index; plan was:\n{plan}"
+    );
+
+    // The scoped queries themselves still answer correctly through it.
+    let service = SqliteQueryService::new(DirLocator(dir));
+    let scan = ScanId::new("cte");
+    let root_summary = service.scope_summary(&scan, None).unwrap();
+    let scoped = service.scope_summary(&scan, Some(NodeId(1))).unwrap();
+    assert_eq!(scoped.file_count, root_summary.file_count);
+    assert_eq!(scoped.logical_bytes, root_summary.logical_bytes);
+}
+
+fn index_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+fn query_plan(conn: &rusqlite::Connection, sql: &str) -> String {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.join("\n")
+}
+
+/// The query service caches one open connection per scan. Each holds a file
+/// handle and up to 64 MiB of SQLite page cache, so browsing many scans in one
+/// session must not grow it without limit (PRD PR-2).
+#[test]
+fn open_scan_connections_are_bounded_however_many_scans_are_queried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let ids: Vec<String> = (0..12).map(|i| format!("scan-{i}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        build_scan(&dir, id, &FixtureSpec::tiny(20 + i as u64));
+    }
+
+    let service = SqliteQueryService::new(DirLocator(dir));
+    for id in &ids {
+        let scan = ScanId::new(id.clone());
+        // Every scan still answers correctly, cached or reopened.
+        assert!(service.scope_summary(&scan, None).unwrap().file_count > 0);
+        assert!(
+            service.cached_connections() <= 4,
+            "connection cache grew unbounded"
+        );
+    }
+    assert_eq!(service.cached_connections(), 4);
+
+    // Re-querying an evicted scan simply reopens it.
+    let first = ScanId::new(ids[0].clone());
+    assert!(service.scope_summary(&first, None).unwrap().file_count > 0);
+    assert!(service.cached_connections() <= 4);
 }
