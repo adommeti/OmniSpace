@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use super::lister::{DirIter, DirectoryLister, OsError};
+use super::lister::{DirIter, DirectoryLister, FileIdentity, FileInfo, FileInfoRequest, OsError};
 use super::metadata::{RawEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use super::path::WinPath;
 
@@ -33,8 +33,37 @@ struct FakeDir {
 #[derive(Debug, Default)]
 pub struct FakeFs {
     dirs: Mutex<HashMap<String, FakeDir>>,
+    /// Per-file handle metadata (`file_info`), keyed like `dirs`.
+    infos: Mutex<HashMap<String, Result<FileInfo, OsError>>>,
     /// Number of `open_dir` calls (concurrency/backpressure assertions).
     pub opens: AtomicUsize,
+    /// Number of `file_info` calls (profile gating assertions).
+    pub info_calls: AtomicUsize,
+}
+
+/// Cluster size the fake uses to derive a default allocated size.
+pub const FAKE_CLUSTER: u64 = 4_096;
+/// Volume serial every fake file reports.
+pub const FAKE_VOLUME_SERIAL: u64 = 0xF00D_CAFE_0000_0001;
+
+/// Default handle metadata for a plain file of `size` bytes: cluster-rounded
+/// allocation, one link, identity derived from the path.
+pub fn default_info(path_key: &str, size: u64) -> FileInfo {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path_key.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut file_id = [0u8; 16];
+    file_id[..8].copy_from_slice(&h.to_le_bytes());
+    FileInfo {
+        allocated_size: Some(size.div_ceil(FAKE_CLUSTER) * FAKE_CLUSTER),
+        hard_link_count: Some(1),
+        identity: Some(FileIdentity {
+            volume_serial: FAKE_VOLUME_SERIAL,
+            file_id,
+        }),
+    }
 }
 
 fn key(path: &str) -> String {
@@ -68,7 +97,47 @@ impl FakeFs {
     }
 
     fn add_entry(&self, parent: &str, entry: RawEntry) {
+        if !entry.is_directory() {
+            let k = key(&format!("{parent}\\{}", entry.name));
+            let info = default_info(&k, entry.size);
+            self.infos
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(k)
+                .or_insert(Ok(info));
+        }
         self.with_dirs(|dirs| dirs.entry(key(parent)).or_default().entries.push(entry));
+    }
+
+    /// Override the handle metadata reported for `path`.
+    pub fn info(self: &Arc<Self>, path: &str, info: FileInfo) -> Arc<Self> {
+        self.infos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key(path), Ok(info));
+        Arc::clone(self)
+    }
+
+    /// Make `file_info(path)` fail with a Win32 code.
+    pub fn deny_info(self: &Arc<Self>, path: &str, code: u32) -> Arc<Self> {
+        self.infos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                key(path),
+                Err(OsError::win32(code, format!("info denied {code}"))),
+            );
+        Arc::clone(self)
+    }
+
+    /// Two paths sharing one identity and a link count of 2 (a hard link).
+    pub fn hard_link(self: &Arc<Self>, a: &str, b: &str, size: u64) -> Arc<Self> {
+        self.file(a, size);
+        self.file(b, size);
+        let mut info = default_info(&key(a), size);
+        info.hard_link_count = Some(2);
+        self.info(a, info);
+        self.info(b, info)
     }
 
     /// Register a directory (creating the parent link).
@@ -115,13 +184,24 @@ impl FakeFs {
                 tag,
             ),
         );
-        // Listing through the link yields the target's entries.
+        // Listing through the link yields the target's entries (and their
+        // handle metadata is reachable through the link path too).
         let target_key = key(target);
-        self.with_dirs(|dirs| {
+        let linked = self.with_dirs(|dirs| {
             let mut linked = dirs.get(&target_key).cloned().unwrap_or_default();
             linked.final_path = Some(target.to_string());
-            dirs.insert(key(path), linked);
+            dirs.insert(key(path), linked.clone());
+            linked
         });
+        let mut infos = self.infos.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in linked.entries.iter().filter(|e| !e.is_directory()) {
+            let from = key(&format!("{target}\\{}", entry.name));
+            let to = key(&format!("{path}\\{}", entry.name));
+            if let Some(info) = infos.get(&from).cloned() {
+                infos.insert(to, info);
+            }
+        }
+        drop(infos);
         Arc::clone(self)
     }
 
@@ -243,6 +323,30 @@ impl DirectoryLister for FakeFs {
                 None => dir.clone(),
             }),
             None => Err(OsError::win32(PATH_NOT_FOUND, "no such directory")),
+        }
+    }
+
+    fn file_info(&self, path: &WinPath, request: FileInfoRequest) -> Result<FileInfo, OsError> {
+        self.info_calls.fetch_add(1, Ordering::Relaxed);
+        let found = self
+            .infos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path.cycle_key())
+            .cloned();
+        match found {
+            Some(Ok(mut info)) => {
+                if !request.allocated_size {
+                    info.allocated_size = None;
+                }
+                if !request.identity {
+                    info.identity = None;
+                    info.hard_link_count = None;
+                }
+                Ok(info)
+            }
+            Some(Err(err)) => Err(err),
+            None => Err(OsError::win32(PATH_NOT_FOUND, "no such file")),
         }
     }
 }

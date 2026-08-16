@@ -8,7 +8,11 @@
 //! * `exclude`   — exclusion pattern matcher (all platforms);
 //! * `lister`    — the `DirectoryLister` seam (all platforms);
 //! * `enumerate` — bounded worker-pool walker implementing `Scanner` (all platforms);
-//! * `win32`     — the *only* Win32/unsafe code, compiled on Windows only.
+//! * `win32`     — Win32/unsafe enumeration + per-file metadata, Windows only;
+//! * `win32_owner` — Win32/unsafe owner SID + SID→account lookups, Windows only.
+//!
+//! `win32*.rs` are the only files in the crate allowed to use `unsafe`
+//! (ADR-005/ADR-006).
 //!
 //! On macOS/Linux everything but `win32` compiles and is unit-tested against
 //! an in-memory fake lister; the Windows integration tests live in
@@ -23,18 +27,24 @@ pub mod path;
 pub mod reparse;
 #[cfg(windows)]
 pub mod win32;
+#[cfg(windows)]
+pub mod win32_owner;
 
 #[cfg(test)]
 pub(crate) mod fake;
 
-pub use enumerate::{EnumeratorConfig, WindowsDirectoryScanner, PHASE_ENUMERATE, PHASE_REPARSE};
-pub use lister::{DirIter, DirectoryLister, OsError};
+pub use enumerate::{
+    EnumeratorConfig, WindowsDirectoryScanner, PHASE_ENUMERATE, PHASE_METADATA, PHASE_REPARSE,
+};
+pub use lister::{DirIter, DirectoryLister, FileIdentity, FileInfo, FileInfoRequest, OsError};
 pub use metadata::RawEntry;
 pub use path::WinPath;
 pub use reparse::ReparseKind;
 
 #[cfg(windows)]
 pub use win32::Win32Lister;
+#[cfg(windows)]
+pub use win32_owner::{Win32OwnerEnricher, Win32SidResolver};
 
 #[cfg(windows)]
 impl WindowsDirectoryScanner<Win32Lister> {

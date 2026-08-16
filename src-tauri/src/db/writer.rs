@@ -8,12 +8,12 @@
 use rusqlite::{params, Connection, Transaction};
 
 use crate::domain::{
-    FileRecord, ObjectType, ScanErrorRecord, ScanMetadata, ScanProgress, ScanState,
+    FileRecord, HardLinkStats, ObjectType, ScanErrorRecord, ScanMetadata, ScanProgress, ScanState,
 };
 use crate::error::{AppError, AppResult};
 use crate::scan::{PipelineWriter, ScanSink};
 
-use super::codec::{enum_to_text, u64_to_db};
+use super::codec::{enum_to_text, u64_from_db, u64_to_db};
 use super::scan_db::{read_metadata, ScanDb, SCAN_DB_SECONDARY_INDEXES};
 
 pub struct ScanWriter {
@@ -214,10 +214,14 @@ impl ScanWriter {
         }
         build_directory_stats(&tx)?;
         let totals = Totals::compute(&tx)?;
+        let links = hard_link_stats(&tx, None)?;
         tx.execute(
             "UPDATE scan_metadata SET
                 state = ?1, completed_at = ?2, logical_bytes = ?3, allocated_bytes = ?4,
-                file_count = ?5, folder_count = ?6, error_count = ?7, aggregates_ready = 1",
+                file_count = ?5, folder_count = ?6, error_count = ?7, aggregates_ready = 1,
+                allocated_unknown_count = ?8, link_entries = ?9, link_unresolved_entries = ?10,
+                link_extra_entries = ?11, link_extra_logical_bytes = ?12,
+                link_extra_allocated_bytes = ?13",
             params![
                 enum_to_text(&state)?,
                 completed_at,
@@ -226,6 +230,12 @@ impl ScanWriter {
                 totals.file_count,
                 totals.folder_count,
                 totals.error_count,
+                totals.allocated_unknown_count,
+                u64_to_db(links.link_entries),
+                u64_to_db(links.unresolved_entries),
+                u64_to_db(links.extra_entries),
+                u64_to_db(links.extra_logical_bytes),
+                u64_to_db(links.extra_allocated_bytes),
             ],
         )?;
         tx.commit()?;
@@ -278,27 +288,31 @@ struct Totals {
     file_count: i64,
     folder_count: i64,
     error_count: i64,
+    allocated_unknown_count: i64,
 }
 
 impl Totals {
     fn compute(conn: &Connection) -> AppResult<Self> {
-        let (logical_bytes, allocated_bytes, file_count, folder_count) = conn.query_row(
-            "SELECT
+        let (logical_bytes, allocated_bytes, file_count, folder_count, allocated_unknown_count) =
+            conn.query_row(
+                "SELECT
                 COALESCE(SUM(CASE WHEN object_type <> 1 THEN logical_size ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN object_type <> 1 THEN allocated_size ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN object_type <> 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN object_type = 1 THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN object_type = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN object_type <> 1 AND allocated_size IS NULL THEN 1 ELSE 0 END), 0)
              FROM nodes",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            },
-        )?;
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )?;
         let error_count: i64 =
             conn.query_row("SELECT COUNT(*) FROM scan_errors", [], |r| r.get(0))?;
         Ok(Self {
@@ -307,8 +321,66 @@ impl Totals {
             file_count,
             folder_count,
             error_count,
+            allocated_unknown_count,
         })
     }
+}
+
+/// Hard-link accounting over the whole scan (`scope == None`) or the subtree
+/// rooted at `scope` (which must be expressed as a `nodes.id`); see
+/// [`HardLinkStats`]. Uses `idx_nodes_hardlink`, so only multi-link rows are
+/// touched — on trees without hard links this is a handful of index probes.
+pub fn hard_link_stats(conn: &Connection, scope: Option<i64>) -> AppResult<HardLinkStats> {
+    // Subtree membership by display_path prefix would be wrong for links; use
+    // the parent chain instead (recursive CTE, bounded by depth).
+    let (cte, filter) = match scope {
+        Some(_) => (
+            "WITH RECURSIVE sub(id) AS (
+                SELECT ?1 UNION ALL SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
+             )",
+            "AND n.id IN (SELECT id FROM sub)",
+        ),
+        None => ("", ""),
+    };
+    let params: Vec<rusqlite::types::Value> = scope
+        .into_iter()
+        .map(rusqlite::types::Value::Integer)
+        .collect();
+    let (link_entries, unresolved_entries): (i64, i64) = conn.query_row(
+        &format!(
+            "{cte} SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN n.file_identity IS NULL THEN 1 ELSE 0 END), 0)
+             FROM nodes n INDEXED BY idx_nodes_hardlink
+             WHERE n.hard_link_count > 1 AND n.object_type <> 1 {filter}"
+        ),
+        rusqlite::params_from_iter(params.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (extra_entries, extra_logical_bytes, extra_allocated_bytes): (i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "{cte} SELECT COALESCE(SUM(g.n - 1), 0),
+                        COALESCE(SUM((g.n - 1) * g.logical), 0),
+                        COALESCE(SUM((g.n - 1) * g.alloc), 0)
+                 FROM (
+                    SELECT COUNT(*) AS n, MAX(n.logical_size) AS logical,
+                           MAX(n.allocated_size) AS alloc
+                    FROM nodes n INDEXED BY idx_nodes_hardlink
+                    WHERE n.hard_link_count > 1 AND n.object_type <> 1
+                          AND n.file_identity IS NOT NULL {filter}
+                    GROUP BY n.file_identity HAVING COUNT(*) > 1
+                 ) g"
+            ),
+            rusqlite::params_from_iter(params.iter()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    Ok(HardLinkStats {
+        link_entries: u64_from_db(link_entries),
+        unresolved_entries: u64_from_db(unresolved_entries),
+        extra_entries: u64_from_db(extra_entries),
+        extra_logical_bytes: u64_from_db(extra_logical_bytes),
+        extra_allocated_bytes: u64_from_db(extra_allocated_bytes),
+    })
 }
 
 /// Bottom-up rollup, one statement per depth level (deepest first) so each
@@ -552,6 +624,86 @@ mod tests {
         assert_eq!(stats(4), (1, 0, 100, 0, 1, 1, Some(5_000)));
         assert_eq!(stats(2), (2, 1, 110, 12, 1, 1, Some(5_000)));
         assert_eq!(stats(1), (3, 2, 115, 20, 1, 1, Some(5_000)));
+    }
+
+    #[test]
+    fn finalize_reports_unknown_allocation_and_hard_link_accounting() {
+        use crate::domain::EnrichmentState;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = temp_writer(tmp.path(), "links");
+        let mut linked_a = node(
+            2,
+            Some(1),
+            1,
+            "a.bin",
+            ObjectType::File,
+            100,
+            Some(4_096),
+            None,
+        );
+        let mut linked_b = node(
+            3,
+            Some(1),
+            1,
+            "b.bin",
+            ObjectType::File,
+            100,
+            Some(4_096),
+            None,
+        );
+        let ident = vec![9u8; 24];
+        for r in [&mut linked_a, &mut linked_b] {
+            r.file_identity = Some(ident.clone());
+            r.hard_link_count = Some(2);
+        }
+        // Multi-link file whose identity was unavailable: cannot be deduplicated.
+        let mut orphan = node(4, Some(1), 1, "c.bin", ObjectType::File, 50, None, None);
+        orphan.hard_link_count = Some(3);
+        let mut solo = node(
+            5,
+            Some(1),
+            1,
+            "d.bin",
+            ObjectType::File,
+            10,
+            Some(4_096),
+            None,
+        );
+        solo.hard_link_count = Some(1);
+        solo.file_identity = Some(vec![1u8; 24]);
+        w.write_records(&[
+            node(1, None, 0, "root", ObjectType::Directory, 0, None, None),
+            linked_a,
+            linked_b,
+            orphan,
+            solo,
+        ])
+        .unwrap();
+        let db = w.finalize(ScanState::Completed, 5).unwrap();
+        let meta = db.metadata().unwrap();
+        assert_eq!(meta.file_count, 4);
+        assert_eq!(
+            meta.logical_bytes, 260,
+            "entry/logical view counts every name"
+        );
+        assert_eq!(meta.allocated_bytes, 3 * 4_096);
+        assert_eq!(meta.allocated_unknown_count, 1);
+        assert!(!crate::scan::summary::allocated_available(&meta));
+        assert_eq!(meta.owner_state, EnrichmentState::NotCollected);
+        let links = meta.hard_links;
+        assert_eq!(links.link_entries, 3);
+        assert_eq!(links.unresolved_entries, 1);
+        assert_eq!(links.extra_entries, 1);
+        assert_eq!(links.extra_logical_bytes, 100);
+        assert_eq!(links.extra_allocated_bytes, 4_096);
+        assert!(!links.physical_is_exact());
+        // Scope query agrees with the finalize figures for the root subtree.
+        assert_eq!(hard_link_stats(db.connection(), Some(1)).unwrap(), links);
+        // A subtree with no links reports zeros without touching the table.
+        assert_eq!(
+            hard_link_stats(db.connection(), Some(5)).unwrap(),
+            HardLinkStats::default()
+        );
     }
 
     #[test]

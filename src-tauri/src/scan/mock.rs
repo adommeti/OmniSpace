@@ -144,6 +144,7 @@ impl Scanner for MockScanner {
                             allocated_bytes: outcome.allocated_bytes,
                             records_committed: outcome.files_seen + outcome.folders_seen,
                             errors: 0,
+                            enriched_nodes: 0,
                             current_path: chunk.last().map(|r| r.display_path.clone()),
                         })
                         .map_err(ScanFailure::Sink)?;

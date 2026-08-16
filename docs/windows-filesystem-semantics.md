@@ -1,0 +1,32 @@
+# Windows filesystem semantics observed by the scanner
+
+What each stored field means per filesystem/API, what is _known_ from the
+documented Win32 contracts, and what still has to be **observed on Windows**
+before Phase 06 is called complete. Update the "Observed" column from the
+Windows CI/manual runs of `cargo test --test windows_scanner -- --nocapture`.
+
+| Field                                     | Source                                                                   | NTFS                                                                                                                                                                   | ReFS                                         | SMB (remote NTFS/ReFS, Samba)                                                                                                                                                      | Observed |
+| ----------------------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `logical_size`                            | `WIN32_FIND_DATAW.nFileSize*`                                            | file length                                                                                                                                                            | file length                                  | file length                                                                                                                                                                        | pending  |
+| `allocated_size`                          | `FileStandardInfo.AllocationSize`                                        | cluster-rounded; reflects NTFS compression and sparse ranges; MFT-resident data may report a small/zero allocation                                                     | cluster-rounded (64 KiB clusters by default) | value reported by the server's `FileStandardInformation`; Windows servers forward the real allocation, third-party servers may round the logical size — never assumed, only stored | pending  |
+| WOF-compressed (`compact.exe /EXE`) files | same, handle opened with `OPEN_REPARSE_POINT`                            | reparse tag `IO_REPARSE_TAG_WOF`, object type `File`; allocation semantics to be confirmed (may report the compressed backing allocation or the sparse primary stream) | n/a                                          | n/a                                                                                                                                                                                | pending  |
+| `hard_link_count`                         | `FileStandardInfo.NumberOfLinks`                                         | exact                                                                                                                                                                  | exact                                        | as reported by the server                                                                                                                                                          | pending  |
+| `file_identity`                           | `FileIdInfo` (volume serial + 128-bit id)                                | low 64 bits used                                                                                                                                                       | full 128 bits                                | requires SMB 3 + Windows 8/2012 servers; older servers/redirectors answer `ERROR_INVALID_PARAMETER`/`ERROR_NOT_SUPPORTED` → `None`, no error row                                   | pending  |
+| `reparse_tag`                             | `WIN32_FIND_DATAW.dwReserved0`; root via `FileAttributeTagInfo`          | junction/symlink/WOF/dedup/cloud tags                                                                                                                                  | same                                         | tags are visible only when the server exposes them; symlinks may be evaluated server-side                                                                                          | pending  |
+| `owner_sid`                               | `GetSecurityInfo(OWNER_SECURITY_INFORMATION)` on a `READ_CONTROL` handle | exact                                                                                                                                                                  | exact                                        | needs `READ_CONTROL` over SMB; FAT/exFAT shares have no owner (`None`)                                                                                                             | pending  |
+| `owner_names.account`                     | `LookupAccountSidW`                                                      | local + domain accounts                                                                                                                                                | same                                         | same; unreachable domain → transient error, not cached                                                                                                                             | pending  |
+
+Behaviours that are already fixed by design (not filesystem dependent):
+
+- Unavailable values are `NULL`; totals sum known values only and expose
+  `allocated_unknown_count` — the UI says "Unavailable", never a substitute.
+- Hard links: every path entry stays a row; the physical (deduplicated)
+  interpretation is derived from identity and only labelled exact when
+  every multi-link entry carried an identity.
+- Reparse points are recorded with their tag and never followed by default;
+  a link's own metadata (owner, size) describes the link, not the target.
+- Owner enrichment failures are `scan_errors` rows with `phase = "owner"`;
+  unresolved SIDs stay visible.
+- Files whose names contain unpaired UTF-16 surrogates are stored lossily;
+  the owner pass re-opens by stored display path and therefore records a
+  `metadata`/`owner` error for them rather than guessing.

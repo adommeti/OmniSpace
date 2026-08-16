@@ -60,6 +60,8 @@ export interface ScanProgress {
   allocatedBytes: number;
   recordsCommitted: number;
   errors: number;
+  /** Nodes visited by the owner-enrichment pass (`enriching` phase only). */
+  enrichedNodes?: number;
   currentPath?: string;
 }
 

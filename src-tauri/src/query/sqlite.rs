@@ -10,10 +10,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, Row};
 
-use crate::db::{AppDirs, ScanDb};
+use crate::db::{hard_link_stats, AppDirs, ScanDb};
 use crate::domain::{
-    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, NodeId, ObjectType, OwnerStat, ScanId,
-    ScanMetadata,
+    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, HardLinkStats, NodeId, ObjectType,
+    OwnerStat, ScanId, ScanMetadata,
 };
 use crate::error::{AppError, AppResult};
 
@@ -386,8 +386,15 @@ impl QueryService for SqliteQueryService {
                 allocated_unknown_count: 0,
                 error_count: 0,
                 newest_modified_at: None,
+                hard_links: HardLinkStats::default(),
                 partial,
             };
+            if meta.aggregates_ready {
+                summary.hard_links = match node_id {
+                    None => meta.hard_links,
+                    Some(id) => hard_link_stats(conn, Some(id.0))?,
+                };
+            }
             match (node_id, meta.aggregates_ready) {
                 (Some(id), true) => {
                     // Directory: one indexed row. File/reparse: its own values.
@@ -784,14 +791,23 @@ impl QueryService for SqliteQueryService {
             params.push(Value::Integer(stale_cutoff));
             params.push(Value::Integer(i64::from(limit)));
             let hint = files_index_hint(request.scope, meta.aggregates_ready, "idx_nodes_owner");
+            // Names come from the per-scan SID cache (`owner_names`, filled by
+            // the enrichment pass); joining after the GROUP BY keeps the
+            // aggregate on the covering index and touches one row per owner.
             let sql = format!(
-                "{cte} SELECT n.owner_sid, COUNT(*), COALESCE(SUM(n.logical_size), 0),
-                        COALESCE(SUM(n.allocated_size), 0),
-                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN n.logical_size ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN 1 ELSE 0 END), 0)
-                 FROM nodes n {hint} {} GROUP BY n.owner_sid
-                 ORDER BY 3 DESC, 2 DESC, n.owner_sid LIMIT ?",
+                "{cte} SELECT g.owner_sid, g.n, g.logical, g.alloc, g.alloc_unknown,
+                        g.stale_logical, g.stale_n, o.account
+                 FROM (
+                    SELECT n.owner_sid AS owner_sid, COUNT(*) AS n,
+                        COALESCE(SUM(n.logical_size), 0) AS logical,
+                        COALESCE(SUM(n.allocated_size), 0) AS alloc,
+                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0) AS alloc_unknown,
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN n.logical_size ELSE 0 END), 0) AS stale_logical,
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN 1 ELSE 0 END), 0) AS stale_n
+                    FROM nodes n {hint} {} GROUP BY n.owner_sid
+                    ORDER BY 3 DESC, 2 DESC, n.owner_sid LIMIT ?
+                 ) g LEFT JOIN owner_names o ON o.sid = g.owner_sid
+                 ORDER BY g.logical DESC, g.n DESC, g.owner_sid",
                 w.sql()
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -804,6 +820,7 @@ impl QueryService for SqliteQueryService {
                     allocated_unknown_count: to_u64(r.get(4)?),
                     stale_logical_bytes: to_u64(r.get(5)?),
                     stale_file_count: to_u64(r.get(6)?),
+                    owner_name: r.get(7)?,
                 })
             })?;
             let mut items = Vec::new();

@@ -8,7 +8,11 @@
 //! * `GetFileAttributesExW` — attributes/timestamps of the scan root;
 //! * `CreateFileW` (`FILE_FLAG_BACKUP_SEMANTICS`, zero access) +
 //!   `GetFinalPathNameByHandleW` + `CloseHandle` — link-target resolution used
-//!   only by the opt-in reparse follow policies.
+//!   only by the opt-in reparse follow policies;
+//! * `CreateFileW` (`FILE_READ_ATTRIBUTES`, `FILE_FLAG_OPEN_REPARSE_POINT`) +
+//!   `GetFileInformationByHandleEx` (`FileStandardInfo`, `FileIdInfo`,
+//!   `FileAttributeTagInfo`) — per-file allocated size, link count, 128-bit
+//!   identity and the root's reparse tag (Standard/Admin profiles only).
 //!
 //! Every path is passed as an extended-length UTF-16 string, so `MAX_PATH`
 //! never applies and the process current directory is never consulted.
@@ -20,17 +24,24 @@
 use std::ffi::c_void;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesExW, GetFileExInfoStandard, GetFinalPathNameByHandleW,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
-    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    CreateFileW, FileAttributeTagInfo, FileIdInfo, FileStandardInfo, FindClose, FindExInfoBasic,
+    FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetFileAttributesExW,
+    GetFileExInfoStandard, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_STANDARD_INFO, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, VOLUME_NAME_DOS,
+    VOLUME_NAME_GUID, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 
-use super::lister::{DirIter, DirectoryLister, OsError};
-use super::metadata::{combine_u64, RawEntry, FILE_ATTRIBUTE_DIRECTORY};
+use super::lister::{DirIter, DirectoryLister, FileIdentity, FileInfo, FileInfoRequest, OsError};
+use super::metadata::{
+    combine_u64, RawEntry, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+};
 use super::path::{wide_until_nul, WinPath};
 
 /// Production lister backed by kernel32.
@@ -38,7 +49,7 @@ use super::path::{wide_until_nul, WinPath};
 pub struct Win32Lister;
 
 /// Decode a `windows::core::Error` into a preserved Win32 code + message.
-fn os_error(err: &windows::core::Error) -> OsError {
+pub(crate) fn os_error(err: &windows::core::Error) -> OsError {
     let hr = err.code().0 as u32;
     // HRESULT_FROM_WIN32 packs the code into the low 16 bits with FACILITY_WIN32.
     let code = (hr & 0xFFFF_0000 == 0x8007_0000).then_some(hr & 0xFFFF);
@@ -59,7 +70,33 @@ fn is_win32(err: &OsError, code: windows::Win32::Foundation::WIN32_ERROR) -> boo
 }
 
 /// Owned kernel handle closed with `CloseHandle`.
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
+
+impl OwnedHandle {
+    /// Open `path` for metadata queries only. `access` is usually
+    /// `FILE_READ_ATTRIBUTES` (or `READ_CONTROL` for owner lookups); the
+    /// object at `path` itself is opened (`FILE_FLAG_OPEN_REPARSE_POINT`),
+    /// directories are allowed (`FILE_FLAG_BACKUP_SEMANTICS`) and every
+    /// share mode is granted so a file in use elsewhere still opens.
+    pub(crate) fn open_for_query(path: &WinPath, access: u32) -> Result<Self, OsError> {
+        let z = path.to_wide_z();
+        // SAFETY: `z` is NUL-terminated and outlives the call; all other
+        // arguments are plain values/flags documented for CreateFileW.
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(z.as_ptr()),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| os_error(&e))?;
+        Ok(Self(handle))
+    }
+}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -106,6 +143,24 @@ fn entry_from_find_data(data: &WIN32_FIND_DATAW) -> RawEntry {
         ),
         reserved0: data.dwReserved0,
     }
+}
+
+/// Reparse tag of the object at `path` (opened without following it).
+fn reparse_tag_of(path: &WinPath) -> Result<u32, OsError> {
+    let handle = OwnedHandle::open_for_query(path, FILE_READ_ATTRIBUTES.0)?;
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `handle` is open; `tag` is a valid, writable buffer of exactly
+    // the size passed, matching the FileAttributeTagInfo class.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut tag).cast::<c_void>(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .map_err(|e| os_error(&e))?;
+    Ok(tag.ReparseTag)
 }
 
 struct Win32DirIter {
@@ -227,6 +282,13 @@ impl DirectoryLister for Win32Lister {
 
     fn stat(&self, path: &WinPath) -> Result<RawEntry, OsError> {
         let data = self.attributes(path)?;
+        // GetFileAttributesEx does not report the reparse tag; ask the
+        // handle when the attribute says there is one (best effort).
+        let reserved0 = if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            reparse_tag_of(path).unwrap_or(0)
+        } else {
+            0
+        };
         Ok(RawEntry {
             name_wide: Vec::new(),
             name: String::new(),
@@ -240,9 +302,66 @@ impl DirectoryLister for Win32Lister {
                 data.ftLastWriteTime.dwHighDateTime,
                 data.ftLastWriteTime.dwLowDateTime,
             ),
-            // GetFileAttributesEx does not report the reparse tag.
-            reserved0: 0,
+            reserved0,
         })
+    }
+
+    fn file_info(&self, path: &WinPath, request: FileInfoRequest) -> Result<FileInfo, OsError> {
+        let handle = OwnedHandle::open_for_query(path, FILE_READ_ATTRIBUTES.0)?;
+        let mut info = FileInfo::default();
+
+        let mut standard = FILE_STANDARD_INFO::default();
+        // SAFETY: `handle` is open; `standard` is a valid, writable buffer of
+        // exactly the size passed, matching the FileStandardInfo class.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle.0,
+                FileStandardInfo,
+                std::ptr::from_mut(&mut standard).cast::<c_void>(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        }
+        .map_err(|e| os_error(&e))?;
+        if request.allocated_size {
+            // AllocationSize is a LARGE_INTEGER; negative would be nonsense
+            // and is reported as unavailable rather than wrapped.
+            info.allocated_size = u64::try_from(standard.AllocationSize).ok();
+        }
+        if request.identity {
+            info.hard_link_count = Some(standard.NumberOfLinks);
+            let mut id = FILE_ID_INFO::default();
+            // SAFETY: as above, for the FileIdInfo class/struct pair.
+            let result = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.0,
+                    FileIdInfo,
+                    std::ptr::from_mut(&mut id).cast::<c_void>(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            match result {
+                Ok(()) => {
+                    info.identity = Some(FileIdentity {
+                        volume_serial: id.VolumeSerialNumber,
+                        file_id: id.FileId.Identifier,
+                    });
+                }
+                Err(err) => {
+                    let err = os_error(&err);
+                    // Filesystems/redirectors that do not implement
+                    // FileIdInformation (older SMB servers, some third-party
+                    // filesystems) answer with one of these; identity is then
+                    // simply unavailable — the record shows it as such.
+                    let unsupported = is_win32(&err, ERROR_INVALID_PARAMETER)
+                        || is_win32(&err, ERROR_NOT_SUPPORTED)
+                        || is_win32(&err, ERROR_INVALID_FUNCTION);
+                    if !unsupported {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(info)
     }
 
     fn final_path(&self, dir: &WinPath) -> Result<WinPath, OsError> {

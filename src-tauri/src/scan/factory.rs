@@ -1,8 +1,8 @@
 //! Chooses the `Scanner` implementation for a target.
 //!
-//! Until the Windows enumerator lands (next phase) every platform uses the
-//! deterministic mock generator, seeded from the target path so repeated dev
-//! scans of one location produce the same tree.
+//! On Windows `WindowsScannerFactory` (see `scan::windows`) is the default;
+//! everywhere else the deterministic mock generator, seeded from the target
+//! path so repeated dev scans of one location produce the same tree.
 
 use std::sync::Arc;
 

@@ -7,7 +7,8 @@ mod sqlite;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, NodeId, ObjectType, OwnerStat, ScanId,
+    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, HardLinkStats, NodeId, ObjectType,
+    OwnerStat, ScanId,
 };
 use crate::error::AppResult;
 
@@ -114,6 +115,9 @@ pub struct ScopeSummary {
     pub allocated_unknown_count: u64,
     pub error_count: u64,
     pub newest_modified_at: Option<i64>,
+    /// Entry-vs-physical accounting for hard links inside the scope. Zeros
+    /// while the scan is still partial (computed from the finalized index).
+    pub hard_links: HardLinkStats,
     pub partial: bool,
 }
 

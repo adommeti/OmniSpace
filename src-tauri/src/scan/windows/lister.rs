@@ -49,6 +49,74 @@ impl fmt::Display for OsError {
     }
 }
 
+/// Volume-scoped stable identity of a file (ARCHITECTURE.md §14).
+///
+/// Wire/storage form (`FileRecord::file_identity`, 24 bytes): the volume
+/// serial number (8 bytes, little-endian) followed by the 128-bit file id as
+/// returned by `FileIdInfo`. NTFS fills the low 64 bits (its 48-bit MFT
+/// record + sequence number); ReFS uses all 128 bits, which is why the 64-bit
+/// `BY_HANDLE_FILE_INFORMATION` id is *not* used — it is not unique on ReFS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FileIdentity {
+    pub volume_serial: u64,
+    pub file_id: [u8; 16],
+}
+
+impl FileIdentity {
+    pub const LEN: usize = 24;
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::LEN);
+        out.extend_from_slice(&self.volume_serial.to_le_bytes());
+        out.extend_from_slice(&self.file_id);
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::LEN {
+            return None;
+        }
+        let mut serial = [0u8; 8];
+        serial.copy_from_slice(&bytes[..8]);
+        let mut file_id = [0u8; 16];
+        file_id.copy_from_slice(&bytes[8..]);
+        Some(Self {
+            volume_serial: u64::from_le_bytes(serial),
+            file_id,
+        })
+    }
+}
+
+/// Per-file metadata that needs a handle (`GetFileInformationByHandleEx`),
+/// as opposed to what a directory listing already yields. Every field is
+/// optional on purpose: a filesystem/API combination that cannot answer
+/// leaves the field `None` and the record says "unavailable" — never a
+/// substituted logical size (ARCHITECTURE.md §13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileInfo {
+    /// `FILE_STANDARD_INFO.AllocationSize` — bytes the file occupies on the
+    /// volume (cluster-rounded; reflects compression/sparseness on NTFS).
+    pub allocated_size: Option<u64>,
+    /// `FILE_STANDARD_INFO.NumberOfLinks` (reported with `identity`).
+    pub hard_link_count: Option<u32>,
+    /// `FileIdInfo` identity when the volume reports one.
+    pub identity: Option<FileIdentity>,
+}
+
+/// Which pieces of [`FileInfo`] the caller wants; lets the adapter skip the
+/// second query (`FileIdInfo`) when identity is not requested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileInfoRequest {
+    pub allocated_size: bool,
+    pub identity: bool,
+}
+
+impl FileInfoRequest {
+    pub fn any(self) -> bool {
+        self.allocated_size || self.identity
+    }
+}
+
 /// Streaming handle over one directory's entries (`FindNextFileW` loop).
 /// Dropping it must close the underlying find handle.
 pub trait DirIter: Send {
@@ -71,4 +139,27 @@ pub trait DirectoryLister: Send + Sync {
     /// Final (link-resolved, normalised) extended-length path of a directory.
     /// Only used to guard cycles when a follow policy is active.
     fn final_path(&self, dir: &WinPath) -> Result<WinPath, OsError>;
+
+    /// Handle-based metadata for one *file* (allocated size, link count,
+    /// identity). Never follows a reparse point: the information describes
+    /// the object at `path` itself. Called only when the scan profile asks
+    /// for at least one of the fields.
+    fn file_info(&self, path: &WinPath, request: FileInfoRequest) -> Result<FileInfo, OsError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_round_trips_through_24_bytes() {
+        let id = FileIdentity {
+            volume_serial: 0x0102_0304_0506_0708,
+            file_id: [7; 16],
+        };
+        let bytes = id.to_bytes();
+        assert_eq!(bytes.len(), FileIdentity::LEN);
+        assert_eq!(FileIdentity::from_bytes(&bytes), Some(id));
+        assert_eq!(FileIdentity::from_bytes(&bytes[1..]), None);
+    }
 }

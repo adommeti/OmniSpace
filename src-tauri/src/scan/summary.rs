@@ -64,10 +64,11 @@ impl ScanSummary {
     }
 }
 
-/// Whether the scan database carries allocated sizes. Counters only sum known
-/// values, so a scan with files but zero allocated bytes had none reported.
+/// Whether `allocated_bytes` is exact for the whole scan: no file has an
+/// unknown allocated size. Anything else is reported as unavailable rather
+/// than a partial sum presented as a total (ARCHITECTURE.md §13).
 pub fn allocated_available(meta: &ScanMetadata) -> bool {
-    meta.allocated_bytes > 0 || meta.file_count == 0
+    meta.allocated_unknown_count == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

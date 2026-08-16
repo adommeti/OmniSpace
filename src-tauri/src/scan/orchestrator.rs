@@ -25,6 +25,9 @@ use crate::domain::{
     CancellationToken, ScanId, ScanOptions, ScanPhase, ScanProgress, ScanSource, ScanState,
     ScanTarget,
 };
+use crate::enrichment::{
+    enrich_owners, OwnerEnricher, OwnerEnrichmentConfig, OwnerEnrichmentOutcome, SidResolver,
+};
 use crate::error::{AppError, AppResult, ErrorCategory};
 
 use super::budget::{AcquireError, WorkerBudget};
@@ -209,6 +212,29 @@ pub struct ScanManager {
     events: Arc<dyn ScanEventSink>,
     sessions: Mutex<HashMap<ScanId, Arc<Session>>>,
     id_counter: AtomicU64,
+    /// Owner-enrichment providers used for the `Enriching` phase when a
+    /// scan asks for owners (Admin profile / custom toggle).
+    owner_enricher: Arc<dyn OwnerEnricher>,
+    sid_resolver: Arc<dyn SidResolver>,
+}
+
+/// Platform default enrichment: Win32 security descriptors on Windows; on
+/// other platforms the mock scanner already stores SIDs, so the enricher is a
+/// pass-through and the resolver knows the fixture SID families.
+#[cfg(windows)]
+fn default_owner_providers() -> (Arc<dyn OwnerEnricher>, Arc<dyn SidResolver>) {
+    (
+        Arc::new(crate::scan::windows::Win32OwnerEnricher),
+        Arc::new(crate::scan::windows::Win32SidResolver::new()),
+    )
+}
+
+#[cfg(not(windows))]
+fn default_owner_providers() -> (Arc<dyn OwnerEnricher>, Arc<dyn SidResolver>) {
+    (
+        Arc::new(crate::enrichment::MockOwnerEnricher::passthrough()),
+        Arc::new(crate::enrichment::MockSidResolver::new()),
+    )
 }
 
 impl std::fmt::Debug for ScanManager {
@@ -228,6 +254,7 @@ impl ScanManager {
         events: Arc<dyn ScanEventSink>,
     ) -> Self {
         let config = config.validated();
+        let (owner_enricher, sid_resolver) = default_owner_providers();
         Self {
             budget: WorkerBudget::new(config.global_worker_budget),
             config,
@@ -236,7 +263,20 @@ impl ScanManager {
             events,
             sessions: Mutex::new(HashMap::new()),
             id_counter: AtomicU64::new(0),
+            owner_enricher,
+            sid_resolver,
         }
+    }
+
+    /// Replace the owner-enrichment providers (tests, alternative adapters).
+    pub fn with_owner_enrichment(
+        mut self,
+        enricher: Arc<dyn OwnerEnricher>,
+        resolver: Arc<dyn SidResolver>,
+    ) -> Self {
+        self.owner_enricher = enricher;
+        self.sid_resolver = resolver;
+        self
     }
 
     pub fn config(&self) -> &ScanResourceConfig {
@@ -462,9 +502,10 @@ impl ScanManager {
             let progress = Arc::clone(&s.progress);
             let mut on_progress = |_: &ScanProgress| manager.emit(ScanEventKind::Progress, &s);
             let mut on_finalizing = || manager.emit(ScanEventKind::Progress, &s);
+            let collect_owner = options.collect_owner;
             let PipelineOutcome {
-                state,
-                failure,
+                mut state,
+                mut failure,
                 metrics,
                 ..
             } = run_pipeline(PipelineRun {
@@ -474,12 +515,35 @@ impl ScanManager {
                 writer: Box::new(writer),
                 cancellation: s.cancellation.clone(),
                 config: manager.pipeline_config(),
-                progress,
+                progress: Arc::clone(&progress),
                 on_progress: &mut on_progress,
                 on_finalizing: &mut on_finalizing,
                 now_ms,
             });
             *s.metrics.lock().unwrap_or_else(PoisonError::into_inner) = metrics;
+
+            // Second phase: owner enrichment over the committed rows, still
+            // holding the scan's worker permits (PRD FR-402, ARCHITECTURE §12).
+            if collect_owner
+                && matches!(state, ScanState::Completed | ScanState::CompletedWithErrors)
+                && !s.cancellation.is_cancelled()
+            {
+                progress.update(|p| p.phase = ScanPhase::Enriching);
+                manager.emit(ScanEventKind::Progress, &s);
+                match manager.run_owner_enrichment(&s, permit.count(), &progress) {
+                    Ok(outcome) => {
+                        if outcome.errors > 0 {
+                            state = ScanState::CompletedWithErrors;
+                        }
+                    }
+                    Err(err) => {
+                        // Enumeration data is intact; surface the failure
+                        // without discarding the scan.
+                        state = ScanState::CompletedWithErrors;
+                        failure = Some(err);
+                    }
+                }
+            }
             drop(permit);
             *s.workers.lock().unwrap_or_else(PoisonError::into_inner) = 0;
             (state, failure)
@@ -494,6 +558,44 @@ impl ScanManager {
             )
         });
         self.complete_session(&session, state, failure);
+    }
+
+    fn run_owner_enrichment(
+        &self,
+        session: &Session,
+        workers: usize,
+        progress: &ProgressCell,
+    ) -> AppResult<OwnerEnrichmentOutcome> {
+        let mut db = ScanDb::open(self.dirs.scan_db(&session.scan_id)?)?;
+        let config = OwnerEnrichmentConfig {
+            workers,
+            page_size: self.config.batch_size,
+            ..OwnerEnrichmentConfig::default()
+        };
+        let mut last_emit: Option<Instant> = None;
+        let interval = Duration::from_millis(self.config.progress_interval_ms);
+        let mut on_progress = |p: &crate::enrichment::OwnerProgress| {
+            progress.update(|snap| snap.enriched_nodes = p.nodes_done);
+            if last_emit.is_none_or(|t| t.elapsed() >= interval) {
+                self.emit(ScanEventKind::Progress, session);
+                last_emit = Some(Instant::now());
+            }
+        };
+        let outcome = enrich_owners(
+            &mut db,
+            self.owner_enricher.as_ref(),
+            self.sid_resolver.as_ref(),
+            config,
+            &session.cancellation,
+            &mut on_progress,
+            now_ms,
+        )?;
+        progress.update(|snap| {
+            snap.enriched_nodes = outcome.nodes_visited;
+            snap.errors = snap.errors.saturating_add(outcome.errors);
+        });
+        self.emit(ScanEventKind::Progress, session);
+        Ok(outcome)
     }
 
     /// Record the terminal state in the session and catalog, emit the final

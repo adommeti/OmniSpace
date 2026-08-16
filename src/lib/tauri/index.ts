@@ -44,6 +44,7 @@ export type {
   Breakdown,
   DirectoryStats,
   ExtensionStat,
+  HardLinkStats,
   FileRecord,
   NodeEntry,
   NodeFilter,

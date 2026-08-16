@@ -30,7 +30,8 @@ exclusions, reparse policy, cycle guards) is the bulk of the risk.
 
 2. **`unsafe` confined to one file.** The crate lint changes from
    `forbid(unsafe_code)` to `deny(unsafe_code)`; only
-   `src/scan/windows/win32.rs` opts in with `#![allow(unsafe_code)]`. Every
+   `src/scan/windows/win32.rs` opts in with `#![allow(unsafe_code)]` (ADR-006
+   adds `win32_owner.rs` for the advapi32 owner/SID calls). Every
    `unsafe` block has a `SAFETY:` comment; handles are RAII (`FindClose` /
    `CloseHandle` on drop) and the find handle is marked `Send` (kernel
    handles have no thread affinity) so a listing can live on a worker
@@ -93,10 +94,9 @@ exclusions, reparse policy, cycle guards) is the bulk of the risk.
    patterns match the entry name. Excluded objects are not recorded and not
    descended (the user asked for it; nothing is silently lost).
 
-9. **Out of scope here (enrichment phase):** allocated size
-   (`GetCompressedFileSizeW`), owner SID, file identity / hard-link count
-   (`GetFileInformationByHandle`), volume identity. The record fields exist
-   and stay `None`; the UI already renders "Unavailable".
+9. **Out of scope here, delivered by ADR-006:** allocated size, owner SID,
+   file identity / hard-link count. Phase 05 leaves those record fields
+   `None`; the UI already renders "Unavailable".
 
 ## Consequences
 
@@ -106,8 +106,8 @@ exclusions, reparse policy, cycle guards) is the bulk of the risk.
   `cancel_check_interval` entries; a hung SMB server can still stall a
   single call (kernel-side timeout), which is inherent to Win32.
 - `deny(unsafe_code)` instead of `forbid` is a deliberate, reviewed change:
-  any new `#![allow(unsafe_code)]` outside `win32.rs` should be rejected in
-  review.
+  any new `#![allow(unsafe_code)]` outside `win32.rs` / `win32_owner.rs`
+  (ADR-006) should be rejected in review.
 - **Not complete until Windows CI/manual runs pass** `cargo test --test
 windows_scanner` (fixture totals, >MAX_PATH, `icacls` partial denial,
   junction handling, UNC when the environment allows it, two concurrent

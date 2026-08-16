@@ -150,6 +150,9 @@ pub struct ScanProgress {
     pub allocated_bytes: u64,
     pub records_committed: u64,
     pub errors: u64,
+    /// Nodes visited by the owner-enrichment pass (`Enriching` phase only).
+    #[serde(default)]
+    pub enriched_nodes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_path: Option<String>,
 }

@@ -194,6 +194,7 @@ pub fn generate(
         allocated_bytes: 0,
         records_committed: 0,
         errors: 0,
+        enriched_nodes: 0,
         current_path: None,
     };
 

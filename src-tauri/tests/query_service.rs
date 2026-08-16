@@ -704,8 +704,8 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
     writer.finalize(ScanState::Completed, 9).unwrap();
     assert_eq!(
         index_count(&path),
-        6,
-        "secondary covering indexes built at finalize"
+        7,
+        "secondary covering indexes (incl. hard-link) built at finalize"
     );
     let summary = service.scope_summary(&scan, None).unwrap();
     assert!(!summary.partial);

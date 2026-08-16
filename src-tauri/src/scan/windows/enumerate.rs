@@ -38,7 +38,7 @@ use crate::error::{AppError, ErrorCategory};
 use crate::scan::traits::{ScanFailure, ScanOutcome, ScanSink, Scanner};
 
 use super::exclude::Exclusions;
-use super::lister::{DirectoryLister, OsError};
+use super::lister::{DirectoryLister, FileInfoRequest, OsError};
 use super::metadata::{filetime_to_unix_ms, RawEntry, FILE_ATTRIBUTE_DIRECTORY};
 use super::path::{is_same_or_ancestor, join_display, WinPath};
 use super::reparse::may_descend;
@@ -46,6 +46,9 @@ use super::reparse::may_descend;
 /// Error-record phase names (stored in `scan_errors.phase`).
 pub const PHASE_ENUMERATE: &str = "enumerate";
 pub const PHASE_REPARSE: &str = "reparse";
+/// Per-file handle metadata (allocated size / identity) could not be read;
+/// the record is kept with those fields `None`.
+pub const PHASE_METADATA: &str = "metadata";
 
 /// Explicit bounds for the walker. All memory-relevant knobs are named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +142,9 @@ struct Shared<L> {
     /// Physical keys already scheduled for enumeration via a followed link.
     followed: Mutex<HashSet<String>>,
     root_key: String,
+    /// Which handle-based fields the profile asked for (`none` ⇒ no per-file
+    /// handle is ever opened — the Quick profile).
+    info_request: FileInfoRequest,
 }
 
 impl<L> Shared<L> {
@@ -344,7 +350,7 @@ impl<L: DirectoryLister> Worker<'_, L> {
             }
             let id = shared.alloc_id();
             let object_type = entry.object_type();
-            let record = FileRecord {
+            let mut record = FileRecord {
                 node_id: NodeId(id),
                 parent_id: Some(NodeId(job.id)),
                 depth: child_depth,
@@ -365,6 +371,24 @@ impl<L: DirectoryLister> Worker<'_, L> {
                 file_identity: None,
                 hard_link_count: None,
             };
+            // Handle-based metadata for plain files only: a directory has no
+            // meaningful allocation here (its rollup is computed at finalize)
+            // and a link's own metadata would describe the link, not data.
+            if object_type == ObjectType::File && shared.info_request.any() {
+                let path = job.path.join(&entry.name_wide);
+                match shared.lister.file_info(&path, shared.info_request) {
+                    Ok(info) => {
+                        record.allocated_size = info.allocated_size;
+                        record.hard_link_count = info.hard_link_count;
+                        record.file_identity = info.identity.map(|i| i.to_bytes());
+                    }
+                    Err(err) => {
+                        // Fields stay `None` ("unavailable"); the failure is
+                        // preserved against the file's own record.
+                        self.send_error(Some(id), &display, PHASE_METADATA, &err)?;
+                    }
+                }
+            }
             self.push_record(record)?;
 
             if entry.is_directory() {
@@ -484,6 +508,10 @@ impl Collector<'_> {
                     self.outcome.files_seen += 1;
                     self.outcome.logical_bytes =
                         self.outcome.logical_bytes.saturating_add(r.logical_size);
+                    if let Some(a) = r.allocated_size {
+                        self.outcome.allocated_bytes =
+                            self.outcome.allocated_bytes.saturating_add(a);
+                    }
                 }
             }
             if r.object_type == ObjectType::Directory {
@@ -515,6 +543,7 @@ impl Collector<'_> {
             allocated_bytes: self.outcome.allocated_bytes,
             records_committed: 0,
             errors: self.outcome.errors,
+            enriched_nodes: 0,
             current_path: self.current_path.clone(),
         })
     }
@@ -582,6 +611,10 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
             next_id: AtomicI64::new(2),
             followed: Mutex::new(HashSet::new()),
             root_key,
+            info_request: FileInfoRequest {
+                allocated_size: options.collect_allocated_size,
+                identity: options.collect_file_identity,
+            },
         });
 
         let (tx, rx): (SyncSender<WorkerMsg>, Receiver<WorkerMsg>) =
@@ -789,7 +822,32 @@ mod tests {
         assert_eq!(deep.created_at, Some(1_577_836_800_000));
         assert_eq!(deep.modified_at, Some(1_577_836_801_000));
         assert!(sink.records.iter().any(|r| r.name == "Ünïcödé 文件.txt"));
-        assert!(sink.records.iter().all(|r| r.allocated_size.is_none()));
+        // Default options ask for allocated size + identity: every file
+        // carries them (fake: cluster-rounded), directories never do.
+        for r in &sink.records {
+            match r.object_type {
+                ObjectType::File => {
+                    assert_eq!(
+                        r.allocated_size,
+                        Some(r.logical_size.div_ceil(4_096) * 4_096),
+                        "{}",
+                        r.display_path
+                    );
+                    assert_eq!(r.hard_link_count, Some(1));
+                    assert_eq!(r.file_identity.as_ref().map(Vec::len), Some(24));
+                }
+                _ => {
+                    assert!(r.allocated_size.is_none() && r.file_identity.is_none());
+                }
+            }
+        }
+        assert_eq!(
+            outcome.allocated_bytes,
+            sink.records
+                .iter()
+                .filter_map(|r| r.allocated_size)
+                .sum::<u64>()
+        );
     }
 
     #[test]
@@ -1226,5 +1284,103 @@ mod tests {
         assert_eq!(outcome.logical_bytes, 270_000);
         assert_eq!(sink.records.len(), 90_301);
         assert_eq!(fs.opens.load(std::sync::atomic::Ordering::Relaxed), 301);
+    }
+
+    // ---- Phase 06: per-file handle metadata --------------------------------
+
+    fn info_calls(fs: &FakeFs) -> usize {
+        fs.info_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn quick_profile_never_opens_a_file_handle() {
+        let fs = fixture();
+        let opts = ScanOptions {
+            collect_allocated_size: false,
+            collect_file_identity: false,
+            ..options(2)
+        };
+        let (result, sink) = run(&fs, ROOT, &opts, EnumeratorConfig::default());
+        let outcome = result.unwrap();
+        assert_eq!(info_calls(&fs), 0);
+        assert_eq!(outcome.allocated_bytes, 0);
+        assert!(sink.records.iter().all(|r| r.allocated_size.is_none()
+            && r.file_identity.is_none()
+            && r.hard_link_count.is_none()));
+    }
+
+    #[test]
+    fn identity_and_allocation_are_requested_independently() {
+        let fs = fixture();
+        let opts = ScanOptions {
+            collect_allocated_size: false,
+            collect_file_identity: true,
+            ..options(2)
+        };
+        let (_, sink) = run(&fs, ROOT, &opts, EnumeratorConfig::default());
+        let files: Vec<_> = sink
+            .records
+            .iter()
+            .filter(|r| r.object_type == ObjectType::File)
+            .collect();
+        assert!(!files.is_empty());
+        assert!(files
+            .iter()
+            .all(|r| r.allocated_size.is_none() && r.file_identity.is_some()));
+        // One handle per file, none for directories.
+        assert_eq!(info_calls(&fs), files.len());
+    }
+
+    #[test]
+    fn metadata_failure_is_recorded_per_file_and_never_substitutes_logical_size() {
+        let fs = FakeFs::new()
+            .root(ROOT)
+            .file("D:\\Data\\ok.bin", 5_000)
+            .file("D:\\Data\\locked.bin", 7_000)
+            .deny_info("D:\\Data\\locked.bin", ACCESS_DENIED);
+        let (result, sink) = run(&fs, ROOT, &options(1), EnumeratorConfig::default());
+        let outcome = result.unwrap();
+        assert_eq!(outcome.files_seen, 2);
+        assert_eq!(outcome.errors, 1);
+        let locked = sink
+            .records
+            .iter()
+            .find(|r| r.name == "locked.bin")
+            .unwrap();
+        assert_eq!(locked.logical_size, 7_000);
+        assert_eq!(locked.allocated_size, None, "unknown, not the logical size");
+        assert_eq!(locked.file_identity, None);
+        let ok = sink.records.iter().find(|r| r.name == "ok.bin").unwrap();
+        assert_eq!(ok.allocated_size, Some(8_192));
+        assert_eq!(outcome.allocated_bytes, 8_192);
+        let err = &sink.errors[0];
+        assert_eq!(err.phase, PHASE_METADATA);
+        assert_eq!(err.node_id, Some(locked.node_id));
+        assert_eq!(err.os_code, Some(ACCESS_DENIED as i32));
+        assert_eq!(err.path, "D:\\Data\\locked.bin");
+    }
+
+    #[test]
+    fn hard_links_keep_every_entry_and_share_identity() {
+        let fs = FakeFs::new()
+            .root(ROOT)
+            .dir("D:\\Data\\a")
+            .dir("D:\\Data\\b")
+            .hard_link("D:\\Data\\a\\one.bin", "D:\\Data\\b\\two.bin", 4_000)
+            .file("D:\\Data\\solo.bin", 10);
+        let (result, sink) = run(&fs, ROOT, &options(2), EnumeratorConfig::default());
+        let outcome = result.unwrap();
+        // Entry/logical view counts both names (PRD FR-304).
+        assert_eq!(outcome.files_seen, 3);
+        assert_eq!(outcome.logical_bytes, 8_010);
+        let one = sink.records.iter().find(|r| r.name == "one.bin").unwrap();
+        let two = sink.records.iter().find(|r| r.name == "two.bin").unwrap();
+        let solo = sink.records.iter().find(|r| r.name == "solo.bin").unwrap();
+        assert_eq!(one.hard_link_count, Some(2));
+        assert_eq!(two.hard_link_count, Some(2));
+        assert_eq!(one.file_identity, two.file_identity);
+        assert!(one.file_identity.is_some());
+        assert_ne!(one.file_identity, solo.file_identity);
+        assert_eq!(solo.hard_link_count, Some(1));
     }
 }

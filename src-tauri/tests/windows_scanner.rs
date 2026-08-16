@@ -557,3 +557,389 @@ fn cancellation_stops_a_running_scan() {
         Err(other) => panic!("{other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Phase 06: allocated size, identity, hard links, sparse/compressed, owners
+// ---------------------------------------------------------------------------
+
+fn run_cmd(program: &str, args: &[&str], paths: &[&Path]) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for p in paths {
+        cmd.arg(p);
+    }
+    let out = cmd.output().map_err(|e| format!("{program}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{program} {}: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+}
+
+/// A manager over a temp app-data root using the production Windows factory.
+fn production_manager() -> (TempDir, Arc<ScanManager>, AppDirs) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
+    dirs.ensure().unwrap();
+    let catalog = Arc::new(Mutex::new(CatalogDb::open(dirs.catalog_db()).unwrap()));
+    let manager = Arc::new(ScanManager::new(
+        ScanResourceConfig {
+            max_concurrent_scans: 2,
+            global_worker_budget: 4,
+            max_workers_per_scan: 4,
+            batch_size: 200,
+            queue_capacity_batches: 4,
+            progress_interval_ms: 50,
+        },
+        dirs.clone(),
+        catalog,
+        Arc::new(NoopEvents),
+    ));
+    (tmp, manager, dirs)
+}
+
+#[test]
+fn allocated_size_identity_and_link_count_come_from_the_handle() {
+    let sb = sandbox(4, 6);
+    // Standard profile (defaults): allocated size + identity requested.
+    let (result, sink) = scan(&sb, &options(2));
+    let outcome = result.unwrap();
+    assert_eq!(outcome.errors, 0, "{:?}", sink.errors);
+    assert_matches_manifest(&sb, &sink, &outcome);
+    let mut serials = HashSet::new();
+    for r in sink
+        .records
+        .iter()
+        .filter(|r| r.object_type == ObjectType::File)
+    {
+        let alloc = r
+            .allocated_size
+            .unwrap_or_else(|| panic!("{}: allocated size unavailable", r.display_path));
+        // Cluster granularity; MFT-resident data may report a small/zero
+        // allocation, so only non-resident sizes must cover the logical size.
+        assert_eq!(alloc % 512, 0, "{}: {alloc}", r.display_path);
+        if r.logical_size >= 4_096 {
+            assert!(alloc >= r.logical_size, "{}", r.display_path);
+        }
+        assert_eq!(r.hard_link_count, Some(1), "{}", r.display_path);
+        let id = r
+            .file_identity
+            .as_ref()
+            .unwrap_or_else(|| panic!("{}: identity unavailable", r.display_path));
+        assert_eq!(id.len(), 24);
+        serials.insert(id[..8].to_vec());
+    }
+    assert_eq!(serials.len(), 1, "one volume serial for the whole sandbox");
+    assert!(outcome.allocated_bytes > 0);
+    for r in sink
+        .records
+        .iter()
+        .filter(|r| r.object_type == ObjectType::Directory)
+    {
+        assert!(r.allocated_size.is_none() && r.file_identity.is_none());
+    }
+
+    // Quick profile: no per-file handle, every field truthfully unavailable.
+    let quick = ScanOptions {
+        collect_allocated_size: false,
+        collect_file_identity: false,
+        collect_reparse_metadata: false,
+        ..options(2)
+    };
+    let (result, sink) = scan(&sb, &quick);
+    let outcome = result.unwrap();
+    assert_eq!(outcome.allocated_bytes, 0);
+    assert!(sink.records.iter().all(|r| r.allocated_size.is_none()
+        && r.file_identity.is_none()
+        && r.hard_link_count.is_none()));
+}
+
+#[test]
+fn hard_link_fixture_keeps_both_entries_and_deduplicates_physically() {
+    let sb = sandbox(1, 1);
+    let original = sb.root.join("dir-000").join("linked.bin");
+    fs::write(verbatim(&original), vec![7u8; 16_384]).unwrap();
+    let alias = sb.root.join("alias.bin");
+    fs::hard_link(verbatim(&original), verbatim(&alias)).unwrap();
+
+    let (result, sink) = scan(&sb, &options(2));
+    let outcome = result.unwrap();
+    assert_eq!(outcome.errors, 0, "{:?}", sink.errors);
+    // Entry/logical view: both names, both sizes (PRD FR-304).
+    assert_eq!(outcome.files_seen, sb.manifest.files + 2);
+    assert_eq!(outcome.logical_bytes, sb.manifest.bytes + 2 * 16_384);
+    let a = sink
+        .records
+        .iter()
+        .find(|r| r.name == "linked.bin")
+        .unwrap();
+    let b = sink.records.iter().find(|r| r.name == "alias.bin").unwrap();
+    assert_eq!(a.hard_link_count, Some(2));
+    assert_eq!(b.hard_link_count, Some(2));
+    assert!(a.file_identity.is_some());
+    assert_eq!(a.file_identity, b.file_identity);
+    assert_eq!(a.allocated_size, b.allocated_size);
+
+    // Physical interpretation through the database.
+    let (_tmp, manager, dirs) = production_manager();
+    let scanner: Arc<dyn Scanner> = Arc::new(scanner());
+    let id = manager
+        .start_scan(StartScan {
+            target: sb.target(),
+            options: options(2),
+            display_name: "links".into(),
+            scanner,
+        })
+        .unwrap()
+        .scan_id;
+    assert_eq!(manager.wait(&id, WAIT), Some(ScanState::Completed));
+    let query = SqliteQueryService::new(dirs.clone());
+    let summary = query.scope_summary(&id, None).unwrap();
+    assert_eq!(summary.logical_bytes, sb.manifest.bytes + 2 * 16_384);
+    assert_eq!(summary.hard_links.link_entries, 2);
+    assert_eq!(summary.hard_links.unresolved_entries, 0);
+    assert_eq!(summary.hard_links.extra_entries, 1);
+    assert_eq!(summary.hard_links.extra_logical_bytes, 16_384);
+    assert_eq!(
+        summary.hard_links.extra_allocated_bytes,
+        a.allocated_size.unwrap()
+    );
+    assert!(summary.hard_links.physical_is_exact());
+    let _ = fs::remove_file(verbatim(&alias));
+}
+
+#[test]
+fn sparse_and_compressed_files_report_real_allocation_not_logical_size() {
+    let sb = sandbox(1, 1);
+    let len: u64 = 4 * 1024 * 1024;
+
+    // Sparse: allocate nothing for the whole range.
+    let sparse = sb.root.join("sparse.bin");
+    fs::write(verbatim(&sparse), vec![0u8; len as usize]).unwrap();
+    let sparse_ok = run_cmd("fsutil", &["sparse", "setflag"], &[&sparse]).and_then(|_| {
+        let mut cmd = Command::new("fsutil");
+        cmd.args(["sparse", "setrange"])
+            .arg(&sparse)
+            .arg("0")
+            .arg(len.to_string());
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stdout).to_string())
+        }
+    });
+
+    // NTFS compression on a highly compressible file.
+    let compressed = sb.root.join("compressed.bin");
+    fs::write(verbatim(&compressed), vec![0u8; len as usize]).unwrap();
+    let compressed_ok = run_cmd("compact", &["/C"], &[&compressed]);
+
+    let (result, sink) = scan(&sb, &options(2));
+    let outcome = result.unwrap();
+    assert_eq!(outcome.errors, 0, "{:?}", sink.errors);
+    let find = |name: &str| sink.records.iter().find(|r| r.name == name).unwrap();
+
+    let s = find("sparse.bin");
+    assert_eq!(s.logical_size, len, "logical size is the file length");
+    match sparse_ok {
+        Ok(()) => {
+            let alloc = s.allocated_size.expect("allocated size");
+            assert!(
+                alloc < len,
+                "sparse: allocated {alloc} must be below logical {len}"
+            );
+            assert_ne!(
+                s.attributes.unwrap() & 0x200,
+                0,
+                "FILE_ATTRIBUTE_SPARSE_FILE"
+            );
+        }
+        Err(e) => eprintln!("SKIP sparse assertions: {e}"),
+    }
+
+    let c = find("compressed.bin");
+    assert_eq!(c.logical_size, len);
+    match compressed_ok {
+        Ok(()) => {
+            let alloc = c.allocated_size.expect("allocated size");
+            assert!(
+                alloc < len,
+                "compressed: allocated {alloc} must be below logical {len}"
+            );
+            assert_ne!(
+                c.attributes.unwrap() & 0x800,
+                0,
+                "FILE_ATTRIBUTE_COMPRESSED"
+            );
+        }
+        Err(e) => eprintln!("SKIP compression assertions: {e}"),
+    }
+    // Neither case may ever fall back to the logical size silently.
+    let plain = find("file-000.bin");
+    assert!(plain.allocated_size.is_some());
+}
+
+#[test]
+fn file_and_directory_symlinks_are_reparse_points_and_never_followed_by_default() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let sb = sandbox(1, 2);
+    let target_file = sb.root.join("dir-000").join("file-000.bin");
+    let link_file = sb.root.join("link-file.bin");
+    let target_dir = sb.root.join("dir-000");
+    let link_dir = sb.root.join("link-dir");
+    if let Err(e) = symlink_file(&target_file, &link_file) {
+        eprintln!("SKIP: symlink creation needs SeCreateSymbolicLinkPrivilege/developer mode: {e}");
+        return;
+    }
+    symlink_dir(&target_dir, &link_dir).unwrap();
+
+    let (result, sink) = scan(&sb, &options(2));
+    let outcome = result.unwrap();
+    assert_eq!(outcome.errors, 0, "{:?}", sink.errors);
+    let f = sink
+        .records
+        .iter()
+        .find(|r| r.name == "link-file.bin")
+        .unwrap();
+    assert_eq!(f.object_type, ObjectType::ReparsePoint);
+    assert_eq!(f.reparse_tag, Some(0xA000_000C), "IO_REPARSE_TAG_SYMLINK");
+    assert!(
+        f.file_identity.is_none() && f.allocated_size.is_none(),
+        "a link's own metadata is not data"
+    );
+    let d = sink.records.iter().find(|r| r.name == "link-dir").unwrap();
+    assert_eq!(d.object_type, ObjectType::ReparsePoint);
+    assert_eq!(d.reparse_tag, Some(0xA000_000C));
+    assert!(!sink
+        .records
+        .iter()
+        .any(|r| r.display_path.contains("link-dir\\")));
+    // Only the real files count; the links are not files.
+    assert_eq!(outcome.files_seen, sb.manifest.files);
+    let _ = fs::remove_file(&link_file);
+    let _ = fs::remove_dir(&link_dir);
+}
+
+#[test]
+fn owner_enrichment_resolves_current_user_and_keeps_sids_visible() {
+    use omnispace_lib::domain::EnrichmentState;
+    use omnispace_lib::enrichment::{OwnerEnricher, SidResolver};
+    use omnispace_lib::query::OwnerBreakdownRequest;
+    use omnispace_lib::scan::windows::{Win32OwnerEnricher, Win32SidResolver};
+
+    // Direct adapter checks: the sandbox root has an owner; SYSTEM resolves.
+    let sb = sandbox(2, 4);
+    let root_owner = Win32OwnerEnricher
+        .owner_sid(&sb.display_root())
+        .expect("owner lookup")
+        .expect("root has an owner");
+    assert!(root_owner.starts_with("S-1-"), "{root_owner}");
+    let resolver = Win32SidResolver::new();
+    assert_eq!(
+        resolver.resolve("S-1-5-18").unwrap().as_deref(),
+        Some("NT AUTHORITY\\SYSTEM")
+    );
+    // A syntactically valid SID nobody maps: unresolved, not an error.
+    assert_eq!(
+        resolver
+            .resolve("S-1-5-21-1234567890-1234567890-1234567890-4242")
+            .unwrap(),
+        None
+    );
+
+    // Best effort second owner (needs SeRestorePrivilege; skipped otherwise).
+    let other = sb.root.join("dir-000").join("file-000.bin");
+    let second_owner = run_cmd("icacls", &[], &[&other]).is_ok() && {
+        let mut cmd = Command::new("icacls");
+        cmd.arg(&other)
+            .args(["/setowner", "NT AUTHORITY\\SYSTEM", "/Q"]);
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    };
+
+    // End to end through the manager with the production providers.
+    let (_tmp, manager, dirs) = production_manager();
+    let scanner: Arc<dyn Scanner> = Arc::new(scanner());
+    let id = manager
+        .start_scan(StartScan {
+            target: sb.target(),
+            options: ScanOptions {
+                collect_owner: true,
+                ..options(2)
+            },
+            display_name: "owners".into(),
+            scanner,
+        })
+        .unwrap()
+        .scan_id;
+    let state = manager.wait(&id, WAIT).unwrap();
+    assert!(
+        matches!(state, ScanState::Completed | ScanState::CompletedWithErrors),
+        "{state:?}"
+    );
+    let db = omnispace_lib::db::ScanDb::open_read_only(dirs.scan_db(&id).unwrap()).unwrap();
+    let meta = db.metadata().unwrap();
+    assert_eq!(meta.owner_state, EnrichmentState::Complete);
+    let total: i64 = db
+        .connection()
+        .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+        .unwrap();
+    let with_owner: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE owner_sid IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        with_owner, total,
+        "every node the user created has an owner"
+    );
+    let root_account: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT account FROM owner_names WHERE sid = ?1",
+            [&root_owner],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let account = root_account.expect("current user resolves to an account");
+    assert!(account.contains('\\'), "DOMAIN\\name form: {account}");
+    drop(db);
+
+    let query = SqliteQueryService::new(dirs.clone());
+    let owners = query
+        .owner_breakdown(
+            &id,
+            &OwnerBreakdownRequest {
+                scope: None,
+                stale_after_days: 30,
+                now: i64::MAX / 2,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    let mine = owners
+        .items
+        .iter()
+        .find(|o| o.owner_sid.as_deref() == Some(root_owner.as_str()))
+        .expect("current user in the breakdown");
+    assert_eq!(mine.owner_name.as_deref(), Some(account.as_str()));
+    if second_owner {
+        let system = owners
+            .items
+            .iter()
+            .find(|o| o.owner_sid.as_deref() == Some("S-1-5-18"))
+            .expect("SYSTEM-owned file in the breakdown");
+        assert_eq!(system.file_count, 1);
+        assert_eq!(system.owner_name.as_deref(), Some("NT AUTHORITY\\SYSTEM"));
+    } else {
+        eprintln!("SKIP: distinct-owner assertions (icacls /setowner not permitted)");
+    }
+}

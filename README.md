@@ -9,19 +9,23 @@ Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
 
 ## Status
 
-Phases 00–05 done: shell and design system, add-location wizard against a
+Phases 00–06 done: shell and design system, add-location wizard against a
 simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
 writer, query service, typed query commands), the scan orchestrator (bounded
 producer→writer pipeline, per-scan sessions, global worker budget, throttled
-`scan://*` events, crash recovery, `start_scans`/`cancel_scan` commands) and
-the native Windows enumerator (`FindFirstFileExW`-based, long-path/UNC/Unicode
-safe, bounded worker pool, reparse-aware, per-path Win32 errors). Phase 05 is
-implemented and unit-tested on every platform against a fake lister, but its
-Windows integration suite (`src-tauri/tests/windows_scanner.rs`) still has to
-pass on Windows before the phase is called complete. Enrichment (allocated
-size, owner SID, file identity), duplicates, file operations, import/export
-and AI arrive in later phases. On macOS/Linux the app scans deterministic
-mock trees.
+`scan://*` events, crash recovery, `start_scans`/`cancel_scan` commands), the
+native Windows enumerator (`FindFirstFileExW`-based, long-path/UNC/Unicode
+safe, bounded worker pool, reparse-aware, per-path Win32 errors) and metadata
+enrichment (per-file allocated size, 128-bit file identity and link count via
+`GetFileInformationByHandleEx`; hard-link entry-vs-physical accounting; an
+asynchronous owner-SID pass with cached SID→account resolution for the Admin
+profile). Phases 05–06 are implemented and unit-tested on every platform
+against fake adapters, but their Windows integration suite
+(`src-tauri/tests/windows_scanner.rs`) still has to pass on Windows before
+they are called complete; see `docs/windows-filesystem-semantics.md` for the
+NTFS/ReFS/SMB behaviours that need observing there. Duplicates, file
+operations, import/export and AI arrive in later phases. On macOS/Linux the
+app scans deterministic mock trees.
 
 ## Prerequisites
 
@@ -79,10 +83,14 @@ interval) live in `ScanResourceConfig` (`src-tauri/src/scan/config.rs`) and can
 be overridden through the catalog setting `scan.resources`; see `ADR-004`.
 The enumerator's own bounds (chunk size, worker↔scan-thread channel depth,
 worker ceiling, depth limit) are `EnumeratorConfig` in
-`src-tauri/src/scan/windows/enumerate.rs`; see `ADR-005`.
+`src-tauri/src/scan/windows/enumerate.rs`; see `ADR-005`. Owner enrichment
+runs after enumeration with the scan's own worker permits
+(`OwnerEnrichmentConfig`, `src-tauri/src/enrichment/engine.rs`); see `ADR-006`.
 
 Windows-only scanner integration tests (sandbox trees under `%TEMP%`; the
-permission test uses `icacls`, the junction test `mklink /J`, and the UNC test
+permission test uses `icacls`, the junction test `mklink /J`, the sparse and
+compressed fixtures `fsutil sparse` / `compact /C`, symlinks need developer
+mode or `SeCreateSymbolicLinkPrivilege` (skipped otherwise), and the UNC test
 reads `OMNISPACE_TEST_UNC_ROOT` or tries `\\localhost\<drive>$`):
 
 ```powershell
@@ -135,11 +143,12 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
   src/db/            catalog.db + per-scan SQLite: migrations, ScanWriter, codec
   src/query/         QueryService trait + SQLite implementation (sole read path)
   src/scan/          ScanManager/sessions, bounded pipeline, worker budget, recovery, mock scanner
-  src/scan/windows/  Windows enumerator: path adapter, walker, reparse policy; win32.rs is the only unsafe/FFI code
+  src/scan/windows/  Windows enumerator: path adapter, walker, reparse policy; win32.rs/win32_owner.rs hold all unsafe/FFI code
+  src/enrichment/    owner-SID enrichment engine (bounded workers, cached SID→account), mock providers
   src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
   src/commands/      thin Tauri commands (app info, scans, query)
   examples/          query_bench (2M-row fixture + timings + query plans)
-  tests/             database + scan pipeline integration tests; windows_scanner.rs (Windows only)
+  tests/             database, scan pipeline and owner-enrichment integration tests; windows_scanner.rs (Windows only)
 docs/adr/            architecture decision records
 .github/workflows/   CI: ubuntu/macOS checks + Windows build job
 ```
