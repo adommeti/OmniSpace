@@ -496,6 +496,7 @@ fn independent_concurrent_scans_through_the_manager() {
             batch_size: 200,
             queue_capacity_batches: 4,
             progress_interval_ms: 50,
+            ..ScanResourceConfig::default()
         },
         dirs.clone(),
         Arc::clone(&catalog),
@@ -595,6 +596,7 @@ fn production_manager() -> (TempDir, Arc<ScanManager>, AppDirs) {
             batch_size: 200,
             queue_capacity_batches: 4,
             progress_interval_ms: 50,
+            ..ScanResourceConfig::default()
         },
         dirs.clone(),
         catalog,
