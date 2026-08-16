@@ -34,8 +34,10 @@ use omnispace_lib::scan::{
 use omnispace_lib::AppResult;
 
 /// Generous: the work itself takes well under a second, this only guards
-/// against a deadlock turning into a hung test run.
-const WAIT: Duration = Duration::from_secs(60);
+/// against a deadlock turning into a hung test run. Sized for the slowest
+/// observed environment rather than this machine — the Windows CI runner runs
+/// every test binary at once and has taken past a minute for a single scan.
+const WAIT: Duration = Duration::from_secs(180);
 
 /// `PipelineMetrics::peak_queue_depth` counts a message from the moment the
 /// scanner commits to sending it (before the channel handoff) until the writer
