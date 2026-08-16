@@ -193,9 +193,15 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    /// Node id of a path inside the indexed tree.
+    /// Node id of a path inside the indexed tree. The relative path is joined
+    /// component by component: `Path::join` keeps an embedded `/` verbatim on
+    /// Windows, which would never match the backslash form the scan recorded.
     fn node(&self, relative: &str) -> NodeId {
-        let target = self.root.join(relative).to_string_lossy().into_owned();
+        let mut path = self.root.clone();
+        for part in relative.split('/') {
+            path.push(part);
+        }
+        let target = path.to_string_lossy().into_owned();
         let db = ScanDb::open_read_only(self.state.dirs.scan_db(&self.scan_id).unwrap())
             .expect("open scan db");
         let id: i64 = db
