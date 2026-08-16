@@ -9,7 +9,7 @@ Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
 
 ## Status
 
-Phases 00–06 done: shell and design system, add-location wizard against a
+Phases 00–07 done: shell and design system, add-location wizard against a
 simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
 writer, query service, typed query commands), the scan orchestrator (bounded
 producer→writer pipeline, per-scan sessions, global worker budget, throttled
@@ -19,7 +19,12 @@ safe, bounded worker pool, reparse-aware, per-path Win32 errors) and metadata
 enrichment (per-file allocated size, 128-bit file identity and link count via
 `GetFileInformationByHandleEx`; hard-link entry-vs-physical accounting; an
 asynchronous owner-SID pass with cached SID→account resolution for the Admin
-profile). Phases 05–06 are implemented and unit-tested on every platform
+profile), and the query-backed scan workspace (lazy folder tree, breadcrumb
+scope, global logical/allocated toggle, summary cards, virtualized files grid
+with server-side sort/filter/paging, squarified treemap with "Other", extension
+/ age / owner / error views, all restorable from the URL — every request is a
+bounded page or breakdown, proven against a synthetic 2M-row backend in
+`src/features/explorer/__tests__`). Phases 05–06 are implemented and unit-tested on every platform
 against fake adapters, but their Windows integration suite
 (`src-tauri/tests/windows_scanner.rs`) still has to pass on Windows before
 they are called complete; see `docs/windows-filesystem-semantics.md` for the
@@ -43,6 +48,20 @@ pnpm install
 pnpm tauri dev          # desktop app with hot reload
 pnpm dev                # frontend only in a browser (backend shows "not connected")
 ```
+
+`pnpm dev` runs against the in-process mock backend (deterministic seeded scans
+and a bounded synthetic query engine). To exercise the workspace against a real
+multi-million-row per-scan database on macOS/Linux, run the desktop app with
+the mock scanner told to generate ~2M rows, start a scan, then open it:
+
+```sh
+OMNISPACE_MOCK_FILES=1920000 VITE_OMNISPACE_BACKEND=tauri pnpm tauri dev
+```
+
+The Rust benchmark that replays the workspace's exact request set against the
+2M-row fixture (and prints per-request timings) is
+`cargo test --release --test query_service two_million -- --ignored --nocapture`
+(set `OMNISPACE_BENCH_DIR` to keep the generated database between runs).
 
 ## Checks
 

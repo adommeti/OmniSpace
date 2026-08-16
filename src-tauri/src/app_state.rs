@@ -30,7 +30,7 @@ fn default_scanner_factory() -> Arc<dyn ScannerFactory> {
 
 #[cfg(not(windows))]
 fn default_scanner_factory() -> Arc<dyn ScannerFactory> {
-    Arc::new(MockScannerFactory::default())
+    Arc::new(MockScannerFactory::from_env())
 }
 
 #[derive(Clone)]

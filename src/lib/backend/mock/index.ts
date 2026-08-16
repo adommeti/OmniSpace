@@ -16,6 +16,7 @@ import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockScanEngine } from "./engine";
+import { MockQueryEngine } from "./query";
 import { MOCK_VOLUMES, createSeedLocations, createSeedScans } from "./seed";
 import { type KeyValueStorage, defaultStorage, readJson, writeJson } from "./storage";
 
@@ -130,6 +131,8 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     seed ? createSeedScans(now()) : [],
   );
 
+  const query = new MockQueryEngine({ getScan: (id) => engine.get(id) }, now);
+
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
 
@@ -139,6 +142,15 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     latencyMs > 0
       ? new Promise((resolve) => setTimeout(() => resolve(value), latencyMs))
       : Promise.resolve(value);
+
+  /** Query calls: synchronous engine work behind the same simulated latency; errors reject. */
+  const run = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
 
   const ensureTimer = () => {
     if (tickMs === null || tickMs <= 0 || timer !== undefined) return;
@@ -418,6 +430,19 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
 
     onScanEvent: (listener) => engine.onEvent(listener),
+
+    getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
+    listChildren: ({ scanId, parentId, sort, page }) =>
+      run(() => query.listChildren(scanId, parentId, sort, page)),
+    getLargestFiles: ({ scanId, scope, limit }) =>
+      run(() => query.largestFiles(scanId, scope, limit)),
+    searchNodes: ({ scanId, request }) => run(() => query.searchNodes(scanId, request)),
+    getExtensionBreakdown: ({ scanId, scope, limit }) =>
+      run(() => query.extensionBreakdown(scanId, scope, limit)),
+    getAgeBreakdown: ({ scanId, request }) => run(() => query.ageBreakdown(scanId, request)),
+    getOwnerBreakdown: ({ scanId, request }) => run(() => query.ownerBreakdown(scanId, request)),
+    getScanErrors: ({ scanId, page }) => run(() => query.scanErrors(scanId, page)),
+    getNodeAncestry: ({ scanId, nodeId }) => run(() => query.nodeAncestry(scanId, nodeId)),
 
     getAppSettings: () => delay(structuredClone(settings)),
 

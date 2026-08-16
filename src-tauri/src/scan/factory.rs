@@ -30,6 +30,25 @@ impl Default for MockScannerFactory {
     }
 }
 
+impl MockScannerFactory {
+    /// Environment override for development builds: `OMNISPACE_MOCK_FILES=1920000`
+    /// makes every mock scan generate that many files (≈2M rows with the
+    /// 1:24 directory ratio) so the UI can be exercised against a
+    /// multi-million-row database on macOS/Linux. Invalid or absent → default.
+    pub const FILES_ENV: &'static str = "OMNISPACE_MOCK_FILES";
+
+    pub fn from_env() -> Self {
+        let files = std::env::var(Self::FILES_ENV)
+            .ok()
+            .and_then(|raw| raw.trim().replace('_', "").parse::<u64>().ok())
+            .filter(|n| (1..=50_000_000).contains(n));
+        match files {
+            Some(files) => Self { files },
+            None => Self::default(),
+        }
+    }
+}
+
 impl ScannerFactory for MockScannerFactory {
     fn create(&self, target: &ScanTarget, options: &ScanOptions) -> AppResult<Arc<dyn Scanner>> {
         let mut spec = FixtureSpec::medium(MockScanner::seed_for_path(&target.display_path));

@@ -99,6 +99,15 @@ pub fn scan_errors(
     service(state).scan_errors(scan_id, page)
 }
 
+pub fn node_ancestry(
+    state: &AppState,
+    scan_id: &ScanId,
+    node_id: NodeId,
+) -> AppResult<Vec<NodeEntry>> {
+    validate_scan_id(scan_id)?;
+    service(state).node_ancestry(scan_id, node_id)
+}
+
 // ---------------------------------------------------------------------------
 // Tauri command wrappers (names mirrored in `src/lib/tauri/invoke.ts`)
 //
@@ -204,6 +213,15 @@ pub async fn get_scan_errors(
     page: PageRequest,
 ) -> AppResult<Page<ScanErrorEntry>> {
     blocking(&state, move |s| scan_errors(s, &scan_id, page)).await
+}
+
+#[tauri::command]
+pub async fn get_node_ancestry(
+    state: State<'_, AppState>,
+    scan_id: ScanId,
+    node_id: NodeId,
+) -> AppResult<Vec<NodeEntry>> {
+    blocking(&state, move |s| node_ancestry(s, &scan_id, node_id)).await
 }
 
 #[cfg(test)]

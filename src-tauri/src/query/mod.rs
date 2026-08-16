@@ -271,7 +271,16 @@ pub trait QueryService: Send + Sync {
     ) -> AppResult<Breakdown<OwnerStat>>;
 
     fn scan_errors(&self, scan_id: &ScanId, page: PageRequest) -> AppResult<Page<ScanErrorEntry>>;
+
+    /// Root-to-node chain for `node_id` (the node itself last). Bounded by the
+    /// tree depth (`MAX_ANCESTRY_DEPTH`); used for breadcrumbs and route
+    /// restoration without loading any sibling rows.
+    fn node_ancestry(&self, scan_id: &ScanId, node_id: NodeId) -> AppResult<Vec<NodeEntry>>;
 }
+
+/// Hard cap on the number of rows `node_ancestry` returns (Windows paths are
+/// bounded by MAX_PATH-per-component rules well below this).
+pub const MAX_ANCESTRY_DEPTH: u32 = 512;
 
 #[cfg(test)]
 mod tests {

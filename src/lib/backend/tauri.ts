@@ -1,5 +1,6 @@
 import {
   locationCommands,
+  queryCommands,
   scanCommands,
   settingsCommands,
   subscribe,
@@ -47,5 +48,14 @@ export function createTauriBackend(): OmniSpaceBackend {
     },
     getAppSettings: settingsCommands.getAppSettings,
     updateAppSettings: settingsCommands.updateAppSettings,
+    getScopeSummary: queryCommands.getScopeSummary,
+    listChildren: queryCommands.listChildren,
+    getLargestFiles: queryCommands.getLargestFiles,
+    searchNodes: queryCommands.searchNodes,
+    getExtensionBreakdown: queryCommands.getExtensionBreakdown,
+    getAgeBreakdown: queryCommands.getAgeBreakdown,
+    getOwnerBreakdown: queryCommands.getOwnerBreakdown,
+    getScanErrors: queryCommands.getScanErrors,
+    getNodeAncestry: queryCommands.getNodeAncestry,
   };
 }

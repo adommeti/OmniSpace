@@ -21,7 +21,7 @@ use super::{
     AgeBreakdown, AgeBreakdownRequest, Breakdown, NodeEntry, NodeFilter, NodeSortKey,
     OwnerBreakdownRequest, Page, PageRequest, QueryService, ScanErrorEntry, ScopeSummary,
     SearchRequest, SearchResult, SearchTotals, SortDirection, SortSpec,
-    DEFAULT_AGE_THRESHOLDS_DAYS, MAX_BREAKDOWN_LIMIT,
+    DEFAULT_AGE_THRESHOLDS_DAYS, MAX_ANCESTRY_DEPTH, MAX_BREAKDOWN_LIMIT,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -163,18 +163,33 @@ fn to_i64(v: u64) -> i64 {
 }
 
 fn order_clause(sort: SortSpec) -> String {
+    order_clause_for(sort, false)
+}
+
+/// `files_only`: the result set cannot contain directories, so size sorts use
+/// the row's own columns instead of `COALESCE(rollup, own)`. That lets SQLite
+/// run a top-N sort over `nodes` alone (no `directory_stats` lookup per row):
+/// measured 0.25 s vs 3.7 s for "largest files first" over 2M rows.
+fn order_clause_for(sort: SortSpec, files_only: bool) -> String {
     let dir = match sort.direction {
         SortDirection::Asc => "ASC",
         SortDirection::Desc => "DESC",
     };
+    let (logical, allocated) = if files_only {
+        ("n.logical_size", "n.allocated_size")
+    } else {
+        (
+            "COALESCE(s.logical_bytes, n.logical_size)",
+            "COALESCE(s.allocated_bytes_known, n.allocated_size)",
+        )
+    };
     let expr = match sort.key {
         NodeSortKey::Name => "n.name COLLATE NOCASE".to_string(),
-        NodeSortKey::LogicalSize => "COALESCE(s.logical_bytes, n.logical_size)".to_string(),
+        NodeSortKey::LogicalSize => logical.to_string(),
         NodeSortKey::AllocatedSize => {
             // Unknown allocated sizes always sort last.
             return format!(
-                "COALESCE(s.allocated_bytes_known, n.allocated_size) IS NULL ASC, \
-                 COALESCE(s.allocated_bytes_known, n.allocated_size) {dir}, n.name COLLATE NOCASE ASC"
+                "{allocated} IS NULL ASC, {allocated} {dir}, n.name COLLATE NOCASE ASC"
             );
         }
         NodeSortKey::ModifiedAt => "n.modified_at".to_string(),
@@ -294,8 +309,11 @@ fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
         types.sort_unstable();
         types.dedup();
         let marks = vec!["?"; types.len()].join(", ");
+        // Unary `+` keeps the planner off `idx_nodes_type_depth`: probing that
+        // index for ~2M file rows costs 1.5 s of rowid lookups, a plain scan
+        // (or the parent-index scope probe) 0.25 s.
         w.push(
-            &format!("n.object_type IN ({marks})"),
+            &format!("+n.object_type IN ({marks})"),
             types.into_iter().map(Value::Integer),
         );
     }
@@ -373,6 +391,28 @@ fn query_nodes(conn: &Connection, sql: &str, params: &[Value]) -> AppResult<Vec<
 // ---------------------------------------------------------------------------
 
 impl QueryService for SqliteQueryService {
+    fn node_ancestry(&self, scan_id: &ScanId, node_id: NodeId) -> AppResult<Vec<NodeEntry>> {
+        self.with_db(scan_id, |conn, _meta| {
+            // Walk parent pointers upward (each hop is a primary-key lookup),
+            // then emit root-first. Bounded by MAX_ANCESTRY_DEPTH.
+            let sql = format!(
+                "WITH RECURSIVE up(id, parent_id, hop) AS (
+                    SELECT id, parent_id, 0 FROM nodes WHERE id = ?1
+                    UNION ALL
+                    SELECT n2.id, n2.parent_id, up.hop + 1 FROM nodes n2
+                    JOIN up ON n2.id = up.parent_id
+                    WHERE up.hop < {MAX_ANCESTRY_DEPTH}
+                 )
+                 SELECT {NODE_COLUMNS} {NODE_FROM} JOIN up ON up.id = n.id ORDER BY up.hop DESC"
+            );
+            let items = query_nodes(conn, &sql, &[Value::Integer(node_id.0)])?;
+            if items.is_empty() {
+                return Err(node_not_found(node_id));
+            }
+            Ok(items)
+        })
+    }
+
     fn scope_summary(&self, scan_id: &ScanId, node_id: Option<NodeId>) -> AppResult<ScopeSummary> {
         self.with_db(scan_id, |conn, meta| {
             let partial = meta.is_partial();
@@ -630,9 +670,25 @@ impl QueryService for SqliteQueryService {
                 None
             };
 
+            // Two phases: pick the page's ids with the cheapest possible scan
+            // (files-only sorts touch `nodes` alone), then hydrate just those
+            // rows with their rollups. Ordering is repeated outside so the
+            // page comes back in sort order.
+            let files_only = !request.filter.object_types.is_empty()
+                && !request
+                    .filter
+                    .object_types
+                    .contains(&ObjectType::Directory);
+            let order = order_clause_for(request.sort, files_only);
+            let pick_from = if files_only {
+                "FROM nodes n"
+            } else {
+                NODE_FROM
+            };
             let sql = format!(
-                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM} {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-                order_clause(request.sort)
+                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM}
+                 WHERE n.id IN (SELECT n.id {pick_from} {where_sql} ORDER BY {order} LIMIT ? OFFSET ?)
+                 ORDER BY {order}"
             );
             params.push(Value::Integer(i64::from(page.limit)));
             params.push(Value::Integer(to_i64(page.offset)));
@@ -889,5 +945,25 @@ mod tests {
         let sql = order_clause(SortSpec::default());
         assert!(sql.starts_with("COALESCE(s.logical_bytes, n.logical_size) DESC"));
         assert!(sql.ends_with("n.id ASC"));
+    }
+
+    #[test]
+    fn files_only_sorts_use_row_columns_so_the_pick_query_needs_no_join() {
+        let files = order_clause_for(SortSpec::default(), true);
+        assert!(files.starts_with("n.logical_size DESC"));
+        assert!(!files.contains("s."));
+        let alloc = order_clause_for(
+            SortSpec {
+                key: NodeSortKey::AllocatedSize,
+                direction: SortDirection::Asc,
+            },
+            true,
+        );
+        assert_eq!(
+            alloc,
+            "n.allocated_size IS NULL ASC, n.allocated_size ASC, n.name COLLATE NOCASE ASC"
+        );
+        let mixed = order_clause_for(SortSpec::default(), false);
+        assert!(mixed.contains("COALESCE(s.logical_bytes, n.logical_size)"));
     }
 }

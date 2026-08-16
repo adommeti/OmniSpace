@@ -29,6 +29,7 @@ export const COMMANDS = {
   getAgeBreakdown: "get_age_breakdown",
   getOwnerBreakdown: "get_owner_breakdown",
   getScanErrors: "get_scan_errors",
+  getNodeAncestry: "get_node_ancestry",
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",

@@ -122,19 +122,11 @@ describe("Add location → start scans (Phase 02 acceptance)", () => {
     expect(window.location.hash).toMatch(/^#\/scans\/scan-/);
     expect(await screen.findByRole("heading", { level: 2, name: "Team share" })).toBeVisible();
     expect(screen.getByRole("progressbar", { name: "Scan progress for Team share" })).toBeVisible();
-    const before = screen.getByText(/Files/).closest("[data-slot=metric-card]")?.textContent;
+    const before = screen.getByText(/files so far/).textContent;
     act(() => backend.tick(2));
     // Live progress reaches the detail view via events.
-    await waitFor(() =>
-      expect(screen.getByText(/Files/).closest("[data-slot=metric-card]")?.textContent).not.toBe(
-        before,
-      ),
-    );
-    await user.click(
-      within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("button", {
-        name: "Scans",
-      }),
-    );
+    await waitFor(() => expect(screen.getByText(/files so far/).textContent).not.toBe(before));
+    await user.click(screen.getByRole("button", { name: "Back to scans" }));
     expect(await screen.findByRole("heading", { level: 2, name: "Scans" })).toBeVisible();
     expect(window.location.hash).toBe("#/scans");
 
