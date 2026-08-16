@@ -29,5 +29,6 @@ coverage
 
 # Claude Code
 .claude/*
+.claude/
 CLAUDE.md
 PRD.md
