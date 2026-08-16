@@ -73,6 +73,25 @@ scanners first.
    dev scans are repeatable on every platform until `WindowsDirectoryScanner`
    replaces it.
 
+## Review hardening (Phase 08 hostile review)
+
+**The catalog lock is the interlock between `start_scan` and start-up
+recovery.** `AppState::recover_incomplete_scans` labels every non-terminal
+catalog row `failed` and calls `ScanWriter::resume(..).finalize(..)` on its
+database. It read the set of live sessions _before_ taking the catalog lock, so
+a scan that registered in that window was treated as a crash victim: recovery
+finalized the database its own writer was still committing to, which builds the
+rollups and flips `scan_metadata.state` to a terminal value — so
+`ScanMetadata::is_partial()` turns false and the still-growing scan starts
+reporting itself as complete with partial aggregates. Reproduced in 3-4 of 40
+concurrent start-ups before the fix.
+
+Now `start_scan` holds the catalog guard across estimation, session
+registration, database creation and the catalog upsert, and recovery reads the
+live set _after_ locking. Neither an unregistered database file nor a catalog
+row without a live session can exist while recovery runs.
+`tests/scan_recovery.rs` runs the start-up interleaving 40 times.
+
 ## Consequences
 
 - Backpressure, cancellation, three-way concurrency, writer failure, error

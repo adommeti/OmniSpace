@@ -80,14 +80,20 @@ impl AppState {
     /// Discover scans left incomplete by a previous process and label them.
     /// Holds the catalog lock for the duration; call once at start-up from a
     /// background thread.
+    ///
+    /// The live-session set is read *after* the catalog lock is taken. Reading
+    /// it first left a window in which a scan could register, create its
+    /// database and write its catalog row before recovery locked the catalog —
+    /// recovery then treated that live scan as a crashed one and ran
+    /// `finalize` on the database its own writer was still committing to.
     pub fn recover_incomplete_scans(&self) -> AppResult<Vec<RecoveredScan>> {
+        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
         let live: HashSet<_> = self
             .scans
             .list_sessions()
             .into_iter()
             .map(|s| s.scan_id)
             .collect();
-        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
         let recovered =
             recover_incomplete_scans(&self.dirs, &catalog, &live, crate::scan::time::now_ms())?;
         for r in &recovered {

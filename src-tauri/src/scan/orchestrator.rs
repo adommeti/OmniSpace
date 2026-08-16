@@ -447,7 +447,17 @@ impl ScanManager {
             scanner,
         } = req;
         let started_at = now_ms();
-        let estimated_objects = self.estimate_objects(&target.display_path);
+
+        // The catalog lock is also the interlock with start-up recovery
+        // (`AppState::recover_incomplete_scans` holds it for its whole run).
+        // Registering the session, creating the database file and writing the
+        // catalog row all happen under it, so recovery can never observe a
+        // half-started scan: neither an unknown database file in `scans/`
+        // (which it would treat as a crashed orphan and finalize *while the
+        // scan is writing to it*) nor a catalog row without a live session.
+        // Lock order is catalog -> sessions everywhere (see `list_summaries`).
+        let catalog = self.catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let estimated_objects = Self::estimate_objects(&catalog, &target.display_path);
 
         // Reserve the slot, the id and the session under the sessions lock so
         // two callers cannot both pass the concurrency check.
@@ -567,13 +577,15 @@ impl ScanManager {
             paused_ms: 0,
             failure: None,
         };
-        if let Err(err) = self.with_catalog(|c| c.upsert_scan(&catalog_row)) {
+        if let Err(err) = catalog.upsert_scan(&catalog_row) {
             // Never leave an orphan database behind for a scan the catalog
             // does not know about.
             drop(writer);
             let _ = std::fs::remove_file(&db_path);
             return Err(abort(err));
         }
+        // The scan is fully registered; recovery may run again from here.
+        drop(catalog);
 
         let spawn = {
             let manager = Arc::clone(self);
@@ -922,8 +934,10 @@ impl ScanManager {
     }
 
     /// Objects counted by the most recent completed scan of the same path.
-    fn estimate_objects(&self, display_path: &str) -> Option<u64> {
-        let rows = self.with_catalog(|c| c.list_scans()).ok()?;
+    /// Takes the already-held catalog guard: `start_scan` owns it for its whole
+    /// critical section (see there).
+    fn estimate_objects(catalog: &CatalogDb, display_path: &str) -> Option<u64> {
+        let rows = catalog.list_scans().ok()?;
         rows.into_iter()
             .find(|r| {
                 r.display_path.eq_ignore_ascii_case(display_path)
