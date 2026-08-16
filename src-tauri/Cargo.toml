@@ -30,7 +30,7 @@ tempfile = "3"
 # `deny` (not `forbid`) so only src/scan/windows/win32.rs (kernel32 enumeration
 # and file metadata, ADR-005), src/scan/windows/win32_owner.rs (advapi32
 # owner/SID lookups, ADR-006), src/operations/windows.rs (IFileOperation
-# copy/move/rename/recycle, ADR-010) and src/locations/win32_volumes.rs
+# copy/move/rename/recycle, ADR-010) and src/locations/volumes/win32_volumes.rs
 # (kernel32/mpr logical-drive enumeration, ADR-005) can opt in with
 # `#![allow(unsafe_code)]`.
 unsafe_code = "deny"
