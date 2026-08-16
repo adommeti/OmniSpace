@@ -7,6 +7,8 @@ import type {
   SavedLocation,
   SavedLocationPatch,
   SaveLocationRequest,
+  OperationPlan,
+  PageRequest,
   StartDuplicateRunRequest,
   StartScansRequest,
   StartScansResponse,
@@ -18,6 +20,7 @@ import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockDuplicateEngine } from "./duplicates";
+import { MockOperationEngine } from "./operations";
 import { MockScanEngine, type MockResourceConfig } from "./engine";
 import { MockQueryEngine } from "./query";
 import { MOCK_VOLUMES, createSeedLocations, createSeedScans } from "./seed";
@@ -69,6 +72,28 @@ function duplicateError(error: unknown): AppError {
     code,
     category: "validation",
     message: messages[code] ?? "The duplicate analysis could not be updated.",
+    retryable: false,
+  };
+}
+
+/** Operation refusals carry the same codes as the Rust service. */
+function operationError(error: unknown): AppError {
+  const code = error instanceof Error ? error.message : "OPERATION_NOT_FOUND";
+  const messages: Record<string, string> = {
+    OPERATION_NOT_FOUND: "That operation is not in the journal.",
+    OPERATION_NOT_PREVIEWED: "Preview the operation again before running it.",
+    OPERATION_ALREADY_RUNNING: "Wait for the running file operation to finish.",
+    OPERATION_NOT_RUNNING: "That operation is not running.",
+    OPERATION_RUNNING: "Cancel the operation before removing its journal entry.",
+    NO_OPERATION_ITEMS: "Select at least one item.",
+    RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item.",
+    NO_DESTINATION: "Choose a destination.",
+    NODE_NOT_FOUND: "Those items are not in this scan any more.",
+  };
+  return {
+    code,
+    category: "validation",
+    message: messages[code] ?? "The file operation could not be started.",
     retryable: false,
   };
 }
@@ -197,6 +222,17 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     now,
   );
 
+  const operations = new MockOperationEngine(
+    {
+      nodesByIds: (scanId, nodeIds) => query.nodesByIds(scanId, nodeIds),
+      markScansStale: (scanIds, at) => {
+        engine.markStale(scanIds, at);
+        for (const scanId of scanIds) query.invalidate(scanId);
+      },
+    },
+    now,
+  );
+
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
 
@@ -225,12 +261,27 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     }
   };
 
+  /** Operation calls: same treatment, with the operation error codes. */
+  const runOperation = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(new AppErrorException(operationError(error)));
+    }
+  };
+
   const ensureTimer = () => {
     if (tickMs === null || tickMs <= 0 || timer !== undefined) return;
     timer = setInterval(() => {
       engine.tick();
       duplicates.tick();
-      if (!engine.hasActiveScans() && !duplicates.hasActiveRuns() && timer !== undefined) {
+      operations.tick();
+      if (
+        !engine.hasActiveScans() &&
+        !duplicates.hasActiveRuns() &&
+        !operations.hasActiveOperations() &&
+        timer !== undefined
+      ) {
         clearInterval(timer);
         timer = undefined;
       }
@@ -564,6 +615,21 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       runDuplicate(() => duplicates.groupFilesPage(runId, groupId, page)),
     getDuplicateFailures: ({ runId, page }) =>
       runDuplicate(() => duplicates.failuresPage(runId, page)),
+    onOperationEvent: (listener) => operations.onEvent(listener),
+    getOperationCapabilities: (forPath?: string) => delay(operations.capabilities(forPath)),
+    previewOperation: (plan: OperationPlan) => runOperation(() => operations.preview(plan)),
+    executeOperation: (operationId: string) =>
+      runOperation(() => {
+        const record = operations.execute(operationId);
+        ensureTimer();
+        return record;
+      }),
+    cancelOperation: (operationId: string) => runOperation(() => operations.cancel(operationId)),
+    listOperations: (limit?: number) => delay(operations.list(limit)),
+    getOperation: (operationId: string) => runOperation(() => operations.get(operationId)),
+    getOperationItems: ({ operationId, page }: { operationId: string; page: PageRequest }) =>
+      runOperation(() => operations.itemsPage(operationId, page)),
+    deleteOperation: (operationId: string) => runOperation(() => operations.delete(operationId)),
 
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
     listChildren: ({ scanId, parentId, sort, page }) =>
@@ -590,6 +656,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       for (let i = 0; i < steps; i++) {
         engine.tick();
         duplicates.tick();
+        operations.tick();
       }
     },
 
@@ -601,6 +668,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       if (timer !== undefined) clearInterval(timer);
       timer = undefined;
       duplicates.dispose();
+      operations.dispose();
     },
   };
   return backend;

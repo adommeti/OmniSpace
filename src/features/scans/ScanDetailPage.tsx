@@ -9,6 +9,7 @@ import { ScanSourceBadge, ScanStateBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScanWorkspace, workspaceStateFromRoute, type WorkspaceState } from "@/features/explorer";
+import { StaleScanNotice } from "@/features/operations";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime, formatDuration } from "@/lib/formatting/date";
 import { formatCount } from "@/lib/formatting/number";
@@ -88,6 +89,7 @@ export function ScanDetailPage({
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3">
+      <StaleScanNotice scan={s} />
       <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
         <Button
           variant="ghost"

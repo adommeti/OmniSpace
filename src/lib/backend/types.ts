@@ -17,6 +17,12 @@ import type {
   PageRequest,
   ScanErrorEntry,
   ScopeSummary,
+  OperationCapabilities,
+  OperationEvent,
+  OperationItemRecord,
+  OperationPlan,
+  OperationPreview,
+  OperationRecord,
   StartDuplicateRunRequest,
   SearchRequest,
   SearchResult,
@@ -119,4 +125,24 @@ export interface OmniSpaceBackend {
   getDuplicateFailures(args: { runId: string; page: PageRequest }): Promise<Page<DuplicateFailure>>;
   /** Bounded stream of duplicate-run state/progress changes. */
   onDuplicateEvent(listener: (event: DuplicateEvent) => void): Unsubscribe;
+
+  // ---- File operations (Phase 10) -----------------------------------------
+  // Manual only. Nothing mutates a path except `executeOperation`, and it can
+  // only run a plan that `previewOperation` already described to the user.
+
+  getOperationCapabilities(forPath?: string): Promise<OperationCapabilities>;
+  previewOperation(plan: OperationPlan): Promise<OperationPreview>;
+  /** Runs a previewed plan. Every item is revalidated before it is touched. */
+  executeOperation(operationId: string): Promise<OperationRecord>;
+  cancelOperation(operationId: string): Promise<void>;
+  listOperations(limit?: number): Promise<OperationRecord[]>;
+  getOperation(operationId: string): Promise<OperationRecord>;
+  getOperationItems(args: {
+    operationId: string;
+    page: PageRequest;
+  }): Promise<Page<OperationItemRecord>>;
+  /** Removes the journal entry only; never touches a file. */
+  deleteOperation(operationId: string): Promise<void>;
+  /** Bounded stream of operation state/progress changes. */
+  onOperationEvent(listener: (event: OperationEvent) => void): Unsubscribe;
 }

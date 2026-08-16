@@ -154,6 +154,7 @@ fn index_tree(state: &AppState, scan_id: &str, root: &Path) -> ScanId {
             heartbeat_at: None,
             paused_ms: 0,
             failure: None,
+            stale_at: None,
         })
         .expect("catalog row");
     scan_id

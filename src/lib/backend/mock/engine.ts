@@ -207,6 +207,18 @@ export class MockScanEngine {
     return scan ? cloneSummary(scan.summary) : undefined;
   }
 
+  /**
+   * Mark scans whose results a file operation invalidated (PRD FR-906). The
+   * scan stays readable; it simply stops being current.
+   */
+  markStale(scanIds: string[], at: number): void {
+    const stamp = new Date(at).toISOString();
+    for (const scanId of scanIds) {
+      const scan = this.scans.get(scanId);
+      if (scan) scan.summary.staleAt = stamp;
+    }
+  }
+
   hasActiveScans(): boolean {
     return [...this.scans.values()].some((s) => isActiveScan(s.summary));
   }

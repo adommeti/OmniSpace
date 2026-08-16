@@ -1,0 +1,514 @@
+//! Typed operation plans, item resolution and preview (PRD FR-903).
+//!
+//! Resolution reads the scan database only. It never opens a source file and
+//! never mutates anything: a preview is a question, not a promise. Whatever it
+//! says is re-checked against the live filesystem immediately before every
+//! mutation (see [`super::validate`]).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::db::{AppDirs, CatalogDb, ScanDb};
+use crate::domain::{
+    CollisionPolicy, ItemIssue, NodeId, ObjectType, OperationId, OperationKind, ScanId,
+};
+use crate::error::{AppError, AppResult};
+
+/// Upper bound on one batch. Large enough for any realistic manual selection,
+/// small enough that the journal rows and the preview stay bounded.
+pub const MAX_ITEMS_PER_OPERATION: usize = 10_000;
+/// How many items the preview carries back to the UI. The rest are counted,
+/// never shipped: the grid must not have to hold a whole batch to draw a
+/// summary.
+pub const PREVIEW_SAMPLE: usize = 200;
+
+/// One selected object, addressed the only way the UI knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationItemRef {
+    pub scan_id: ScanId,
+    pub node_id: NodeId,
+}
+
+/// A complete, typed request. Everything the service needs to preview and then
+/// execute the same operation twice over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationPlan {
+    pub kind: OperationKind,
+    pub items: Vec<OperationItemRef>,
+    #[serde(default)]
+    pub collision_policy: CollisionPolicy,
+    /// Which UI affordance started this, for the journal (PRD FR-906).
+    #[serde(default)]
+    pub initiated_by: String,
+}
+
+impl OperationPlan {
+    pub fn validated(self) -> AppResult<Self> {
+        if self.items.is_empty() {
+            return Err(AppError::validation(
+                "NO_OPERATION_ITEMS",
+                "Select at least one item",
+            ));
+        }
+        if self.items.len() > MAX_ITEMS_PER_OPERATION {
+            return Err(AppError::validation(
+                "TOO_MANY_OPERATION_ITEMS",
+                format!("At most {MAX_ITEMS_PER_OPERATION} items in one operation"),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for item in &self.items {
+            if !seen.insert((item.scan_id.as_str(), item.node_id.0)) {
+                return Err(AppError::validation(
+                    "OPERATION_ITEM_REPEATED",
+                    "The same item appears twice in one operation",
+                ));
+            }
+        }
+        match &self.kind {
+            OperationKind::Rename { new_name } => {
+                if self.items.len() != 1 {
+                    return Err(AppError::validation(
+                        "RENAME_NEEDS_ONE_ITEM",
+                        "Rename applies to a single item",
+                    ));
+                }
+                validate_file_name(new_name)?;
+            }
+            OperationKind::Copy { destination }
+            | OperationKind::Move { destination }
+            | OperationKind::ArchiveZip { destination } => validate_destination(destination)?,
+            OperationKind::Quarantine { quarantine_root } => {
+                validate_destination(quarantine_root)?;
+            }
+            OperationKind::Recycle | OperationKind::PermanentDelete => {}
+        }
+        Ok(self)
+    }
+}
+
+/// A name the user typed, checked before it reaches the filesystem.
+fn validate_file_name(name: &str) -> AppResult<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("INVALID_NAME", "Enter a name"));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(AppError::validation("INVALID_NAME", "Enter a real name"));
+    }
+    // Windows' own invalid set, applied everywhere so a name created on one
+    // platform is not rejected by the other.
+    if trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+        return Err(AppError::validation(
+            "INVALID_NAME",
+            "A name cannot contain \\ / : * ? \" < > |",
+        ));
+    }
+    if trimmed.chars().any(|c| (c as u32) < 0x20) {
+        return Err(AppError::validation(
+            "INVALID_NAME",
+            "A name cannot contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_destination(destination: &str) -> AppResult<()> {
+    if destination.trim().is_empty() {
+        return Err(AppError::validation(
+            "NO_DESTINATION",
+            "Choose a destination",
+        ));
+    }
+    if destination.contains('\0') {
+        return Err(AppError::validation(
+            "INVALID_DESTINATION",
+            "The destination path is not a valid path",
+        ));
+    }
+    let path = Path::new(destination);
+    if !path.is_absolute() && !destination.starts_with("\\\\") {
+        return Err(AppError::validation(
+            "INVALID_DESTINATION",
+            "The destination must be a full path",
+        ));
+    }
+    if path.components().any(|c| c.as_os_str() == "..") {
+        return Err(AppError::validation(
+            "INVALID_DESTINATION",
+            "The destination must not contain ..",
+        ));
+    }
+    Ok(())
+}
+
+/// One item, resolved against the scan that indexed it. `source` is the form
+/// used for IO (long-path on Windows); `display_path` is what the user saw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedItem {
+    pub scan_id: ScanId,
+    pub node_id: NodeId,
+    pub name: String,
+    pub display_path: String,
+    pub source: PathBuf,
+    pub object_type: ObjectType,
+    /// Logical size the scan recorded. Directories carry their own row size,
+    /// which is 0; the preview reports subtree bytes separately.
+    pub size: u64,
+    pub modified_at: Option<i64>,
+    pub identity: Option<Vec<u8>>,
+    /// Path this item is written to, already collision-resolved for preview.
+    pub destination: Option<PathBuf>,
+    pub destination_display: Option<String>,
+    /// Relative path under the scan root; the quarantine and archive layouts.
+    pub relative: String,
+    /// What resolution already noticed. Never a reason to proceed silently.
+    pub issue: Option<ItemIssue>,
+}
+
+/// One row of the preview list. A bounded sample, not the batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewItem {
+    pub scan_id: ScanId,
+    pub node_id: NodeId,
+    pub display_path: String,
+    pub destination_path: Option<String>,
+    pub size: u64,
+    pub is_directory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<ItemIssue>,
+}
+
+/// How much of this operation can be undone through OmniSpace or the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Recoverability {
+    /// Nothing is removed.
+    NothingRemoved,
+    /// The OS keeps a copy the user can restore (Recycle Bin).
+    OsRecycleBin,
+    /// The object still exists, somewhere else.
+    MovedElsewhere,
+    /// Gone.
+    NotRecoverable,
+}
+
+/// Everything the confirmation UI needs, and nothing it would have to fetch a
+/// whole batch to compute (PRD FR-903, UX_SPEC §12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationPreview {
+    pub operation_id: OperationId,
+    pub kind: OperationKind,
+    pub collision_policy: CollisionPolicy,
+    pub item_count: u64,
+    pub directory_count: u64,
+    pub total_bytes: u64,
+    /// Human summary of where the items come from.
+    pub source_summary: String,
+    pub destination: Option<String>,
+    pub collisions: u64,
+    pub missing: u64,
+    pub unsupported: u64,
+    pub recoverability: Recoverability,
+    /// Destination or sources live on a network target.
+    pub network: bool,
+    /// Safe, displayable notes. Never a reason to skip confirmation.
+    pub warnings: Vec<String>,
+    pub items: Vec<PreviewItem>,
+    /// Scans this operation invalidates once it runs.
+    pub scan_ids: Vec<ScanId>,
+}
+
+/// Resolve every item against the scan database that indexed it.
+///
+/// Refuses unknown scans and unknown nodes rather than silently dropping them:
+/// an operation that quietly loses an item is worse than one that will not run.
+pub fn resolve_items(
+    dirs: &AppDirs,
+    catalog: &CatalogDb,
+    plan: &OperationPlan,
+) -> AppResult<Vec<ResolvedItem>> {
+    let mut by_scan: Vec<(ScanId, Vec<NodeId>)> = Vec::new();
+    for item in &plan.items {
+        match by_scan.iter_mut().find(|(id, _)| *id == item.scan_id) {
+            Some((_, nodes)) => nodes.push(item.node_id),
+            None => by_scan.push((item.scan_id.clone(), vec![item.node_id])),
+        }
+    }
+    let mut out = Vec::with_capacity(plan.items.len());
+    for (scan_id, nodes) in by_scan {
+        let row = catalog.get_scan(&scan_id)?.ok_or_else(|| {
+            AppError::validation("SCAN_NOT_FOUND", "No such scan").with_details(scan_id.to_string())
+        })?;
+        let db = ScanDb::open_read_only(dirs.scan_db(&scan_id)?)?;
+        let meta = db.metadata()?;
+        let network = matches!(
+            row.target_kind,
+            crate::domain::TargetKind::UncPath | crate::domain::TargetKind::MappedDrive
+        );
+        let _ = network;
+        for node_id in nodes {
+            out.push(read_node(&db, &scan_id, node_id, &meta)?);
+        }
+    }
+    Ok(out)
+}
+
+fn read_node(
+    db: &ScanDb,
+    scan_id: &ScanId,
+    node_id: NodeId,
+    meta: &crate::domain::ScanMetadata,
+) -> AppResult<ResolvedItem> {
+    let mut stmt = db.connection().prepare(
+        "SELECT name, display_path, object_type, logical_size, modified_at, file_identity
+         FROM nodes WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query([node_id.0])?;
+    let row = rows.next()?.ok_or_else(|| {
+        AppError::validation("NODE_NOT_FOUND", "That item is not in this scan")
+            .with_details(node_id.to_string())
+    })?;
+    let name: String = row.get(0)?;
+    let display_path: String = row.get(1)?;
+    let object_type = ObjectType::from_db(row.get(2)?);
+    let size = row.get::<_, i64>(3)?.max(0) as u64;
+    let modified_at: Option<i64> = row.get(4)?;
+    let identity: Option<Vec<u8>> = row.get(5)?;
+    let source = internal_path(
+        &meta.root_display_path,
+        &meta.root_internal_path,
+        &display_path,
+    );
+    let relative = relative_to_root(&meta.root_display_path, &display_path);
+    Ok(ResolvedItem {
+        scan_id: scan_id.clone(),
+        node_id,
+        name,
+        display_path,
+        source: PathBuf::from(source),
+        object_type,
+        size,
+        modified_at,
+        identity,
+        destination: None,
+        destination_display: None,
+        relative,
+        issue: None,
+    })
+}
+
+/// Rebuild the IO form of a path from the root pair the scan recorded. On
+/// Windows that restores the `\\?\` prefix; where the two roots are equal
+/// (the mock scanner, POSIX test trees) the display path is already the path.
+pub fn internal_path(root_display: &str, root_internal: &str, display_path: &str) -> String {
+    if root_display == root_internal {
+        return display_path.to_string();
+    }
+    match display_path.strip_prefix(root_display) {
+        Some(suffix) => format!("{root_internal}{suffix}"),
+        None => display_path.to_string(),
+    }
+}
+
+/// `C:\data\a\b.txt` under root `C:\data` → `a\b.txt`. Used by the quarantine
+/// layout and the archive entry names, both of which must preserve structure.
+pub fn relative_to_root(root_display: &str, display_path: &str) -> String {
+    let trimmed = root_display.trim_end_matches(['\\', '/']);
+    match display_path.strip_prefix(trimmed) {
+        Some(rest) => rest.trim_start_matches(['\\', '/']).to_string(),
+        None => display_path
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(display_path)
+            .to_string(),
+    }
+}
+
+/// A relative path with every traversal component removed, `/`-separated.
+///
+/// The quarantine layout rebuilds a path out of scan data. Scan data comes
+/// from the filesystem, which means it is input: a component that climbs out
+/// of the destination is dropped, not honoured.
+pub fn sanitise_relative(relative: &str) -> String {
+    relative
+        .replace('\\', "/")
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != "." && *p != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// UTC calendar date and clock time from unix milliseconds.
+///
+/// The standard era-based civil-from-days shift. Two callers need it: the
+/// dated quarantine layout in ARCHITECTURE.md §16, and ZIP entry timestamps,
+/// whose format is a calendar date rather than an epoch offset. Neither is
+/// worth a date-time dependency.
+pub fn utc_civil(unix_ms: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix_ms.div_euclid(86_400_000);
+    let ms_of_day = unix_ms.rem_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let seconds = ms_of_day / 1_000;
+    (
+        y,
+        m as u32,
+        d as u32,
+        (seconds / 3_600) as u32,
+        ((seconds / 60) % 60) as u32,
+        (seconds % 60) as u32,
+    )
+}
+
+/// `2026-08-16` from unix milliseconds, UTC.
+pub fn utc_date(unix_ms: i64) -> String {
+    let (y, m, d, ..) = utc_civil(unix_ms);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Ids are opaque and only ever produced here.
+pub fn new_operation_id(counter: u64, now_ms: i64) -> OperationId {
+    OperationId::new(format!("op-{now_ms:x}-{:03x}", counter & 0xfff))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn plan(kind: OperationKind, items: usize) -> OperationPlan {
+        OperationPlan {
+            kind,
+            items: (0..items)
+                .map(|i| OperationItemRef {
+                    scan_id: ScanId::new("scan-1"),
+                    node_id: NodeId(i as i64 + 1),
+                })
+                .collect(),
+            collision_policy: CollisionPolicy::Skip,
+            initiated_by: "test".into(),
+        }
+    }
+
+    #[test]
+    fn an_empty_or_repeated_selection_is_refused() {
+        let empty = plan(OperationKind::Recycle, 0);
+        assert_eq!(empty.validated().unwrap_err().code, "NO_OPERATION_ITEMS");
+
+        let mut repeated = plan(OperationKind::Recycle, 1);
+        repeated.items.push(repeated.items[0].clone());
+        assert_eq!(
+            repeated.validated().unwrap_err().code,
+            "OPERATION_ITEM_REPEATED"
+        );
+    }
+
+    #[test]
+    fn rename_takes_one_item_and_a_name_that_is_only_a_name() {
+        let many = plan(
+            OperationKind::Rename {
+                new_name: "ok.txt".into(),
+            },
+            2,
+        );
+        assert_eq!(many.validated().unwrap_err().code, "RENAME_NEEDS_ONE_ITEM");
+
+        for bad in ["", "  ", "..", "a/b", "a\\b", "c:name", "wat?"] {
+            let p = plan(
+                OperationKind::Rename {
+                    new_name: bad.into(),
+                },
+                1,
+            );
+            assert_eq!(p.validated().unwrap_err().code, "INVALID_NAME", "{bad}");
+        }
+        assert!(plan(
+            OperationKind::Rename {
+                new_name: "renamed.txt".into()
+            },
+            1
+        )
+        .validated()
+        .is_ok());
+    }
+
+    #[test]
+    fn a_destination_must_be_a_full_path_without_traversal() {
+        for bad in ["", "relative\\path", "C:\\ok\\..\\escape"] {
+            let p = plan(
+                OperationKind::Copy {
+                    destination: bad.into(),
+                },
+                1,
+            );
+            assert!(p.validated().is_err(), "{bad}");
+        }
+        let unc = plan(
+            OperationKind::Quarantine {
+                quarantine_root: "\\\\server\\share\\.omnispace-quarantine".into(),
+            },
+            1,
+        );
+        assert!(unc.validated().is_ok());
+    }
+
+    #[test]
+    fn relative_paths_survive_both_separators() {
+        assert_eq!(
+            relative_to_root("C:\\data", "C:\\data\\a\\b.txt"),
+            "a\\b.txt"
+        );
+        assert_eq!(relative_to_root("C:\\data\\", "C:\\data\\b.txt"), "b.txt");
+        assert_eq!(relative_to_root("/tmp/x", "/tmp/x/a/b.txt"), "a/b.txt");
+        // Outside the root: keep the leaf rather than inventing a structure.
+        assert_eq!(relative_to_root("C:\\data", "D:\\other\\b.txt"), "b.txt");
+    }
+
+    #[test]
+    fn internal_paths_are_rebuilt_from_the_recorded_root_pair() {
+        assert_eq!(
+            internal_path("C:\\data", "\\\\?\\C:\\data", "C:\\data\\a.txt"),
+            "\\\\?\\C:\\data\\a.txt"
+        );
+        // Mock/POSIX scans record the same root twice; nothing to rewrite.
+        assert_eq!(internal_path("/tmp/x", "/tmp/x", "/tmp/x/a"), "/tmp/x/a");
+    }
+
+    #[test]
+    fn relative_paths_lose_every_traversal_component() {
+        assert_eq!(sanitise_relative("a\\b\\c.txt"), "a/b/c.txt");
+        assert_eq!(sanitise_relative("..\\..\\etc\\passwd"), "etc/passwd");
+        assert_eq!(sanitise_relative("./a//b"), "a/b");
+        assert_eq!(sanitise_relative(""), "");
+    }
+
+    #[test]
+    fn civil_time_carries_the_clock_as_well_as_the_date() {
+        // 2026-02-16T12:34:56Z
+        assert_eq!(utc_civil(1_771_245_296_000), (2026, 2, 16, 12, 34, 56));
+        assert_eq!(utc_civil(0), (1970, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn dates_are_utc_civil_dates() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_771_200_000_000), "2026-02-16");
+        // Before the epoch still floors correctly rather than truncating to 0.
+        assert_eq!(utc_date(-1), "1969-12-31");
+    }
+}

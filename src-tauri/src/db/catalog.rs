@@ -8,8 +8,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    DuplicateProgress, DuplicateRunId, DuplicateRunState, ScanId, ScanMetadata, ScanPhase,
-    ScanProfile, ScanSource, ScanState, TargetKind,
+    CollisionPolicy, DuplicateProgress, DuplicateRunId, DuplicateRunState, ItemIssue, ItemOutcome,
+    NodeId, OperationId, OperationKind, OperationProgress, OperationState, ScanId, ScanMetadata,
+    ScanPhase, ScanProfile, ScanSource, ScanState, TargetKind,
 };
 use crate::error::{AppError, AppResult};
 
@@ -116,6 +117,58 @@ CREATE TABLE duplicate_runs (
 CREATE INDEX idx_duplicate_runs_started ON duplicate_runs(started_at DESC);
 "#,
     },
+    Migration {
+        version: 4,
+        name: "file_operation_journal",
+        sql: r#"
+-- One row per confirmed operation (PRD FR-906). Operations are few and
+-- long-lived, so the journal belongs in the catalog rather than a per-run
+-- database: it must outlive the scans it refers to.
+CREATE TABLE operations (
+    operation_id     TEXT PRIMARY KEY NOT NULL,
+    kind             TEXT NOT NULL,
+    kind_json        TEXT NOT NULL,
+    state            TEXT NOT NULL,
+    collision_policy TEXT NOT NULL,
+    started_at       INTEGER NOT NULL,
+    completed_at     INTEGER,
+    source_summary   TEXT NOT NULL,
+    destination      TEXT,
+    initiated_by     TEXT NOT NULL,
+    total_items      INTEGER NOT NULL DEFAULT 0,
+    processed_items  INTEGER NOT NULL DEFAULT 0,
+    succeeded        INTEGER NOT NULL DEFAULT 0,
+    skipped          INTEGER NOT NULL DEFAULT 0,
+    failed           INTEGER NOT NULL DEFAULT 0,
+    total_bytes      INTEGER NOT NULL DEFAULT 0,
+    bytes_done       INTEGER NOT NULL DEFAULT 0,
+    scan_ids         TEXT NOT NULL,
+    failure_json     TEXT
+);
+CREATE INDEX idx_operations_started ON operations(started_at DESC);
+
+-- One row per selected item, written before the batch runs so a crash still
+-- leaves an accurate record of what was attempted.
+CREATE TABLE operation_items (
+    id               INTEGER PRIMARY KEY,
+    operation_id     TEXT NOT NULL,
+    scan_id          TEXT NOT NULL,
+    node_id          INTEGER NOT NULL,
+    source_path      TEXT NOT NULL,
+    destination_path TEXT,
+    size             INTEGER NOT NULL DEFAULT 0,
+    outcome          TEXT NOT NULL,
+    issue            TEXT,
+    os_code          INTEGER,
+    message          TEXT,
+    completed_at     INTEGER
+);
+CREATE INDEX idx_operation_items_op ON operation_items(operation_id, id);
+
+-- When an operation changes a tree, every scan that indexed it is out of date.
+ALTER TABLE scans ADD COLUMN stale_at INTEGER;
+"#,
+    },
 ];
 
 /// A row of `scans`. Mirrors the frontend `ScanSummary` minus live progress.
@@ -151,6 +204,13 @@ pub struct CatalogScan {
     pub paused_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
+    /// When a file operation last invalidated this scan's results (PRD FR-906
+    /// step 9). The scan is still readable; it is simply no longer current.
+    ///
+    /// Read-only on this struct: `upsert_scan` never writes the column, so a
+    /// scan that is re-registered or recovered keeps whatever the journal set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<i64>,
 }
 
 /// Throttled progress write for a live scan (`update_scan_lifecycle`).
@@ -218,6 +278,64 @@ pub struct CatalogDuplicateRun {
     pub db_file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
+}
+
+/// A row of `operations`: the journal header for one confirmed batch
+/// (PRD FR-906). Mirrors the frontend `OperationRecord`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogOperation {
+    pub operation_id: OperationId,
+    pub kind: OperationKind,
+    pub state: OperationState,
+    pub collision_policy: CollisionPolicy,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    /// Where the items came from, in words.
+    pub source_summary: String,
+    pub destination: Option<String>,
+    /// Which UI affordance started this.
+    pub initiated_by: String,
+    #[serde(flatten)]
+    pub progress: OperationProgress,
+    /// Scans this operation invalidated.
+    pub scan_ids: Vec<ScanId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<AppError>,
+}
+
+/// A row of `operation_items`: what one selected object did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogOperationItem {
+    pub item_id: i64,
+    pub scan_id: ScanId,
+    pub node_id: NodeId,
+    pub source_path: String,
+    pub destination_path: Option<String>,
+    pub size: u64,
+    pub outcome: ItemOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<ItemIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub completed_at: Option<i64>,
+}
+
+/// What the executor reports back for one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationItemResult {
+    pub scan_id: ScanId,
+    pub node_id: NodeId,
+    pub outcome: ItemOutcome,
+    pub issue: Option<ItemIssue>,
+    pub os_code: Option<i32>,
+    pub message: Option<String>,
+    pub destination_path: Option<String>,
+    pub completed_at: i64,
 }
 
 pub struct CatalogDb {
@@ -616,6 +734,235 @@ impl CatalogDb {
         Ok(n > 0)
     }
 
+    // ----- file-operation journal (PRD FR-906) -----------------------------
+
+    /// Write the operation header. Called once, before anything is touched, so
+    /// a crash mid-batch still leaves a record that the batch was attempted.
+    pub fn insert_operation(&self, op: &CatalogOperation) -> AppResult<()> {
+        let kind_json = serde_json::to_string(&op.kind)
+            .map_err(|e| AppError::internal("OPERATION_ENCODE", e.to_string()))?;
+        let scan_ids = serde_json::to_string(&op.scan_ids)
+            .map_err(|e| AppError::internal("OPERATION_ENCODE", e.to_string()))?;
+        self.conn.execute(
+            "INSERT INTO operations (
+                operation_id, kind, kind_json, state, collision_policy, started_at, completed_at,
+                source_summary, destination, initiated_by, total_items, processed_items,
+                succeeded, skipped, failed, total_bytes, bytes_done, scan_ids, failure_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18, ?19)",
+            params![
+                op.operation_id.as_str(),
+                op.kind.tag(),
+                kind_json,
+                enum_to_text(&op.state)?,
+                enum_to_text(&op.collision_policy)?,
+                op.started_at,
+                op.completed_at,
+                op.source_summary,
+                op.destination,
+                op.initiated_by,
+                u64_to_db(op.progress.total_items),
+                u64_to_db(op.progress.processed_items),
+                u64_to_db(op.progress.succeeded),
+                u64_to_db(op.progress.skipped),
+                u64_to_db(op.progress.failed),
+                u64_to_db(op.progress.total_bytes),
+                u64_to_db(op.progress.bytes_done),
+                scan_ids,
+                op.failure
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| AppError::internal("OPERATION_ENCODE", e.to_string()))?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Counters and state only. Never touches the identity columns, so it
+    /// cannot resurrect a journal row the user deleted meanwhile.
+    pub fn update_operation_progress(
+        &self,
+        operation_id: &OperationId,
+        state: OperationState,
+        progress: &OperationProgress,
+        completed_at: Option<i64>,
+        failure: Option<&AppError>,
+    ) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "UPDATE operations SET state = ?2, processed_items = ?3, succeeded = ?4, skipped = ?5,
+                failed = ?6, bytes_done = ?7, completed_at = ?8, failure_json = ?9
+             WHERE operation_id = ?1",
+            params![
+                operation_id.as_str(),
+                enum_to_text(&state)?,
+                u64_to_db(progress.processed_items),
+                u64_to_db(progress.succeeded),
+                u64_to_db(progress.skipped),
+                u64_to_db(progress.failed),
+                u64_to_db(progress.bytes_done),
+                completed_at,
+                failure
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| AppError::internal("OPERATION_ENCODE", e.to_string()))?,
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Write every item up front, in one transaction, as `Pending`.
+    pub fn insert_operation_items(
+        &mut self,
+        operation_id: &OperationId,
+        items: &[CatalogOperationItem],
+    ) -> AppResult<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO operation_items (
+                    operation_id, scan_id, node_id, source_path, destination_path, size,
+                    outcome, issue, os_code, message, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    operation_id.as_str(),
+                    item.scan_id.as_str(),
+                    item.node_id.0,
+                    item.source_path,
+                    item.destination_path,
+                    u64_to_db(item.size),
+                    enum_to_text(&item.outcome)?,
+                    item.issue.map(|i| enum_to_text(&i)).transpose()?,
+                    item.os_code,
+                    item.message,
+                    item.completed_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record what happened to a batch of items, in one transaction.
+    pub fn complete_operation_items(
+        &mut self,
+        operation_id: &OperationId,
+        results: &[OperationItemResult],
+    ) -> AppResult<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE operation_items
+                 SET outcome = ?4, issue = ?5, os_code = ?6, message = ?7,
+                     destination_path = COALESCE(?8, destination_path), completed_at = ?9
+                 WHERE operation_id = ?1 AND scan_id = ?2 AND node_id = ?3",
+            )?;
+            for result in results {
+                stmt.execute(params![
+                    operation_id.as_str(),
+                    result.scan_id.as_str(),
+                    result.node_id.0,
+                    enum_to_text(&result.outcome)?,
+                    result.issue.map(|i| enum_to_text(&i)).transpose()?,
+                    result.os_code,
+                    result.message,
+                    result.destination_path,
+                    result.completed_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_operation(&self, operation_id: &OperationId) -> AppResult<Option<CatalogOperation>> {
+        let row = self
+            .conn
+            .query_row(
+                &format!("{OPERATION_SELECT} WHERE operation_id = ?1"),
+                params![operation_id.as_str()],
+                operation_from_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// Newest first, bounded: the journal grows for the life of the install
+    /// and the UI pages through it.
+    pub fn list_operations(&self, limit: u32) -> AppResult<Vec<CatalogOperation>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{OPERATION_SELECT} ORDER BY started_at DESC, operation_id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map(params![limit], operation_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// One page of items in selection order. Every row is inserted before the
+    /// batch runs and only ever updated in place, so the set does not grow
+    /// underneath a paging reader and an offset stays meaningful.
+    pub fn list_operation_items(
+        &self,
+        operation_id: &OperationId,
+        offset: i64,
+        limit: u32,
+    ) -> AppResult<Vec<CatalogOperationItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scan_id, node_id, source_path, destination_path, size, outcome, issue,
+                    os_code, message, completed_at
+             FROM operation_items
+             WHERE operation_id = ?1
+             ORDER BY id LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![operation_id.as_str(), limit, offset],
+            operation_item_from_row,
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    pub fn count_operation_items(&self, operation_id: &OperationId) -> AppResult<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM operation_items WHERE operation_id = ?1",
+            params![operation_id.as_str()],
+            |r| r.get(0),
+        )?;
+        Ok(u64_from_db(n))
+    }
+
+    pub fn remove_operation(&self, operation_id: &OperationId) -> AppResult<bool> {
+        self.conn.execute(
+            "DELETE FROM operation_items WHERE operation_id = ?1",
+            params![operation_id.as_str()],
+        )?;
+        let n = self.conn.execute(
+            "DELETE FROM operations WHERE operation_id = ?1",
+            params![operation_id.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark the scans an operation changed. Their results are still readable —
+    /// they are simply no longer a description of the disk.
+    pub fn mark_scans_stale(&self, scan_ids: &[ScanId], at: i64) -> AppResult<()> {
+        for scan_id in scan_ids {
+            self.conn.execute(
+                "UPDATE scans SET stale_at = ?2 WHERE scan_id = ?1",
+                params![scan_id.as_str(), at],
+            )?;
+        }
+        Ok(())
+    }
+
     // ----- settings --------------------------------------------------------
 
     /// Read a JSON-encoded, non-secret setting.
@@ -680,10 +1027,74 @@ fn reject_secret_key(key: &str) -> AppResult<()> {
     Ok(())
 }
 
+const OPERATION_SELECT: &str =
+    "SELECT operation_id, kind_json, state, collision_policy, started_at, completed_at,
+        source_summary, destination, initiated_by, total_items, processed_items, succeeded,
+        skipped, failed, total_bytes, bytes_done, scan_ids, failure_json FROM operations";
+
+fn operation_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogOperation>> {
+    let kind_json: String = r.get(1)?;
+    let state: String = r.get(2)?;
+    let collision_policy: String = r.get(3)?;
+    let scan_ids: String = r.get(16)?;
+    let failure_json: Option<String> = r.get(17)?;
+    let op = (|| -> AppResult<CatalogOperation> {
+        let decode =
+            |e: serde_json::Error| AppError::database("OPERATION_ROW_DECODE", e.to_string());
+        Ok(CatalogOperation {
+            operation_id: OperationId::new(r.get::<_, String>(0)?),
+            kind: serde_json::from_str(&kind_json).map_err(decode)?,
+            state: enum_from_text(&state)?,
+            collision_policy: enum_from_text(&collision_policy)?,
+            started_at: r.get(4)?,
+            completed_at: r.get(5)?,
+            source_summary: r.get(6)?,
+            destination: r.get(7)?,
+            initiated_by: r.get(8)?,
+            progress: OperationProgress {
+                total_items: u64_from_db(r.get(9)?),
+                processed_items: u64_from_db(r.get(10)?),
+                succeeded: u64_from_db(r.get(11)?),
+                skipped: u64_from_db(r.get(12)?),
+                failed: u64_from_db(r.get(13)?),
+                total_bytes: u64_from_db(r.get(14)?),
+                bytes_done: u64_from_db(r.get(15)?),
+            },
+            scan_ids: serde_json::from_str(&scan_ids).map_err(decode)?,
+            failure: failure_json
+                .map(|j| serde_json::from_str::<AppError>(&j))
+                .transpose()
+                .map_err(decode)?,
+        })
+    })();
+    Ok(op)
+}
+
+fn operation_item_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogOperationItem>> {
+    let outcome: String = r.get(6)?;
+    let issue: Option<String> = r.get(7)?;
+    let item = (|| -> AppResult<CatalogOperationItem> {
+        Ok(CatalogOperationItem {
+            item_id: r.get(0)?,
+            scan_id: ScanId::new(r.get::<_, String>(1)?),
+            node_id: NodeId(r.get(2)?),
+            source_path: r.get(3)?,
+            destination_path: r.get(4)?,
+            size: u64_from_db(r.get(5)?),
+            outcome: enum_from_text(&outcome)?,
+            issue: issue.as_deref().map(enum_from_text).transpose()?,
+            os_code: r.get(8)?,
+            message: r.get(9)?,
+            completed_at: r.get(10)?,
+        })
+    })();
+    Ok(item)
+}
+
 const SCAN_SELECT: &str =
     "SELECT scan_id, display_name, display_path, target_kind, profile, source, state,
         started_at, completed_at, file_count, folder_count, logical_bytes, allocated_bytes,
-        error_count, db_file, failure_json, phase, heartbeat_at, paused_ms FROM scans";
+        error_count, db_file, failure_json, phase, heartbeat_at, paused_ms, stale_at FROM scans";
 
 fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
     let target_kind: String = r.get(3)?;
@@ -717,6 +1128,7 @@ fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
             heartbeat_at: r.get(17)?,
             paused_ms: u64_from_db(r.get(18)?),
             failure,
+            stale_at: r.get(19)?,
         })
     })();
     Ok(scan)
@@ -815,6 +1227,7 @@ mod tests {
             heartbeat_at: Some(started),
             paused_ms: 0,
             failure: None,
+            stale_at: None,
         }
     }
 

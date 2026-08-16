@@ -1,0 +1,938 @@
+//! The file-operation service: preview, confirm, execute, journal, invalidate.
+//!
+//! The flow is fixed (ARCHITECTURE.md §16) and every step is separate on
+//! purpose:
+//!
+//! 1. the UI builds a typed plan from a selection;
+//! 2. [`OperationManager::preview`] resolves it against the scan databases and
+//!    answers with counts, destinations, collisions and warnings — touching
+//!    nothing;
+//! 3. the user confirms;
+//! 4. [`OperationManager::execute`] revalidates *every* item against the live
+//!    filesystem immediately before mutating it, and skips whatever moved;
+//! 5. each item and the batch are journaled;
+//! 6. the scans the operation invalidated are marked stale.
+//!
+//! One operation runs at a time. These are destructive, user-initiated actions
+//! on a shared filesystem; running two batches concurrently would make the
+//! collision and revalidation answers depend on the interleaving.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use crate::db::{AppDirs, CatalogDb, CatalogOperation, CatalogOperationItem, OperationItemResult};
+use crate::domain::{
+    CancellationToken, CollisionPolicy, ItemIssue, ItemOutcome, ObjectType, OperationId,
+    OperationKind, OperationProgress, OperationState, ScanId,
+};
+use crate::error::{AppError, AppResult};
+use crate::query::{Page, PageRequest};
+use crate::scan::time::now_ms;
+
+use super::api::{
+    OperationCapabilities, OperationEvent, OperationEventKind, OperationEventSink, OperationRecord,
+};
+use super::archive::ArchiveBuilder;
+use super::fsops::{self, FileMutator};
+use super::plan::{
+    resolve_items, OperationPlan, OperationPreview, PreviewItem, Recoverability, ResolvedItem,
+    MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
+};
+use super::quarantine;
+use super::validate::{self, Rejection};
+
+/// Destructive batches are serialised. See the module note.
+pub const MAX_ACTIVE_OPERATIONS: usize = 1;
+/// Previews the user has not acted on yet. Old ones fall off the back.
+const MAX_PREPARED: usize = 8;
+/// Minimum spacing between two progress events for one operation.
+const PROGRESS_INTERVAL_MS: u128 = 250;
+/// Items per journal write.
+const JOURNAL_BATCH: usize = 50;
+
+/// A previewed plan waiting for confirmation.
+struct Prepared {
+    operation_id: OperationId,
+    plan: OperationPlan,
+    items: Vec<ResolvedItem>,
+    preview: OperationPreview,
+}
+
+/// A running batch.
+struct Session {
+    cancel: CancellationToken,
+    progress: Mutex<OperationProgress>,
+    state: Mutex<OperationState>,
+}
+
+impl Session {
+    fn progress(&self) -> OperationProgress {
+        *self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn state(&self) -> OperationState {
+        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+pub struct OperationManager {
+    dirs: AppDirs,
+    catalog: Arc<Mutex<CatalogDb>>,
+    events: Arc<dyn OperationEventSink>,
+    mutator: Arc<dyn FileMutator>,
+    prepared: Mutex<VecDeque<Prepared>>,
+    sessions: Mutex<HashMap<OperationId, Arc<Session>>>,
+    counter: AtomicU64,
+}
+
+impl std::fmt::Debug for OperationManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationManager")
+            .field("backend", &self.mutator.name())
+            .finish()
+    }
+}
+
+impl OperationManager {
+    pub fn new(
+        dirs: AppDirs,
+        catalog: Arc<Mutex<CatalogDb>>,
+        events: Arc<dyn OperationEventSink>,
+    ) -> Self {
+        Self::with_mutator(dirs, catalog, events, super::default_mutator())
+    }
+
+    pub fn with_mutator(
+        dirs: AppDirs,
+        catalog: Arc<Mutex<CatalogDb>>,
+        events: Arc<dyn OperationEventSink>,
+        mutator: Arc<dyn FileMutator>,
+    ) -> Self {
+        Self {
+            dirs,
+            catalog,
+            events,
+            mutator,
+            prepared: Mutex::new(VecDeque::new()),
+            sessions: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    fn catalog(&self) -> MutexGuard<'_, CatalogDb> {
+        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn capabilities(&self, for_path: Option<&str>) -> OperationCapabilities {
+        OperationCapabilities {
+            recycle_bin: self.mutator.supports_recycle(),
+            backend: self.mutator.name().to_string(),
+            max_items: MAX_ITEMS_PER_OPERATION as u64,
+            suggested_quarantine_root: for_path.map(quarantine::suggested_root),
+        }
+    }
+
+    // ----- preview ---------------------------------------------------------
+
+    /// Resolve and describe a plan without touching anything.
+    pub fn preview(&self, plan: OperationPlan) -> AppResult<OperationPreview> {
+        let plan = plan.validated()?;
+        let mut items = {
+            let catalog = self.catalog();
+            resolve_items(&self.dirs, &catalog, &plan)?
+        };
+        let now = now_ms();
+        let operation_id =
+            super::plan::new_operation_id(self.counter.fetch_add(1, Ordering::SeqCst), now);
+        assign_destinations(&plan, &mut items, now)?;
+        let preview = self.describe(&operation_id, &plan, &items);
+
+        let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+        while prepared.len() >= MAX_PREPARED {
+            prepared.pop_front();
+        }
+        prepared.push_back(Prepared {
+            operation_id,
+            plan,
+            items,
+            preview: preview.clone(),
+        });
+        Ok(preview)
+    }
+
+    fn describe(
+        &self,
+        operation_id: &OperationId,
+        plan: &OperationPlan,
+        items: &[ResolvedItem],
+    ) -> OperationPreview {
+        let mut collisions = 0;
+        let mut missing = 0;
+        let mut unsupported = 0;
+        let mut directory_count = 0;
+        let mut total_bytes = 0u64;
+        let mut scan_ids: Vec<ScanId> = Vec::new();
+        for item in items {
+            total_bytes = total_bytes.saturating_add(item.size);
+            if item.object_type == ObjectType::Directory {
+                directory_count += 1;
+            }
+            match item.issue {
+                Some(ItemIssue::Collision) => collisions += 1,
+                Some(ItemIssue::Missing) => missing += 1,
+                Some(ItemIssue::Unsupported) => unsupported += 1,
+                _ => {}
+            }
+            if !scan_ids.contains(&item.scan_id) {
+                scan_ids.push(item.scan_id.clone());
+            }
+        }
+
+        let network = items
+            .iter()
+            .any(|i| quarantine::share_of(&i.display_path).is_some())
+            || plan
+                .kind
+                .destination()
+                .is_some_and(|d| quarantine::share_of(d).is_some());
+
+        let mut warnings = Vec::new();
+        if missing > 0 {
+            warnings.push(format!(
+                "{missing} selected item(s) are no longer where the scan found them"
+            ));
+        }
+        if collisions > 0 {
+            warnings.push(match plan.collision_policy {
+                CollisionPolicy::Skip => {
+                    format!(
+                        "{collisions} destination name(s) are already taken and will be left alone"
+                    )
+                }
+                CollisionPolicy::KeepBoth => {
+                    format!("{collisions} item(s) will be written under a new name")
+                }
+                CollisionPolicy::Overwrite => {
+                    format!("{collisions} existing item(s) will be replaced")
+                }
+            });
+        }
+        match &plan.kind {
+            OperationKind::Recycle if !self.mutator.supports_recycle() => warnings.push(
+                "This platform has no Recycle Bin. Quarantine and permanent delete are separate \
+                 choices."
+                    .into(),
+            ),
+            OperationKind::Recycle if network => warnings.push(
+                "Network locations have no Recycle Bin; those items will be refused rather than \
+                 deleted."
+                    .into(),
+            ),
+            OperationKind::PermanentDelete => warnings.push(
+                "Permanently deleted items cannot be restored by OmniSpace or by Windows.".into(),
+            ),
+            OperationKind::Quarantine { quarantine_root } => {
+                let off_share = items
+                    .iter()
+                    .any(|i| !quarantine::same_share(&i.display_path, quarantine_root));
+                if off_share {
+                    warnings.push(
+                        "The quarantine folder is not on the same share as every item, so those \
+                         items are copied across the network rather than moved on the server."
+                            .into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        if unsupported > 0 {
+            warnings.push(format!(
+                "{unsupported} item(s) cannot take part in this operation"
+            ));
+        }
+
+        OperationPreview {
+            operation_id: operation_id.clone(),
+            kind: plan.kind.clone(),
+            collision_policy: plan.collision_policy,
+            item_count: items.len() as u64,
+            directory_count,
+            total_bytes,
+            source_summary: summarise_sources(items),
+            destination: plan.kind.destination().map(str::to_string),
+            collisions,
+            missing,
+            unsupported,
+            recoverability: recoverability(&plan.kind, self.mutator.supports_recycle()),
+            network,
+            warnings,
+            items: items
+                .iter()
+                .take(PREVIEW_SAMPLE)
+                .map(|i| PreviewItem {
+                    scan_id: i.scan_id.clone(),
+                    node_id: i.node_id,
+                    display_path: i.display_path.clone(),
+                    destination_path: i.destination_display.clone(),
+                    size: i.size,
+                    is_directory: i.object_type == ObjectType::Directory,
+                    issue: i.issue,
+                })
+                .collect(),
+            scan_ids,
+        }
+    }
+
+    // ----- execution -------------------------------------------------------
+
+    /// Run a previewed plan. Returns as soon as the batch is registered; the
+    /// caller follows it through events or `get`.
+    pub fn execute(self: &Arc<Self>, operation_id: &OperationId) -> AppResult<OperationRecord> {
+        let prepared = {
+            let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+            let index = prepared
+                .iter()
+                .position(|p| p.operation_id == *operation_id)
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "OPERATION_NOT_PREVIEWED",
+                        "Preview the operation again before running it",
+                    )
+                })?;
+            prepared.remove(index).ok_or_else(|| {
+                AppError::internal("OPERATION_NOT_PREVIEWED", "The preview disappeared")
+            })?
+        };
+
+        {
+            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let active = sessions
+                .values()
+                .filter(|s| !s.state().is_terminal())
+                .count();
+            if active >= MAX_ACTIVE_OPERATIONS {
+                return Err(AppError::validation(
+                    "OPERATION_ALREADY_RUNNING",
+                    "Wait for the running file operation to finish",
+                ));
+            }
+        }
+
+        let started_at = now_ms();
+        let progress = OperationProgress {
+            total_items: prepared.items.len() as u64,
+            total_bytes: prepared.preview.total_bytes,
+            ..OperationProgress::default()
+        };
+        let record = CatalogOperation {
+            operation_id: prepared.operation_id.clone(),
+            kind: prepared.plan.kind.clone(),
+            state: OperationState::Running,
+            collision_policy: prepared.plan.collision_policy,
+            started_at,
+            completed_at: None,
+            source_summary: prepared.preview.source_summary.clone(),
+            destination: prepared.preview.destination.clone(),
+            initiated_by: prepared.plan.initiated_by.clone(),
+            progress,
+            scan_ids: prepared.preview.scan_ids.clone(),
+            failure: None,
+        };
+
+        {
+            let mut catalog = self.catalog();
+            catalog.insert_operation(&record)?;
+            let rows: Vec<CatalogOperationItem> = prepared
+                .items
+                .iter()
+                .map(|i| CatalogOperationItem {
+                    item_id: 0,
+                    scan_id: i.scan_id.clone(),
+                    node_id: i.node_id,
+                    source_path: i.display_path.clone(),
+                    destination_path: i.destination_display.clone(),
+                    size: i.size,
+                    outcome: ItemOutcome::Pending,
+                    issue: None,
+                    os_code: None,
+                    message: None,
+                    completed_at: None,
+                })
+                .collect();
+            catalog.insert_operation_items(&prepared.operation_id, &rows)?;
+        }
+
+        let session = Arc::new(Session {
+            cancel: CancellationToken::new(),
+            progress: Mutex::new(progress),
+            state: Mutex::new(OperationState::Running),
+        });
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(prepared.operation_id.clone(), Arc::clone(&session));
+
+        self.emit(OperationEventKind::State, &record);
+
+        let manager = Arc::clone(self);
+        let id = prepared.operation_id.clone();
+        std::thread::Builder::new()
+            .name(format!("omnispace-operation-{}", id.as_str()))
+            .spawn(move || manager.run(prepared, session))
+            .map_err(|e| {
+                AppError::internal("OPERATION_THREAD", "Could not start the operation")
+                    .with_details(e.to_string())
+            })?;
+        self.get(&id)
+    }
+
+    fn run(self: Arc<Self>, prepared: Prepared, session: Arc<Session>) {
+        let operation_id = prepared.operation_id.clone();
+        let outcome = self.run_items(&prepared, &session);
+        let progress = session.progress();
+        let state = match &outcome {
+            Ok(()) => progress.terminal_state(session.cancel.is_cancelled()),
+            Err(_) => OperationState::Failed,
+        };
+        *session.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
+
+        let failure = outcome.err();
+        let completed_at = now_ms();
+        {
+            let catalog = self.catalog();
+            let _ = catalog.update_operation_progress(
+                &operation_id,
+                state,
+                &progress,
+                Some(completed_at),
+                failure.as_ref(),
+            );
+            // Only a batch that actually changed something invalidates a scan.
+            if progress.succeeded > 0 {
+                let touched = touched_roots(&prepared);
+                let stale = stale_scan_ids(&catalog, &touched);
+                let _ = catalog.mark_scans_stale(&stale, completed_at);
+            }
+        }
+        if let Ok(record) = self.get(&operation_id) {
+            self.emit(OperationEventKind::State, &record);
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&operation_id);
+    }
+
+    /// The item loop. Returns `Err` only when the *batch* could not run;
+    /// per-item problems are results, not errors.
+    fn run_items(&self, prepared: &Prepared, session: &Arc<Session>) -> AppResult<()> {
+        let mut archive = match &prepared.plan.kind {
+            OperationKind::ArchiveZip { destination } => {
+                let path = PathBuf::from(destination);
+                Some(ArchiveBuilder::create(&path).map_err(|r| {
+                    AppError::new(
+                        crate::error::ErrorCategory::Operation,
+                        "ARCHIVE_CREATE_FAILED",
+                        r.message,
+                    )
+                    .with_path(destination.clone())
+                })?)
+            }
+            _ => None,
+        };
+
+        let mut pending: Vec<OperationItemResult> = Vec::with_capacity(JOURNAL_BATCH);
+        let mut last_event = Instant::now();
+        let mut aborted = None;
+
+        for item in &prepared.items {
+            if session.cancel.is_cancelled() {
+                break;
+            }
+            let outcome = self.run_one(&prepared.plan, item, &mut archive, &session.cancel);
+            let (result, bytes) = match outcome {
+                Ok((destination, bytes)) => (
+                    OperationItemResult {
+                        scan_id: item.scan_id.clone(),
+                        node_id: item.node_id,
+                        outcome: ItemOutcome::Succeeded,
+                        issue: None,
+                        os_code: None,
+                        message: None,
+                        destination_path: destination,
+                        completed_at: now_ms(),
+                    },
+                    bytes.max(item.size),
+                ),
+                Err(rejection) => {
+                    if rejection.issue == ItemIssue::Cancelled {
+                        aborted = Some(());
+                    }
+                    (
+                        OperationItemResult {
+                            scan_id: item.scan_id.clone(),
+                            node_id: item.node_id,
+                            outcome: outcome_for(rejection.issue),
+                            issue: Some(rejection.issue),
+                            os_code: rejection.os_code,
+                            message: Some(rejection.message),
+                            destination_path: None,
+                            completed_at: now_ms(),
+                        },
+                        0,
+                    )
+                }
+            };
+
+            {
+                let mut progress = session
+                    .progress
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                progress.processed_items += 1;
+                progress.bytes_done = progress.bytes_done.saturating_add(bytes);
+                match result.outcome {
+                    ItemOutcome::Succeeded => progress.succeeded += 1,
+                    ItemOutcome::Skipped => progress.skipped += 1,
+                    ItemOutcome::Failed => progress.failed += 1,
+                    ItemOutcome::Pending => {}
+                }
+            }
+            pending.push(result);
+
+            if pending.len() >= JOURNAL_BATCH {
+                self.flush(&prepared.operation_id, &mut pending, session);
+            }
+            if last_event.elapsed().as_millis() >= PROGRESS_INTERVAL_MS {
+                last_event = Instant::now();
+                if let Ok(record) = self.get(&prepared.operation_id) {
+                    self.emit(OperationEventKind::Progress, &record);
+                }
+            }
+            if aborted.is_some() {
+                break;
+            }
+        }
+
+        self.flush(&prepared.operation_id, &mut pending, session);
+
+        // Whatever the loop never reached is cancelled, not silently pending.
+        if session.cancel.is_cancelled() || aborted.is_some() {
+            let processed = session.progress().processed_items as usize;
+            let rest: Vec<OperationItemResult> = prepared.items
+                [processed.min(prepared.items.len())..]
+                .iter()
+                .map(|item| OperationItemResult {
+                    scan_id: item.scan_id.clone(),
+                    node_id: item.node_id,
+                    outcome: ItemOutcome::Skipped,
+                    issue: Some(ItemIssue::Cancelled),
+                    os_code: None,
+                    message: Some("Cancelled before this item was reached".into()),
+                    destination_path: None,
+                    completed_at: now_ms(),
+                })
+                .collect();
+            if !rest.is_empty() {
+                let mut catalog = self.catalog();
+                let _ = catalog.complete_operation_items(&prepared.operation_id, &rest);
+            }
+        }
+
+        match archive {
+            Some(builder) if session.cancel.is_cancelled() => builder.abandon(),
+            Some(builder) => builder.finish().map_err(|r| {
+                AppError::new(
+                    crate::error::ErrorCategory::Operation,
+                    "ARCHIVE_FINISH_FAILED",
+                    r.message,
+                )
+            })?,
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// One item: revalidate, look again, mutate. Returns the destination it
+    /// actually wrote and the bytes it moved.
+    fn run_one(
+        &self,
+        plan: &OperationPlan,
+        item: &ResolvedItem,
+        archive: &mut Option<ArchiveBuilder>,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<String>, u64), Rejection> {
+        if let Some(issue) = item.issue {
+            // Preview already found a reason; do not discover it twice.
+            if issue != ItemIssue::Collision || plan.collision_policy == CollisionPolicy::Skip {
+                return Err(Rejection {
+                    issue,
+                    os_code: None,
+                    message: preview_issue_message(issue),
+                });
+            }
+        }
+
+        // The check that matters: the object as it is now, not as it was.
+        let facts = validate::revalidate(item)?;
+
+        match &plan.kind {
+            OperationKind::ArchiveZip { .. } => {
+                let builder = archive.as_mut().ok_or_else(|| Rejection {
+                    issue: ItemIssue::FailedIo,
+                    os_code: None,
+                    message: "The archive was not created".into(),
+                })?;
+                let bytes = builder.add(item, cancel)?;
+                Ok((None, bytes))
+            }
+            OperationKind::Recycle => {
+                validate::still_matches(&item.source, &facts)?;
+                self.mutator.recycle(&item.source)?;
+                Ok((None, item.size))
+            }
+            OperationKind::PermanentDelete => {
+                validate::still_matches(&item.source, &facts)?;
+                self.mutator.delete(&item.source, cancel)?;
+                Ok((None, item.size))
+            }
+            OperationKind::Rename { .. } => {
+                let destination = item.destination.clone().ok_or_else(missing_destination)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                validate::still_matches(&item.source, &facts)?;
+                self.mutator.rename(&item.source, &destination)?;
+                Ok((Some(display_of(&destination)), item.size))
+            }
+            OperationKind::Copy { .. } => {
+                let destination = item.destination.clone().ok_or_else(missing_destination)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                let bytes = self.mutator.copy(&item.source, &destination, cancel)?;
+                Ok((Some(display_of(&destination)), bytes))
+            }
+            OperationKind::Move { .. } | OperationKind::Quarantine { .. } => {
+                let destination = item.destination.clone().ok_or_else(missing_destination)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                validate::still_matches(&item.source, &facts)?;
+                let bytes = self.mutator.move_to(&item.source, &destination, cancel)?;
+                Ok((Some(display_of(&destination)), bytes))
+            }
+        }
+    }
+
+    /// Collisions are re-checked here, not trusted from the preview: the
+    /// destination can fill up between the two.
+    fn resolve_collision(
+        &self,
+        destination: &Path,
+        policy: CollisionPolicy,
+    ) -> Result<PathBuf, Rejection> {
+        if !destination.exists() {
+            return Ok(destination.to_path_buf());
+        }
+        match policy {
+            CollisionPolicy::Skip => Err(Rejection {
+                issue: ItemIssue::Collision,
+                os_code: None,
+                message: "Something with that name is already there".into(),
+            }),
+            CollisionPolicy::KeepBoth => Ok(fsops::unique_destination(destination)),
+            CollisionPolicy::Overwrite => {
+                fsops::remove_object(destination)?;
+                Ok(destination.to_path_buf())
+            }
+        }
+    }
+
+    fn flush(
+        &self,
+        operation_id: &OperationId,
+        pending: &mut Vec<OperationItemResult>,
+        session: &Arc<Session>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let progress = session.progress();
+        let mut catalog = self.catalog();
+        let _ = catalog.complete_operation_items(operation_id, pending);
+        let _ = catalog.update_operation_progress(
+            operation_id,
+            OperationState::Running,
+            &progress,
+            None,
+            None,
+        );
+        pending.clear();
+    }
+
+    // ----- reads -----------------------------------------------------------
+
+    /// Journal row with live counters overlaid while the batch is running.
+    pub fn get(&self, operation_id: &OperationId) -> AppResult<OperationRecord> {
+        let mut record = self.catalog().get_operation(operation_id)?.ok_or_else(|| {
+            AppError::validation("OPERATION_NOT_FOUND", "No such operation")
+                .with_details(operation_id.to_string())
+        })?;
+        if let Some(session) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(operation_id)
+        {
+            record.progress = session.progress();
+            record.state = session.state();
+        }
+        Ok(record)
+    }
+
+    pub fn list(&self, limit: u32) -> AppResult<Vec<OperationRecord>> {
+        let mut rows = self.catalog().list_operations(limit.clamp(1, 500))?;
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        for row in &mut rows {
+            if let Some(session) = sessions.get(&row.operation_id) {
+                row.progress = session.progress();
+                row.state = session.state();
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn items(
+        &self,
+        operation_id: &OperationId,
+        page: PageRequest,
+    ) -> AppResult<Page<CatalogOperationItem>> {
+        let page = page.clamped();
+        let catalog = self.catalog();
+        let total = catalog.count_operation_items(operation_id)?;
+        let items = catalog.list_operation_items(
+            operation_id,
+            i64::try_from(page.offset).unwrap_or(i64::MAX),
+            page.limit,
+        )?;
+        Ok(Page {
+            items,
+            offset: page.offset,
+            total: Some(total),
+            partial: false,
+        })
+    }
+
+    pub fn cancel(&self, operation_id: &OperationId) -> AppResult<()> {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        match sessions.get(operation_id) {
+            Some(session) => {
+                session.cancel.cancel();
+                Ok(())
+            }
+            None => Err(AppError::validation(
+                "OPERATION_NOT_RUNNING",
+                "That operation is not running",
+            )),
+        }
+    }
+
+    /// Remove a finished operation from the journal. Refuses while it runs.
+    pub fn delete(&self, operation_id: &OperationId) -> AppResult<()> {
+        if self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(operation_id)
+        {
+            return Err(AppError::validation(
+                "OPERATION_RUNNING",
+                "Cancel the operation before removing its journal entry",
+            ));
+        }
+        if !self.catalog().remove_operation(operation_id)? {
+            return Err(AppError::validation(
+                "OPERATION_NOT_FOUND",
+                "No such operation",
+            ));
+        }
+        Ok(())
+    }
+
+    fn emit(&self, kind: OperationEventKind, record: &OperationRecord) {
+        self.events.emit(OperationEvent {
+            kind,
+            operation: record.clone(),
+        });
+    }
+}
+
+fn outcome_for(issue: ItemIssue) -> ItemOutcome {
+    match issue {
+        // Deliberately not touched: the object moved, the name was taken, or
+        // the user cancelled. None of these is a failure of the operation.
+        ItemIssue::Missing
+        | ItemIssue::Changed
+        | ItemIssue::Replaced
+        | ItemIssue::Collision
+        | ItemIssue::Cancelled => ItemOutcome::Skipped,
+        ItemIssue::Inaccessible | ItemIssue::Unsupported | ItemIssue::FailedIo => {
+            ItemOutcome::Failed
+        }
+    }
+}
+
+fn preview_issue_message(issue: ItemIssue) -> String {
+    match issue {
+        ItemIssue::Missing => "The item was already gone when the operation was previewed".into(),
+        ItemIssue::Collision => "Something with that name is already there".into(),
+        ItemIssue::Unsupported => "This item cannot take part in this operation".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn missing_destination() -> Rejection {
+    Rejection {
+        issue: ItemIssue::Unsupported,
+        os_code: None,
+        message: "No destination was computed for this item".into(),
+    }
+}
+
+fn display_of(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+fn recoverability(kind: &OperationKind, recycle_supported: bool) -> Recoverability {
+    match kind {
+        OperationKind::Copy { .. } | OperationKind::ArchiveZip { .. } => {
+            Recoverability::NothingRemoved
+        }
+        OperationKind::Move { .. }
+        | OperationKind::Rename { .. }
+        | OperationKind::Quarantine { .. } => Recoverability::MovedElsewhere,
+        OperationKind::Recycle if recycle_supported => Recoverability::OsRecycleBin,
+        OperationKind::Recycle | OperationKind::PermanentDelete => Recoverability::NotRecoverable,
+    }
+}
+
+fn summarise_sources(items: &[ResolvedItem]) -> String {
+    match items.split_first() {
+        None => String::new(),
+        Some((first, [])) => first.display_path.clone(),
+        Some((first, rest)) => {
+            let parent = first
+                .display_path
+                .rsplit_once(['\\', '/'])
+                .map(|(head, _)| head.to_string())
+                .unwrap_or_else(|| first.display_path.clone());
+            format!("{} item(s) under {parent}", rest.len() + 1)
+        }
+    }
+}
+
+/// Directories whose contents this operation changed: the sources it removed
+/// or renamed, and the destinations it wrote into.
+fn touched_roots(prepared: &Prepared) -> Vec<String> {
+    let mut roots: Vec<String> = Vec::new();
+    let mut push = |path: String| {
+        if !path.is_empty() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    if prepared.plan.kind.removes_originals()
+        || matches!(prepared.plan.kind, OperationKind::Rename { .. })
+    {
+        for item in &prepared.items {
+            push(item.display_path.clone());
+        }
+    }
+    if let Some(destination) = prepared.plan.kind.destination() {
+        push(destination.to_string());
+    }
+    roots
+}
+
+/// Scans whose root contains any touched path. Prefix matching is enough: a
+/// scan root is a directory and every path inside it starts with it.
+fn stale_scan_ids(catalog: &CatalogDb, touched: &[String]) -> Vec<ScanId> {
+    let Ok(scans) = catalog.list_scans() else {
+        return Vec::new();
+    };
+    scans
+        .into_iter()
+        .filter(|scan| {
+            touched.iter().any(|path| {
+                fsops::is_same_or_inside(Path::new(&scan.display_path), Path::new(path))
+            })
+        })
+        .map(|scan| scan.scan_id)
+        .collect()
+}
+
+/// Work out where every item goes, and notice up front what cannot work.
+fn assign_destinations(
+    plan: &OperationPlan,
+    items: &mut [ResolvedItem],
+    now: i64,
+) -> AppResult<()> {
+    if let Some(destination) = plan.kind.destination() {
+        let destination = Path::new(destination);
+        for item in items.iter() {
+            if item.object_type == ObjectType::Directory
+                && fsops::is_same_or_inside(&item.source, destination)
+            {
+                return Err(AppError::validation(
+                    "DESTINATION_INSIDE_SOURCE",
+                    "The destination is inside one of the selected folders",
+                )
+                .with_path(display_of(destination)));
+            }
+        }
+    }
+
+    for item in items.iter_mut() {
+        let destination = match &plan.kind {
+            OperationKind::Copy { destination } | OperationKind::Move { destination } => {
+                Some(Path::new(destination).join(&item.name))
+            }
+            OperationKind::Rename { new_name } => item
+                .source
+                .parent()
+                .map(|parent| parent.join(new_name.trim())),
+            OperationKind::Quarantine { quarantine_root } => Some(quarantine::destination_for(
+                quarantine_root,
+                &item.relative,
+                &item.name,
+                now,
+            )),
+            OperationKind::ArchiveZip { .. }
+            | OperationKind::Recycle
+            | OperationKind::PermanentDelete => None,
+        };
+
+        if let Some(destination) = destination {
+            if destination == item.source {
+                item.issue = Some(ItemIssue::Unsupported);
+            } else if destination.exists() {
+                item.issue = Some(ItemIssue::Collision);
+            }
+            item.destination_display = Some(display_of(&destination));
+            item.destination = Some(destination);
+        }
+
+        // Noticed at preview time so the confirmation can say so; still
+        // re-checked before the mutation.
+        if item.issue.is_none() && !item.source.exists() {
+            item.issue = Some(ItemIssue::Missing);
+        }
+        if matches!(
+            item.object_type,
+            ObjectType::ReparsePoint | ObjectType::Other
+        ) && !plan.kind.removes_originals()
+        {
+            // Copying or archiving a link would either duplicate a link or
+            // silently follow it; neither is what the user selected.
+            item.issue = Some(ItemIssue::Unsupported);
+        }
+    }
+    Ok(())
+}

@@ -21,14 +21,16 @@ serde_json = "1"
 thiserror = "2"
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.11.0"
+zip = { version = "7", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"
 
 [lints.rust]
 # `deny` (not `forbid`) so only src/scan/windows/win32.rs (kernel32 enumeration
-# and file metadata, ADR-005) and src/scan/windows/win32_owner.rs (advapi32
-# owner/SID lookups, ADR-006) can opt in with `#![allow(unsafe_code)]`.
+# and file metadata, ADR-005), src/scan/windows/win32_owner.rs (advapi32
+# owner/SID lookups, ADR-006) and src/operations/windows.rs (IFileOperation
+# copy/move/rename/recycle, ADR-010) can opt in with `#![allow(unsafe_code)]`.
 unsafe_code = "deny"
 
 [lints.clippy]
@@ -36,4 +38,4 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }

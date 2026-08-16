@@ -13,6 +13,8 @@ import type { NodeEntry, PageRequest } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
+import { SelectionOperations } from "@/features/operations";
+
 import {
   COLUMN_LABELS,
   DEFAULT_COLUMN_VISIBILITY,
@@ -238,12 +240,16 @@ function FilesSection({
   density,
   onActivate,
 }: FilesSectionProps) {
-  const { state, update } = useWorkspace();
+  const { scan, state, update } = useWorkspace();
   const [selection, setSelection] = useState<RowSelectionState>({});
   const selectedIds = Object.keys(selection);
   const selectedRows = useMemo(
     () => (rows ?? []).filter((r) => selection[String(r.node.nodeId)]),
     [rows, selection],
+  );
+  const selectedItems = useMemo(
+    () => selectedRows.map((r) => ({ scanId: scan.scanId, nodeId: r.node.nodeId })),
+    [selectedRows, scan.scanId],
   );
   const selectedBytes = selectedRows.reduce(
     (a, r) => a + (r.stats ? r.stats.logicalBytes : r.node.logicalSize),
@@ -261,9 +267,6 @@ function FilesSection({
             {formatCount(selectedIds.length)} selected
             {selectedRows.length > 0 && ` · ${formatBytes(selectedBytes)} logical`}
           </span>
-          <span className="text-muted-foreground">
-            Copy, move, archive and delete arrive with the file-operations phase.
-          </span>
           <Button
             variant="ghost"
             size="sm"
@@ -272,6 +275,13 @@ function FilesSection({
           >
             <X aria-hidden="true" /> Clear
           </Button>
+          <div className="basis-full" />
+          <SelectionOperations
+            items={selectedItems}
+            initiatedBy="Scan workspace selection"
+            contextPath={selectedRows[0]?.node.displayPath}
+            onCompleted={() => setSelection({})}
+          />
         </div>
       )}
       <FilesGrid
