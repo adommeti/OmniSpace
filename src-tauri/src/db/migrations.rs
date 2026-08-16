@@ -44,8 +44,8 @@ pub fn apply_migrations(conn: &mut Connection, migrations: &[Migration]) -> AppR
 }
 
 fn validate_sequence(migrations: &[Migration]) -> AppResult<()> {
-    let mut expected = 1;
-    for m in migrations {
+    for (index, m) in migrations.iter().enumerate() {
+        let expected = index as i64 + 1;
         if m.version != expected {
             return Err(AppError::internal(
                 "MIGRATION_SEQUENCE_INVALID",
@@ -55,7 +55,6 @@ fn validate_sequence(migrations: &[Migration]) -> AppResult<()> {
                 ),
             ));
         }
-        expected += 1;
     }
     Ok(())
 }
