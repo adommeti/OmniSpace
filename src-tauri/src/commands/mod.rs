@@ -4,6 +4,12 @@
 //! Command families:
 //!
 //! * `app` — application/diagnostic info (`get_app_info`).
+//! * `locations` — scan targets (`list_volumes`, `validate_location`) and the
+//!   user's saved locations (`list_saved_locations`, `save_location`,
+//!   `update_saved_location`, `remove_saved_location`). Volume enumeration is
+//!   Windows-only and returns an empty list elsewhere (ADR-005).
+//! * `settings` — non-secret application settings (`get_app_settings`,
+//!   `update_app_settings`). Secrets never pass through here.
 //! * `scans` — scan lifecycle (`list_scans`, `get_scan`, `start_scans`,
 //!   `cancel_scan`, `pause_scan`, `resume_scan`) plus `get_scan_diagnostics`;
 //!   events `scan://progress` and `scan://state`.
@@ -27,9 +33,11 @@
 
 mod app;
 pub mod duplicates;
+pub mod locations;
 pub mod operations;
 pub mod query;
 pub mod scans;
+pub mod settings;
 
 pub use app::get_app_info;
 
@@ -37,6 +45,14 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
 {
     tauri::generate_handler![
         app::get_app_info,
+        locations::list_volumes,
+        locations::validate_location,
+        locations::list_saved_locations,
+        locations::save_location,
+        locations::update_saved_location,
+        locations::remove_saved_location,
+        settings::get_app_settings,
+        settings::update_app_settings,
         scans::list_scans,
         scans::get_scan,
         scans::start_scans,
