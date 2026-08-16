@@ -289,6 +289,9 @@ impl Session {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone(),
+            // A scan that is still running cannot be stale: it is being
+            // rebuilt right now. The catalog row carries the flag afterwards.
+            stale_at: None,
         }
     }
 
@@ -577,6 +580,7 @@ impl ScanManager {
             heartbeat_at: Some(started_at),
             paused_ms: 0,
             failure: None,
+            stale_at: None,
         };
         if let Err(err) = catalog.upsert_scan(&catalog_row) {
             // Never leave an orphan database behind for a scan the catalog

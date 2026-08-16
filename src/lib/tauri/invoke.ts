@@ -42,6 +42,15 @@ export const COMMANDS = {
   getDuplicateGroups: "get_duplicate_groups",
   getDuplicateGroupFiles: "get_duplicate_group_files",
   getDuplicateFailures: "get_duplicate_failures",
+  // File operations (Phase 10)
+  getOperationCapabilities: "get_operation_capabilities",
+  previewOperation: "preview_operation",
+  executeOperation: "execute_operation",
+  cancelOperation: "cancel_operation",
+  listOperations: "list_operations",
+  getOperation: "get_operation",
+  getOperationItems: "get_operation_items",
+  deleteOperation: "delete_operation",
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",

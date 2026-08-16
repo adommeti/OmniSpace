@@ -1,0 +1,194 @@
+/**
+ * Manual file operations (PRD FR-900). Mirrors `src-tauri/src/domain/operations.rs`
+ * and `src-tauri/src/operations/{plan,api}.rs`.
+ *
+ * The AI never sees these types: nothing in the assistant surface may build,
+ * preview or execute a plan.
+ */
+import type { Page, PageRequest } from "./query";
+
+/** Discriminated union matching the Rust `OperationKind`. */
+export type OperationKind =
+  | { kind: "copy"; destination: string }
+  | { kind: "move"; destination: string }
+  | { kind: "rename"; newName: string }
+  | { kind: "archiveZip"; destination: string }
+  | { kind: "recycle" }
+  | { kind: "quarantine"; quarantineRoot: string }
+  | { kind: "permanentDelete" };
+
+export type OperationKindId = OperationKind["kind"];
+
+export type CollisionPolicy = "skip" | "keepBoth" | "overwrite";
+
+export type OperationState =
+  "ready" | "running" | "completed" | "completedWithErrors" | "cancelled" | "failed";
+
+export type ItemOutcome = "pending" | "succeeded" | "skipped" | "failed";
+
+export type ItemIssue =
+  | "missing"
+  | "changed"
+  | "replaced"
+  | "inaccessible"
+  | "collision"
+  | "unsupported"
+  | "failedIo"
+  | "cancelled";
+
+/** How much of an operation can be undone, and by whom. */
+export type Recoverability =
+  "nothingRemoved" | "osRecycleBin" | "movedElsewhere" | "notRecoverable";
+
+export const ACTIVE_OPERATION_STATES = [
+  "ready",
+  "running",
+] as const satisfies readonly OperationState[];
+
+export function isActiveOperation(state: OperationState): boolean {
+  return (ACTIVE_OPERATION_STATES as readonly OperationState[]).includes(state);
+}
+
+/**
+ * Operations that remove the object from where the user left it. The UI uses
+ * this to decide how much confirmation an action needs — never to decide on
+ * the user's behalf.
+ */
+export function removesOriginals(kind: OperationKindId): boolean {
+  return (
+    kind === "move" || kind === "recycle" || kind === "quarantine" || kind === "permanentDelete"
+  );
+}
+
+export interface OperationItemRef {
+  scanId: string;
+  nodeId: number;
+}
+
+export interface OperationPlan {
+  kind: OperationKind;
+  items: OperationItemRef[];
+  collisionPolicy: CollisionPolicy;
+  /** Which UI affordance started this; recorded in the journal. */
+  initiatedBy: string;
+}
+
+export interface PreviewItem {
+  scanId: string;
+  nodeId: number;
+  displayPath: string;
+  destinationPath?: string | null;
+  size: number;
+  isDirectory: boolean;
+  issue?: ItemIssue;
+}
+
+/** Everything the confirmation UI needs, without shipping the whole batch. */
+export interface OperationPreview {
+  operationId: string;
+  kind: OperationKind;
+  collisionPolicy: CollisionPolicy;
+  itemCount: number;
+  directoryCount: number;
+  totalBytes: number;
+  sourceSummary: string;
+  destination?: string | null;
+  collisions: number;
+  missing: number;
+  unsupported: number;
+  recoverability: Recoverability;
+  network: boolean;
+  warnings: string[];
+  /** A bounded sample, not the batch. */
+  items: PreviewItem[];
+  scanIds: string[];
+}
+
+export interface OperationProgress {
+  totalItems: number;
+  processedItems: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  totalBytes: number;
+  bytesDone: number;
+}
+
+/** A journal row (PRD FR-906), with live counters while the batch runs. */
+export interface OperationRecord extends OperationProgress {
+  operationId: string;
+  kind: OperationKind;
+  state: OperationState;
+  collisionPolicy: CollisionPolicy;
+  startedAt: number;
+  completedAt?: number | null;
+  sourceSummary: string;
+  destination?: string | null;
+  initiatedBy: string;
+  scanIds: string[];
+  failure?: { code: string; message: string } | null;
+}
+
+export interface OperationItemRecord {
+  itemId: number;
+  scanId: string;
+  nodeId: number;
+  sourcePath: string;
+  destinationPath?: string | null;
+  size: number;
+  outcome: ItemOutcome;
+  issue?: ItemIssue;
+  osCode?: number;
+  message?: string;
+  completedAt?: number | null;
+}
+
+/** What this build can do, so the UI hides what it cannot offer. */
+export interface OperationCapabilities {
+  recycleBin: boolean;
+  backend: string;
+  maxItems: number;
+  suggestedQuarantineRoot?: string;
+}
+
+export type OperationEventKind = "progress" | "state";
+
+export interface OperationEvent {
+  kind: OperationEventKind;
+  operation: OperationRecord;
+}
+
+export type OperationItemPage = Page<OperationItemRecord>;
+export type { Page, PageRequest };
+
+export const DEFAULT_COLLISION_POLICY: CollisionPolicy = "skip";
+
+/**
+ * Labels used wherever an operation is named. Kept in one place so a menu, a
+ * confirmation and a journal row never disagree about what an action is called.
+ */
+export const OPERATION_LABELS = {
+  copy: "Copy",
+  move: "Move",
+  rename: "Rename",
+  archiveZip: "Archive to ZIP",
+  recycle: "Recycle Bin",
+  quarantine: "Quarantine",
+  permanentDelete: "Permanent delete",
+} as const satisfies Record<OperationKindId, string>;
+
+/**
+ * Visual weight, per UX_SPEC §12. Quarantine and Recycle must never be styled
+ * like a permanent delete.
+ */
+export const OPERATION_TONE = {
+  copy: "neutral",
+  move: "caution",
+  rename: "caution",
+  archiveZip: "neutral",
+  recycle: "warning",
+  quarantine: "warning",
+  permanentDelete: "destructive",
+} as const satisfies Record<OperationKindId, "neutral" | "caution" | "warning" | "destructive">;
+
+export type OperationTone = (typeof OPERATION_TONE)[OperationKindId];

@@ -997,6 +997,7 @@ fn running_row(scan_id: &ScanId, started_at: i64, state: ScanState) -> CatalogSc
         heartbeat_at: Some(started_at),
         paused_ms: 0,
         failure: None,
+        stale_at: None,
     }
 }
 

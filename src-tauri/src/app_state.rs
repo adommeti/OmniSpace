@@ -17,6 +17,7 @@ use crate::duplicates::{
     DUPLICATE_RESOURCES_SETTING_KEY,
 };
 use crate::error::AppResult;
+use crate::operations::{NoopOperationEvents, OperationEventSink, OperationManager};
 use crate::query::SqliteQueryService;
 #[cfg(not(windows))]
 use crate::scan::MockScannerFactory;
@@ -48,12 +49,20 @@ pub struct AppState {
     /// Staged duplicate detection. Reads file contents, so it exists but does
     /// nothing until the user explicitly starts a run.
     pub duplicates: Arc<DuplicateManager>,
+    /// Manual file operations. The only component in the process that mutates
+    /// the user's filesystem, and only from a previewed, confirmed plan.
+    pub operations: Arc<OperationManager>,
 }
 
 impl AppState {
     /// Headless state (events discarded). Used by tests and tools.
     pub fn new(root: PathBuf) -> AppResult<Self> {
-        Self::with_events(root, Arc::new(NoopEvents), Arc::new(NoopDuplicateEvents))
+        Self::with_events(
+            root,
+            Arc::new(NoopEvents),
+            Arc::new(NoopDuplicateEvents),
+            Arc::new(NoopOperationEvents),
+        )
     }
 
     /// Ensure the storage layout under `root` exists, open the catalog, load
@@ -62,6 +71,7 @@ impl AppState {
         root: PathBuf,
         events: Arc<dyn ScanEventSink>,
         duplicate_events: Arc<dyn DuplicateEventSink>,
+        operation_events: Arc<dyn OperationEventSink>,
     ) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
@@ -90,6 +100,11 @@ impl AppState {
             Arc::clone(&catalog),
             duplicate_events,
         ));
+        let operations = Arc::new(OperationManager::new(
+            dirs.clone(),
+            Arc::clone(&catalog),
+            operation_events,
+        ));
         Ok(Self {
             dirs,
             query,
@@ -97,6 +112,7 @@ impl AppState {
             scans,
             scanners: default_scanner_factory(),
             duplicates,
+            operations,
         })
     }
 

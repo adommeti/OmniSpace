@@ -93,11 +93,40 @@ export {
   DEFAULT_DUPLICATE_CONFIG,
   isActiveDuplicateRun,
 } from "./dto/duplicates";
+export type {
+  CollisionPolicy,
+  ItemIssue,
+  ItemOutcome,
+  OperationCapabilities,
+  OperationEvent,
+  OperationEventKind,
+  OperationItemRecord,
+  OperationItemRef,
+  OperationKind,
+  OperationKindId,
+  OperationPlan,
+  OperationPreview,
+  OperationProgress,
+  OperationRecord,
+  OperationState,
+  OperationTone,
+  PreviewItem,
+  Recoverability,
+} from "./dto/operations";
+export {
+  ACTIVE_OPERATION_STATES,
+  DEFAULT_COLLISION_POLICY,
+  OPERATION_LABELS,
+  OPERATION_TONE,
+  isActiveOperation,
+  removesOriginals,
+} from "./dto/operations";
 export type { AppSettings, PerformanceSettings, ScanDefaultSettings } from "./dto/settings";
 export { DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "./dto/settings";
 export { getAppInfo } from "./commands/app";
 export * as duplicateCommands from "./commands/duplicates";
 export * as locationCommands from "./commands/locations";
+export * as operationCommands from "./commands/operations";
 export * as queryCommands from "./commands/query";
 export * as scanCommands from "./commands/scans";
 export * as settingsCommands from "./commands/settings";

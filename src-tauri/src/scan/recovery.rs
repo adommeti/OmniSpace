@@ -175,6 +175,9 @@ pub fn recover_incomplete_scans(
             heartbeat_at: meta.completed_at,
             paused_ms: 0,
             failure: interrupted.then(interrupted_error),
+            // Recovery rebuilds the row from the database it found; whether a
+            // file operation invalidated it is preserved below.
+            stale_at: None,
         };
         row.apply_metadata(&meta, allocated_available(&meta));
         row.state = if interrupted {

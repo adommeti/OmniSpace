@@ -93,6 +93,12 @@ export interface ScanSummary {
   pauseRequested?: boolean;
   /** Set when `state === "failed"`. */
   failure?: AppError;
+  /**
+   * ISO-8601 UTC. Set when a file operation changed something this scan
+   * indexed: the results are still readable, they are just no longer a
+   * description of the disk (PRD FR-906).
+   */
+  staleAt?: string;
 }
 
 /** One target in a `start_scans` request. */

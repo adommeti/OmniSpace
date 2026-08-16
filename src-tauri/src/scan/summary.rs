@@ -41,6 +41,11 @@ pub struct ScanSummary {
     pub pause_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
+    /// Set when a file operation changed something this scan indexed: the
+    /// results are still readable, they are just no longer current
+    /// (PRD FR-906). ISO-8601 UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -68,6 +73,7 @@ impl ScanSummary {
             estimated_objects: None,
             pause_requested: false,
             failure: row.failure,
+            stale_at: row.stale_at.map(iso8601_utc),
         }
     }
 }
@@ -130,6 +136,7 @@ mod tests {
             estimated_objects: Some(10),
             pause_requested: false,
             failure: None,
+            stale_at: None,
         };
         let json = serde_json::to_value(&ScanEvent {
             kind: ScanEventKind::State,

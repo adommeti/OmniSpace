@@ -1022,6 +1022,45 @@ export class MockQueryEngine {
       }));
   }
 
+  /**
+   * Records for a set of node ids, in the order they were asked for. Used by
+   * the mock operations engine to resolve a selection the same way the Rust
+   * service resolves one against the scan database.
+   */
+  nodesByIds(
+    scanId: string,
+    nodeIds: number[],
+  ): {
+    nodeId: number;
+    displayPath: string;
+    name: string;
+    size: number;
+    isDirectory: boolean;
+    relative: string;
+  }[] {
+    const { summary, tree } = this.open(scanId);
+    const byId = new Map(tree.nodes.map((n) => [n.record.nodeId, n]));
+    const root = summary.displayPath.replace(/[\\/]+$/, "");
+    return nodeIds.flatMap((id) => {
+      const node = byId.get(id);
+      if (!node) return [];
+      const displayPath = node.record.displayPath;
+      const relative = displayPath.startsWith(root)
+        ? displayPath.slice(root.length).replace(/^[\\/]+/, "")
+        : node.record.name;
+      return [
+        {
+          nodeId: id,
+          displayPath,
+          name: node.record.name,
+          size: node.record.logicalSize,
+          isDirectory: !isFile(node),
+          relative,
+        },
+      ];
+    });
+  }
+
   scanErrors(scanId: string, page: PageRequest): Page<ScanErrorEntry> {
     const { tree, ready } = this.open(scanId);
     const p = clampPage(page);

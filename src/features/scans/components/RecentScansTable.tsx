@@ -1,4 +1,4 @@
-import { ScanSourceBadge, ScanStateBadge } from "@/components/status-badge";
+import { ScanSourceBadge, ScanStateBadge, StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { formatBytes } from "@/lib/formatting/bytes";
 import { formatRelative } from "@/lib/formatting/date";
@@ -60,6 +60,7 @@ export function RecentScansTable({ scans, now, onOpen }: RecentScansTableProps) 
               <td>
                 <div className="flex flex-wrap items-center gap-1">
                   <ScanStateBadge state={scan.state} />
+                  {scan.staleAt && <StatusBadge tone="warning">Out of date</StatusBadge>}
                   <ScanSourceBadge source={scan.source} />
                 </div>
               </td>

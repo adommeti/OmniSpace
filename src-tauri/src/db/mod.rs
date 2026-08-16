@@ -9,8 +9,8 @@ pub mod scan_db;
 pub mod writer;
 
 pub use catalog::{
-    CatalogDb, CatalogDuplicateRun, CatalogScan, SavedLocationRow, ScanLifecycle,
-    CATALOG_MIGRATIONS,
+    CatalogDb, CatalogDuplicateRun, CatalogOperation, CatalogOperationItem, CatalogScan,
+    OperationItemResult, SavedLocationRow, ScanLifecycle, CATALOG_MIGRATIONS,
 };
 pub use migrations::{apply_migrations, current_version, Migration};
 pub use paths::AppDirs;

@@ -1,54 +1,88 @@
-//! Manual file operations (ARCHITECTURE.md §16). Never reachable from the AI
-//! module. Interface only in Phase 00.
+//! Manual file operations (ARCHITECTURE.md §16, PRD FR-900).
+//!
+//! Never reachable from the AI module: `ai` does not receive this service and
+//! no tool in it names one of these types (SECURITY_AND_PRIVACY.md §4).
 //!
 //! Flow: selection -> preview -> validation -> confirmation -> execute ->
-//! journal -> mark scan stale. Permanent delete is never a fallback for a
-//! failed Recycle/Quarantine.
+//! journal -> mark scan stale. Permanent delete is a separate, explicit choice
+//! and is never a fallback for a failed recycle or quarantine.
+//!
+//! Layout:
+//!
+//! * `plan`       — typed plans, item resolution, preview (all platforms);
+//! * `validate`   — revalidation immediately before mutation (all platforms);
+//! * `identity`   — stable file identity where the platform has one;
+//! * `fsops`      — the `FileMutator` seam and the `std::fs` backend;
+//! * `archive`    — ZIP creation;
+//! * `quarantine` — the SMB quarantine layout;
+//! * `windows`    — `IFileOperation` backend, Windows only;
+//! * `service`    — the manager that ties them together;
+//! * `api`        — DTOs and the event seam.
 
-use serde::{Deserialize, Serialize};
+pub mod api;
+pub mod archive;
+pub mod fsops;
+pub mod identity;
+pub mod plan;
+pub mod quarantine;
+pub mod service;
+pub mod validate;
+#[cfg(windows)]
+pub mod windows;
 
-use crate::domain::{NodeId, OperationId, ScanId};
-use crate::error::AppResult;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum OperationKind {
-    Copy {
-        destination: String,
-    },
-    Move {
-        destination: String,
-    },
-    Rename {
-        new_name: String,
-    },
-    /// Create a ZIP; never removes originals.
-    ArchiveZip {
-        destination: String,
-    },
-    Recycle,
-    Quarantine {
-        quarantine_root: String,
-    },
-    PermanentDelete,
+pub use api::{
+    CollectingOperationEvents, NoopOperationEvents, OperationCapabilities, OperationEvent,
+    OperationEventKind, OperationEventSink, OperationItemRecord, OperationRecord,
+    PreviewOperationRequest,
+};
+pub use fsops::{FileMutator, StdMutator};
+pub use plan::{
+    OperationItemRef, OperationPlan, OperationPreview, PreviewItem, Recoverability,
+    MAX_ITEMS_PER_OPERATION,
+};
+pub use service::{OperationManager, MAX_ACTIVE_OPERATIONS};
+
+/// The Windows Shell backend where it exists, `std::fs` everywhere else.
+///
+/// `IFileOperation` is what gives copy/move/rename their Explorer semantics
+/// and is the only public way to reach the Recycle Bin; off Windows there is
+/// nothing to reach, so recycle is refused rather than emulated.
+pub fn default_mutator() -> Arc<dyn FileMutator> {
+    #[cfg(windows)]
+    {
+        Arc::new(windows::ShellMutator)
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(StdMutator)
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OperationItem {
-    pub scan_id: ScanId,
-    pub node_id: NodeId,
-}
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use crate::db::CatalogOperation;
+    use crate::domain::{
+        CollisionPolicy, OperationId, OperationKind, OperationProgress, OperationState,
+    };
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OperationPlan {
-    pub kind: OperationKind,
-    pub items: Vec<OperationItem>,
-}
-
-/// Executes previewed, confirmed plans. Revalidates every target before mutation.
-pub trait FileOperationService: Send + Sync {
-    fn preview(&self, plan: &OperationPlan) -> AppResult<OperationId>;
-    fn execute(&self, operation_id: &OperationId) -> AppResult<()>;
+    /// A journal row with no interesting content, for tests that only care
+    /// about the shape around it.
+    pub fn sample_record() -> CatalogOperation {
+        CatalogOperation {
+            operation_id: OperationId::new("op-1"),
+            kind: OperationKind::Recycle,
+            state: OperationState::Ready,
+            collision_policy: CollisionPolicy::Skip,
+            started_at: 0,
+            completed_at: None,
+            source_summary: String::new(),
+            destination: None,
+            initiated_by: "test".into(),
+            progress: OperationProgress::default(),
+            scan_ids: Vec::new(),
+            failure: None,
+        }
+    }
 }
