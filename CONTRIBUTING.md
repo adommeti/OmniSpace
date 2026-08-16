@@ -1,0 +1,145 @@
+# Contributing to OmniSpace AI
+
+OmniSpace AI is an open-source Windows storage analysis application for power
+users and infrastructure administrators. Product and engineering specs live
+in `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`, `SECURITY_AND_PRIVACY.md` and
+`TEST_STRATEGY.md`; architecture decisions are recorded in `docs/adr/`. Read
+the relevant spec and ADRs before changing behaviour they cover.
+
+## Toolchain
+
+The Rust compiler version is pinned in `/rust-toolchain.toml`. Install it
+through rustup, not a Homebrew or distro `cargo`.
+
+The reason is precedence, not preference. `rust-toolchain.toml` is a rustup
+feature: rustup installs proxy binaries for `cargo`/`rustc` that read the file
+and resolve the pinned version on every invocation. A Homebrew or distro
+`cargo` is a single fixed binary with no such logic — it ignores the pin
+completely and keeps compiling with whatever version it shipped with,
+silently. That gap is what caused issue #5: a locally-clean `cargo clippy`
+on an unpinned, non-rustup compiler passed here and then failed CI on a lint
+the older clippy did not have, costing a full review cycle.
+
+Install rustup:
+
+```sh
+# uninstall a Homebrew `rust` formula first if you have one — the two conflict
+brew uninstall rust
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+rustup then reads `rust-toolchain.toml` and installs the pinned version on
+its own; no separate `rustup install` step is needed.
+
+To upgrade the pin: bump `channel` in `rust-toolchain.toml`, run `pnpm check`,
+and land whatever clippy fixes the new release requires in the same commit.
+Do not bump the pin and defer the resulting lint fixes to a later commit.
+
+If your local `rustc --version` disagrees with the pin, something is
+overriding rustup's resolution. In override precedence, highest first:
+a `cargo +toolchain` shorthand, then `RUSTUP_TOOLCHAIN`, then a directory
+override set by `rustup override`, then `rust-toolchain.toml`, then the
+default toolchain. Diagnose with:
+
+```sh
+rustup show
+rustup override list
+```
+
+## Running checks
+
+```sh
+pnpm lint               # eslint
+pnpm typecheck          # tsc -b --noEmit
+pnpm test               # vitest
+pnpm format:check       # prettier --check
+
+pnpm rust:toolchain     # verify local rustc matches rust-toolchain.toml
+pnpm rust:fmt           # cargo fmt --check
+pnpm rust:clippy        # cargo clippy -D warnings
+pnpm rust:test          # cargo test
+
+pnpm check              # all of the above
+```
+
+`pnpm check` runs `pnpm rust:toolchain` before any cargo command, and fails
+outright if rustup is missing or the active `rustc` is not the pinned
+version — it will not silently fall back to whatever compiler happens to be
+on PATH. The escape hatch is `OMNISPACE_SKIP_TOOLCHAIN_CHECK=1`; use it only
+when you understand that the Rust results that follow are no longer evidence
+about what CI will do.
+
+A passing `pnpm check` is meaningful for everything except Windows-gated
+code. No check it runs compiles a single `#[cfg(windows)]` line. See
+"Windows-specific code" below.
+
+## What CI verifies
+
+CI runs four jobs, defined in `.github/workflows/ci.yml`:
+
+- **Frontend** — lint, typecheck, format check, vitest, frontend build.
+- **Rust (ubuntu-latest)** and **Rust (macos-latest)** — the same matrix job
+  on two OSes: toolchain pin verification, `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+- **Windows build** — the authoritative job for anything Windows-specific.
+  It resolves and verifies the pinned toolchain the same way the Rust job
+  does, then runs `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  the Windows scanner integration suite, and a full Tauri build without a
+  bundle.
+
+Neither the Frontend job nor either Rust matrix run compiles Windows-only
+code, so a fully green `pnpm check` on macOS or Linux says nothing about it.
+Do not describe Windows behaviour as verified until the Windows job has
+passed; label anything still awaiting it.
+
+One CI-only variable worth knowing: the Windows runner executes every test
+binary at once, and a single scan has taken past a minute there. Timing-
+sensitive tests carry generous deadlines for this reason (issue #6).
+
+## Windows-specific code
+
+The Windows-only surface is roughly 1,099 lines, concentrated in:
+
+- `src-tauri/src/scan/windows/win32.rs`
+- `src-tauri/src/scan/windows/win32_owner.rs`
+- `src-tauri/src/operations/windows.rs`
+- `src-tauri/src/locations/volumes/win32_volumes.rs`
+
+plus the Windows arms of roughly a dozen mixed-platform files.
+
+None of it type-checks on macOS or Linux, so mistakes there are invisible
+until the Windows job runs. Two have already shipped this way:
+`src-tauri/tests/windows_scanner.rs` drifted out of sync with
+`ScanResourceConfig` and did not compile — three of its assertions were also
+wrong, having never run — and `win32_volumes.rs` once sat one directory above
+where its `mod` declaration resolved, producing `error[E0583]` on Windows
+only while macOS stayed green.
+
+When you add or move a `#[cfg(windows)]` module, its file must resolve to
+`<parent_dir>/<parent_mod>/<name>.rs` — check this by hand; nothing local
+will catch a mismatch.
+
+Cross-compiling to type-check Windows code from a unix host was evaluated
+and rejected: `tauri-build` compiles the Windows icon resource whenever the
+target is Windows and hard-aborts without `llvm-rc` plus an MSVC-target C
+compiler, and `rusqlite`'s bundled SQLite has the same requirement. The
+reasoning is recorded in
+`docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
+
+## Tests
+
+Every meaningful change includes tests. Do not delete tests to make a build
+pass, and do not broadly disable lint or type rules to get past a failure —
+fix the underlying issue.
+
+## Commits and PRs
+
+Commit subjects follow conventional-commit style (`feat:`, `fix:`,
+`refactor:`, `perf:`, `test:`, `docs:`, `chore:`, `style:`), under 72
+characters, describing why the change was made rather than restating what
+changed.
+
+The repository owner is the sole author of every commit. Do not add a
+co-author, `Generated-by`, `Signed-off-by`, or any other AI/assistant
+attribution trailer or tag to a commit message, PR body, tag, or release
+note — ever.

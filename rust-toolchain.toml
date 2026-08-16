@@ -1,0 +1,19 @@
+# The Rust toolchain this repository is built and linted with.
+#
+# Pinned so that a local `cargo clippy` and CI's `cargo clippy` are the same
+# program. They were not: CI runs whatever `stable` resolves to that week, and
+# a dev machine here had an older compiler whose clippy lacked lints the newer
+# one enforces, so locally-clean code failed CI (issue #5). Pinning also turns
+# a toolchain upgrade into a deliberate, reviewable commit instead of something
+# that lands on an unrelated pull request.
+#
+# Only rustup reads this file. A Homebrew or distro `cargo` has no override
+# logic and silently ignores it, which recreates the exact drift the pin is
+# meant to remove -- `pnpm rust:toolchain` exists to make that case loud.
+#
+# To upgrade: bump `channel`, run `pnpm check`, and land whatever new clippy
+# lints the release brings in the same commit as the bump.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

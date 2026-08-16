@@ -174,13 +174,25 @@ Before declaring a phase complete, run applicable:
 - `pnpm typecheck`
 - `pnpm test`
 - frontend build
+- `pnpm rust:toolchain`
 - `cargo fmt --check`
 - `cargo clippy`
 - `cargo test`
 
 Use actual repository scripts if names differ.
 
+The Rust toolchain is pinned in `rust-toolchain.toml`. Only rustup reads that
+file; a Homebrew or distro `cargo` ignores it and compiles with a different
+clippy, which is how locally-clean code has already failed CI. Run Rust checks
+through the pinned toolchain or say plainly that you did not.
+
 Do not fake Windows validation on macOS. Clearly label items that still require Windows CI.
+
+No macOS or Linux job compiles `#[cfg(windows)]` code at all, so a green local
+run is not evidence about it — not about whether it behaves correctly, and not
+even about whether it compiles. The Windows CI job is the only gate. Do not
+report Windows-gated work as complete or verified until that job has passed.
+See `docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
 
 ## Workflow behavior
 
