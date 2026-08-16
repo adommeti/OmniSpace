@@ -185,6 +185,9 @@ fn wait_for_terminal(
 /// file that changes after the scan, an unreadable candidate, and one copy in
 /// a second root.
 struct Fixture {
+    /// Declared first so the exclusive handle is released before the temp
+    /// directory tries to delete the file it points at.
+    _lock: Option<fs::File>,
     _tmp: tempfile::TempDir,
     state: AppState,
     scan_a: ScanId,
@@ -231,13 +234,30 @@ fn fixture() -> Fixture {
     // Now break the two candidates, after indexing.
     std::thread::sleep(Duration::from_millis(1100)); // distinct mtime second
     fs::write(&changing, vec![b'x'; 2048]).expect("rewrite changing file");
+    // Making a file unreadable is platform-specific. `chmod 000` denies
+    // permission on Unix; on Windows it only sets the read-only attribute and
+    // the file stays readable, so hold a deny-all handle instead and let the
+    // engine meet a sharing violation.
     #[cfg(unix)]
-    {
+    let lock = {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("chmod");
-    }
+        None
+    };
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        Some(
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .expect("exclusive handle"),
+        )
+    };
 
     Fixture {
+        _lock: lock,
         _tmp: tmp,
         state,
         scan_a,
@@ -326,15 +346,24 @@ fn only_true_matches_reach_confirmed_groups() {
     assert_eq!(changed.len(), 1, "the rewritten file is reported");
     assert!(changed[0].display_path.ends_with("changing.bin"));
 
-    // chmod is a no-op for root; only assert when the fixture actually locked.
+    // `chmod` is a no-op for root, so only assert when the fixture really did
+    // make the file unreadable. The kind depends on how the platform refuses:
+    // `EACCES` is a permission failure, a Windows sharing violation is not.
     if fs::File::open(&fx.locked).is_err() {
         let denied: Vec<_> = failures
             .items
             .iter()
-            .filter(|f| f.kind == DuplicateFailureKind::Inaccessible)
+            .filter(|f| f.display_path.ends_with("locked-a.bin"))
             .collect();
         assert_eq!(denied.len(), 1, "the unreadable candidate is reported");
-        assert!(denied[0].display_path.ends_with("locked-a.bin"));
+        assert!(
+            matches!(
+                denied[0].kind,
+                DuplicateFailureKind::Inaccessible | DuplicateFailureKind::ReadError
+            ),
+            "unexpected failure kind {:?}",
+            denied[0].kind
+        );
         assert!(denied[0].os_code.is_some(), "the OS code is preserved");
     }
 
