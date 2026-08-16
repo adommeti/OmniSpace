@@ -4,6 +4,7 @@
 //! <root>/
 //!   catalog.db
 //!   scans/{scan-id}.db
+//!   duplicates/{run-id}.db
 //!   imports/
 //!   cache/
 //!   logs/
@@ -11,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::domain::ScanId;
+use crate::domain::{DuplicateRunId, ScanId};
 use crate::error::{AppError, AppResult};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,10 @@ impl AppDirs {
         self.root.join("scans")
     }
 
+    pub fn duplicates_dir(&self) -> PathBuf {
+        self.root.join("duplicates")
+    }
+
     pub fn imports_dir(&self) -> PathBuf {
         self.root.join("imports")
     }
@@ -57,11 +62,20 @@ impl AppDirs {
         Ok(self.scans_dir().join(format!("{}.db", scan_id.as_str())))
     }
 
+    /// Path of the database for `run_id`, validated the same way as a scan id.
+    pub fn duplicate_run_db(&self, run_id: &DuplicateRunId) -> AppResult<PathBuf> {
+        validate_duplicate_run_id(run_id)?;
+        Ok(self
+            .duplicates_dir()
+            .join(format!("{}.db", run_id.as_str())))
+    }
+
     /// Create the directory tree if missing.
     pub fn ensure(&self) -> AppResult<()> {
         for dir in [
             self.root.clone(),
             self.scans_dir(),
+            self.duplicates_dir(),
             self.imports_dir(),
             self.cache_dir(),
             self.logs_dir(),
@@ -75,12 +89,7 @@ impl AppDirs {
 
 /// Scan ids are opaque tokens: ASCII alphanumerics and `-`/`_`, 1..=64 chars.
 pub fn validate_scan_id(scan_id: &ScanId) -> AppResult<()> {
-    let s = scan_id.as_str();
-    let ok = !s.is_empty()
-        && s.len() <= 64
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if ok {
+    if is_opaque_id(scan_id.as_str()) {
         Ok(())
     } else {
         Err(AppError::validation(
@@ -88,6 +97,26 @@ pub fn validate_scan_id(scan_id: &ScanId) -> AppResult<()> {
             "Scan id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
         ))
     }
+}
+
+/// Duplicate-run ids follow the same rule so a run id sourced from an imported
+/// package can never escape `duplicates/`.
+pub fn validate_duplicate_run_id(run_id: &DuplicateRunId) -> AppResult<()> {
+    if is_opaque_id(run_id.as_str()) {
+        Ok(())
+    } else {
+        Err(AppError::validation(
+            "INVALID_DUPLICATE_RUN_ID",
+            "Run id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
+        ))
+    }
+}
+
+fn is_opaque_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 #[cfg(test)]
@@ -102,9 +131,21 @@ mod tests {
         let db = dirs.scan_db(&ScanId::new("scan-01_A")).unwrap();
         assert!(db.ends_with("scans/scan-01_A.db"));
 
+        let run = dirs
+            .duplicate_run_db(&DuplicateRunId::new("dup-1_A"))
+            .unwrap();
+        assert!(run.ends_with("duplicates/dup-1_A.db"));
+
         for bad in ["", "../x", "a/b", "a\\b", "with space", &"x".repeat(65)] {
             let err = dirs.scan_db(&ScanId::new(bad)).unwrap_err();
             assert_eq!(err.code, "INVALID_SCAN_ID", "{bad:?} should be rejected");
+            let err = dirs
+                .duplicate_run_db(&DuplicateRunId::new(bad))
+                .unwrap_err();
+            assert_eq!(
+                err.code, "INVALID_DUPLICATE_RUN_ID",
+                "{bad:?} should be rejected"
+            );
         }
     }
 
@@ -117,5 +158,6 @@ mod tests {
         assert!(dirs.imports_dir().is_dir());
         assert!(dirs.cache_dir().is_dir());
         assert!(dirs.logs_dir().is_dir());
+        assert!(dirs.duplicates_dir().is_dir());
     }
 }

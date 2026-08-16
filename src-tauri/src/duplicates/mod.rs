@@ -1,46 +1,31 @@
-//! Duplicate detection (ARCHITECTURE.md §15). Reads file contents locally and
-//! only after the user explicitly starts a run. Interface only in Phase 00.
+//! Duplicate detection (PRD FR-800, ARCHITECTURE.md §15).
+//!
+//! Staged and explicit: nothing here runs during a normal scan, and file
+//! contents are read only on this machine, only after the user starts a run
+//! (SECURITY_AND_PRIVACY.md). The engine reports evidence — confirmed groups,
+//! recoverable bytes, and every candidate it could not read — and never
+//! nominates a member for removal.
+//!
+//! * [`candidates`] — stage A, size grouping over the scan databases;
+//! * [`hash`] — stages B–D, the only code here that opens files;
+//! * [`store`] — the per-run results database;
+//! * [`engine`] — run lifecycle, worker pool, progress and cancellation.
 
-use serde::{Deserialize, Serialize};
+pub mod api;
+pub mod candidates;
+pub mod config;
+pub mod engine;
+pub mod hash;
+pub mod store;
 
-use crate::domain::{CancellationToken, DuplicateRunId, NodeId, ScanId};
-use crate::error::AppResult;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DuplicateScope {
-    pub scan_id: ScanId,
-    pub node_id: Option<NodeId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DuplicateRunConfig {
-    pub scopes: Vec<DuplicateScope>,
-    /// Files smaller than this are ignored as candidates.
-    pub min_size_bytes: u64,
-    /// Phase D byte-for-byte verification.
-    pub verify_bytes: bool,
-    /// Concurrency for hashing; defaults low for network targets.
-    pub hash_concurrency: usize,
-}
-
-impl Default for DuplicateRunConfig {
-    fn default() -> Self {
-        Self {
-            scopes: Vec::new(),
-            min_size_bytes: 1,
-            verify_bytes: false,
-            hash_concurrency: 2,
-        }
-    }
-}
-
-/// Staged engine: size candidates → fingerprint → full hash → optional verify.
-pub trait DuplicateEngine: Send + Sync {
-    fn start(
-        &self,
-        config: DuplicateRunConfig,
-        cancellation: CancellationToken,
-    ) -> AppResult<DuplicateRunId>;
-}
+pub use api::{
+    CollectingDuplicateEvents, DuplicateEvent, DuplicateEventKind, DuplicateEventSink,
+    DuplicateFailureEntry, DuplicateFileEntry, DuplicateGroupEntry, DuplicateRunSummary,
+    DuplicateSessionSnapshot, NoopDuplicateEvents, StartDuplicateRunRequest,
+};
+pub use config::{
+    DuplicateResourceConfig, DuplicateRunConfig, DuplicateScope, DUPLICATE_RESOURCES_SETTING_KEY,
+    HASH_ALGORITHM, HASH_ALGORITHM_VERSION,
+};
+pub use engine::{DuplicateManager, MAX_ACTIVE_RUNS};
+pub use store::{DuplicateRunDb, DUPLICATE_DB_MIGRATIONS};

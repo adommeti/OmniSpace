@@ -1,11 +1,126 @@
-import { PlaceholderPage } from "@/components/placeholder-page";
+import { useState } from "react";
 
+import { ErrorState } from "@/components/states";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useScans } from "@/features/scans/hooks";
+import type { DuplicateRunConfig } from "@/lib/tauri";
+import { isActiveDuplicateRun, toAppError } from "@/lib/tauri";
+
+import { FailuresView } from "./components/FailuresView";
+import { GroupsView } from "./components/GroupsView";
+import { RunProgress } from "./components/RunProgress";
+import { RunSetup } from "./components/RunSetup";
+import {
+  useCancelDuplicateRun,
+  useDeleteDuplicateRun,
+  useDuplicateEvents,
+  useDuplicateRun,
+  useDuplicateRuns,
+  useStartDuplicateRun,
+} from "./hooks";
+
+/**
+ * Duplicate workspace (UX_SPEC §10): choose scopes, run the staged analysis,
+ * read the confirmed groups and what could be recovered.
+ *
+ * Two things this screen deliberately does not do: start on its own, and
+ * nominate a copy for deletion.
+ */
 export function DuplicatesPage() {
+  const scans = useScans();
+  const runs = useDuplicateRuns();
+  const start = useStartDuplicateRun();
+  const cancel = useCancelDuplicateRun();
+  const remove = useDeleteDuplicateRun();
+  const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+  useDuplicateEvents();
+
+  const list = runs.data ?? [];
+  // Derived, not synchronised: follow the newest run until the user pins one,
+  // and fall back to the newest again if the pinned run is deleted.
+  const selectedRunId =
+    pinnedRunId !== null && list.some((r) => r.runId === pinnedRunId)
+      ? pinnedRunId
+      : (list[0]?.runId ?? null);
+
+  const run = useDuplicateRun(selectedRunId);
+  const active = list.some(isActiveDuplicateRun);
+  const current = run.data;
+  const ready = current !== undefined && !isActiveDuplicateRun(current);
+
+  const onStart = (config: DuplicateRunConfig) =>
+    start.mutate(config, { onSuccess: (started) => setPinnedRunId(started.runId) });
+
   return (
-    <PlaceholderPage
-      title="Duplicates"
-      description="Explicit, staged duplicate detection across scan scopes."
-      phase="Phase 05"
-    />
+    <div className="mx-auto flex max-w-[1600px] flex-col gap-6">
+      <div>
+        <h2 className="text-lg font-semibold tracking-tight">Duplicates</h2>
+        <p className="text-muted-foreground text-sm">
+          Staged analysis: files are grouped by size, sampled, then hashed. Only files with
+          identical contents are reported — matching names and sizes are never enough.
+        </p>
+      </div>
+
+      {scans.isPending && <Skeleton className="h-48" />}
+      {scans.isError && (
+        <ErrorState error={toAppError(scans.error)} onRetry={() => void scans.refetch()} />
+      )}
+      {scans.isSuccess && (
+        <RunSetup
+          scans={scans.data}
+          busy={start.isPending}
+          disabledReason={
+            active
+              ? "An analysis is already running; cancel it before starting another."
+              : undefined
+          }
+          onStart={onStart}
+        />
+      )}
+
+      {start.isError && (
+        <ErrorState error={toAppError(start.error)} title="Could not start the analysis" />
+      )}
+
+      {list.length > 1 && (
+        <label className="flex items-center gap-2 text-sm">
+          <span className="text-muted-foreground">Analysis</span>
+          <NativeSelect
+            aria-label="Choose a duplicate analysis"
+            className="max-w-md"
+            value={selectedRunId ?? ""}
+            onChange={(e) => setPinnedRunId(e.target.value)}
+          >
+            {list.map((item) => (
+              <option key={item.runId} value={item.runId}>
+                {new Date(item.startedAt).toLocaleString()} — {item.scopeSummary}
+              </option>
+            ))}
+          </NativeSelect>
+        </label>
+      )}
+
+      {run.isError && (
+        <ErrorState
+          error={toAppError(run.error)}
+          title="Could not load the analysis"
+          onRetry={() => void run.refetch()}
+        />
+      )}
+
+      {current && (
+        <>
+          <RunProgress
+            run={current}
+            busy={cancel.isPending || remove.isPending}
+            onCancel={() => cancel.mutate(current.runId)}
+            onDelete={() => remove.mutate(current.runId)}
+          />
+          <GroupsView runId={current.runId} ready={ready} />
+          <FailuresView runId={current.runId} ready={ready} />
+        </>
+      )}
+    </div>
   );
 }

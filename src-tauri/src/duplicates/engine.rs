@@ -1,0 +1,905 @@
+//! Duplicate-run orchestration (PRD FR-800, ARCHITECTURE.md §15).
+//!
+//! One run at a time, on its own thread, driving the four stages in order:
+//!
+//! ```text
+//! A candidates  size histogram per scope -> colliding size classes
+//! B fingerprint head/tail sample, only where it can save a full read
+//! C hash        SHA-256 of the whole file
+//! D verify      byte-for-byte, high-assurance mode only
+//! ```
+//!
+//! Reads are performed by a fixed pool of scoped threads sized from the
+//! duplicate resource config; a run touching a network scope uses the network
+//! budget. Every stage checks the cancellation token between batches, and the
+//! run database keeps whatever was confirmed before a stop.
+//!
+//! The engine never decides which member of a group should go: it produces
+//! evidence, not recommendations (PRD FR-805).
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::db::{AppDirs, CatalogDb, CatalogDuplicateRun};
+use crate::domain::{
+    CancellationToken, DuplicateFailureKind, DuplicatePhase, DuplicateProgress, DuplicateRunId,
+    DuplicateRunState, NodeId,
+};
+use crate::error::{AppError, AppResult};
+use crate::scan::config::is_network_target;
+use crate::scan::time::now_ms;
+
+use super::api::{
+    DuplicateEvent, DuplicateEventKind, DuplicateEventSink, DuplicateRunSummary,
+    DuplicateSessionSnapshot,
+};
+use super::candidates::{self, ScopeInput};
+use super::config::{DuplicateResourceConfig, DuplicateRunConfig, HASH_ALGORITHM};
+use super::hash::{self, Expected};
+use super::store::{DuplicateRunDb, FailureRow, HashTask, ScopeRow};
+
+/// Content hashing saturates a disk long before it saturates a CPU, and two
+/// runs would only make each other slower while doubling the failure surface.
+pub const MAX_ACTIVE_RUNS: usize = 1;
+/// Size classes examined per stage-B page.
+const SIZE_CLASS_PAGE: usize = 256;
+/// Confirmed classes examined per stage-D page.
+const CONFIRMED_PAGE: usize = 256;
+
+#[derive(Debug)]
+struct Session {
+    cancel: CancellationToken,
+    phase: Mutex<DuplicatePhase>,
+    progress: Mutex<DuplicateProgress>,
+    workers: usize,
+}
+
+impl Session {
+    fn snapshot(&self) -> DuplicateSessionSnapshot {
+        DuplicateSessionSnapshot {
+            phase: *self.phase.lock().unwrap_or_else(PoisonError::into_inner),
+            progress: *self.progress.lock().unwrap_or_else(PoisonError::into_inner),
+            workers: self.workers,
+        }
+    }
+}
+
+/// Owns the live run (if any) and the catalog rows of finished ones.
+pub struct DuplicateManager {
+    config: DuplicateResourceConfig,
+    dirs: AppDirs,
+    catalog: Arc<Mutex<CatalogDb>>,
+    events: Arc<dyn DuplicateEventSink>,
+    sessions: Mutex<HashMap<DuplicateRunId, Arc<Session>>>,
+    counter: AtomicU64,
+}
+
+impl std::fmt::Debug for DuplicateManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DuplicateManager")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl DuplicateManager {
+    pub fn new(
+        config: DuplicateResourceConfig,
+        dirs: AppDirs,
+        catalog: Arc<Mutex<CatalogDb>>,
+        events: Arc<dyn DuplicateEventSink>,
+    ) -> Self {
+        Self {
+            config: config.validated(),
+            dirs,
+            catalog,
+            events,
+            sessions: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+        }
+    }
+
+    pub fn config(&self) -> &DuplicateResourceConfig {
+        &self.config
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<DuplicateRunId, Arc<Session>>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn catalog(&self) -> std::sync::MutexGuard<'_, CatalogDb> {
+        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next_run_id(&self) -> DuplicateRunId {
+        let n = self.counter.fetch_add(1, Ordering::Relaxed);
+        DuplicateRunId::new(format!("dup-{:x}-{:03x}", now_ms(), n & 0xfff))
+    }
+
+    /// Validate, register and start a run. Returns as soon as the run is
+    /// registered; progress arrives through the event sink.
+    pub fn start(self: &Arc<Self>, config: DuplicateRunConfig) -> AppResult<DuplicateRunSummary> {
+        let config = config.validated()?;
+        let scopes = self.resolve_scopes(&config)?;
+        let run_id = self.next_run_id();
+        let db_path = self.dirs.duplicate_run_db(&run_id)?;
+
+        let mut sessions = self.sessions();
+        let active = sessions.len();
+        if active >= MAX_ACTIVE_RUNS {
+            return Err(AppError::validation(
+                "DUPLICATE_RUN_IN_PROGRESS",
+                "A duplicate analysis is already running; cancel it before starting another",
+            ));
+        }
+        let any_network = scopes.iter().any(|s| s.network);
+        let workers = self
+            .config
+            .workers_for(config.performance_preset, any_network);
+        let scope_rows: Vec<ScopeRow> = scopes
+            .iter()
+            .map(|s| ScopeRow {
+                scan_id: s.scan_id.clone(),
+                node_id: s.node_id,
+                display_path: s.display_path.clone(),
+                network: s.network,
+            })
+            .collect();
+        let started_at = now_ms();
+        DuplicateRunDb::create(&db_path, &run_id, &config, &scope_rows, started_at)?;
+
+        let row = CatalogDuplicateRun {
+            run_id: run_id.clone(),
+            state: DuplicateRunState::Running,
+            started_at,
+            completed_at: None,
+            scope_summary: scope_summary(&scope_rows),
+            scope_count: scope_rows.len() as u64,
+            min_size_bytes: config.min_size_bytes,
+            verify_bytes: config.verify_bytes,
+            algorithm: HASH_ALGORITHM.to_string(),
+            progress: DuplicateProgress::default(),
+            db_file: relative_db_file(&run_id),
+            failure: None,
+        };
+        self.catalog().upsert_duplicate_run(&row)?;
+
+        let session = Arc::new(Session {
+            cancel: CancellationToken::new(),
+            phase: Mutex::new(DuplicatePhase::Candidates),
+            progress: Mutex::new(DuplicateProgress::default()),
+            workers,
+        });
+        sessions.insert(run_id.clone(), Arc::clone(&session));
+        drop(sessions);
+
+        let manager = Arc::clone(self);
+        let thread_run_id = run_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("omnispace-dup-{}", run_id.as_str()))
+            .spawn(move || {
+                manager.run_to_completion(thread_run_id, config, scopes, session, db_path);
+            });
+        if let Err(e) = spawned {
+            self.sessions().remove(&run_id);
+            let failure = AppError::internal(
+                "DUPLICATE_THREAD_SPAWN_FAILED",
+                "Could not start the duplicate analysis",
+            )
+            .with_details(e.to_string());
+            self.mark_failed(&run_id, failure.clone());
+            return Err(failure);
+        }
+        self.emit(DuplicateEventKind::State, &run_id);
+        self.summary(&run_id)
+    }
+
+    pub fn cancel(&self, run_id: &DuplicateRunId) -> AppResult<()> {
+        crate::db::paths::validate_duplicate_run_id(run_id)?;
+        if let Some(session) = self.sessions().get(run_id) {
+            session.cancel.cancel();
+            return Ok(());
+        }
+        // Cancelling a finished run is a no-op, not an error, but an unknown
+        // one is worth reporting.
+        self.catalog()
+            .get_duplicate_run(run_id)?
+            .map(|_| ())
+            .ok_or_else(run_not_found)
+    }
+
+    pub fn summary(&self, run_id: &DuplicateRunId) -> AppResult<DuplicateRunSummary> {
+        crate::db::paths::validate_duplicate_run_id(run_id)?;
+        let row = self
+            .catalog()
+            .get_duplicate_run(run_id)?
+            .ok_or_else(run_not_found)?;
+        Ok(self.decorate(row))
+    }
+
+    pub fn list(&self) -> AppResult<Vec<DuplicateRunSummary>> {
+        let rows = self.catalog().list_duplicate_runs()?;
+        Ok(rows.into_iter().map(|row| self.decorate(row)).collect())
+    }
+
+    /// Remove a finished run: catalog row and result database.
+    pub fn delete(&self, run_id: &DuplicateRunId) -> AppResult<()> {
+        crate::db::paths::validate_duplicate_run_id(run_id)?;
+        if self.sessions().contains_key(run_id) {
+            return Err(AppError::validation(
+                "DUPLICATE_RUN_ACTIVE",
+                "Cancel the analysis before deleting it",
+            ));
+        }
+        let path = self.dirs.duplicate_run_db(run_id)?;
+        let removed = self.catalog().remove_duplicate_run(run_id)?;
+        if !removed {
+            return Err(run_not_found());
+        }
+        if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| AppError::from(e).with_path(path.to_string_lossy().into_owned()))?;
+        }
+        Ok(())
+    }
+
+    /// Read-only handle to a run's results.
+    pub fn open_results(&self, run_id: &DuplicateRunId) -> AppResult<DuplicateRunDb> {
+        crate::db::paths::validate_duplicate_run_id(run_id)?;
+        if self.catalog().get_duplicate_run(run_id)?.is_none() {
+            return Err(run_not_found());
+        }
+        DuplicateRunDb::open_read_only(self.dirs.duplicate_run_db(run_id)?)
+    }
+
+    fn decorate(&self, row: CatalogDuplicateRun) -> DuplicateRunSummary {
+        let sessions = self.sessions();
+        match sessions.get(&row.run_id) {
+            Some(session) => {
+                let snapshot = session.snapshot();
+                DuplicateRunSummary {
+                    run: CatalogDuplicateRun {
+                        progress: snapshot.progress,
+                        ..row
+                    },
+                    phase: Some(snapshot.phase),
+                }
+            }
+            None => DuplicateRunSummary::from_catalog(row),
+        }
+    }
+
+    fn emit(&self, kind: DuplicateEventKind, run_id: &DuplicateRunId) {
+        if let Ok(summary) = self.summary(run_id) {
+            self.events.emit(DuplicateEvent {
+                kind,
+                run_id: run_id.clone(),
+                summary,
+            });
+        }
+    }
+
+    fn mark_failed(&self, run_id: &DuplicateRunId, failure: AppError) {
+        let catalog = self.catalog();
+        if let Ok(Some(mut row)) = catalog.get_duplicate_run(run_id) {
+            row.state = DuplicateRunState::Failed;
+            row.completed_at = Some(now_ms());
+            row.failure = Some(failure);
+            let _ = catalog.upsert_duplicate_run(&row);
+        }
+    }
+
+    /// Turn requested scopes into everything stage A needs, refusing anything
+    /// that cannot be analysed before a run is registered.
+    fn resolve_scopes(&self, config: &DuplicateRunConfig) -> AppResult<Vec<ScopeInput>> {
+        let mut out = Vec::with_capacity(config.scopes.len());
+        for scope in &config.scopes {
+            let row = {
+                let catalog = self.catalog();
+                catalog.get_scan(&scope.scan_id)?.ok_or_else(|| {
+                    AppError::validation("SCAN_NOT_FOUND", "No such scan")
+                        .with_details(scope.scan_id.to_string())
+                })?
+            };
+            if !row.state.is_terminal() {
+                return Err(AppError::validation(
+                    "SCAN_NOT_READY",
+                    "Wait for the scan to finish before analysing it for duplicates",
+                )
+                .with_details(row.display_name.clone()));
+            }
+            let db = crate::db::ScanDb::open_read_only(self.dirs.scan_db(&scope.scan_id)?)?;
+            let meta = db.metadata()?;
+            let display_path = match scope.node_id {
+                Some(node_id) => node_display_path(&db, node_id)?,
+                None => meta.root_display_path.clone(),
+            };
+            out.push(ScopeInput {
+                scan_id: scope.scan_id.clone(),
+                node_id: scope.node_id,
+                display_path,
+                root_display_path: meta.root_display_path.clone(),
+                root_internal_path: meta.root_internal_path.clone(),
+                volume: meta
+                    .volume_identity
+                    .clone()
+                    .unwrap_or_else(|| scope.scan_id.to_string()),
+                network: is_network_target(meta.target_kind),
+                aggregates_ready: meta.aggregates_ready,
+            });
+        }
+        Ok(out)
+    }
+
+    // ----- the run itself --------------------------------------------------
+
+    fn run_to_completion(
+        self: Arc<Self>,
+        run_id: DuplicateRunId,
+        config: DuplicateRunConfig,
+        scopes: Vec<ScopeInput>,
+        session: Arc<Session>,
+        db_path: std::path::PathBuf,
+    ) {
+        let outcome = self.execute(&run_id, &config, &scopes, &session, &db_path);
+        let cancelled = session.cancel.is_cancelled();
+        let progress = *session
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (state, failure) = match outcome {
+            Ok(()) if cancelled => (DuplicateRunState::Cancelled, None),
+            Ok(()) if progress.failure_count > 0 => (DuplicateRunState::CompletedWithErrors, None),
+            Ok(()) => (DuplicateRunState::Completed, None),
+            Err(e) => (DuplicateRunState::Failed, Some(e)),
+        };
+        let completed_at = now_ms();
+        if let Ok(db) = DuplicateRunDb::open(&db_path) {
+            let _ = db.finish(state, Some(completed_at));
+        }
+        {
+            let catalog = self.catalog();
+            if let Ok(Some(mut row)) = catalog.get_duplicate_run(&run_id) {
+                row.state = state;
+                row.completed_at = Some(completed_at);
+                row.progress = progress;
+                row.failure = failure;
+                let _ = catalog.upsert_duplicate_run(&row);
+            }
+        }
+        self.sessions().remove(&run_id);
+        self.emit(DuplicateEventKind::State, &run_id);
+    }
+
+    fn execute(
+        &self,
+        run_id: &DuplicateRunId,
+        config: &DuplicateRunConfig,
+        scopes: &[ScopeInput],
+        session: &Arc<Session>,
+        db_path: &Path,
+    ) -> AppResult<()> {
+        let mut run = DuplicateRunDb::open(db_path)?;
+        let cancel = session.cancel.clone();
+        let mut tracker = ProgressTracker::new(self.config.progress_interval_ms);
+
+        // ---- stage A ------------------------------------------------------
+        self.set_phase(session, DuplicatePhase::Candidates);
+        for scope in scopes {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let scan = crate::db::ScanDb::open_read_only(self.dirs.scan_db(&scope.scan_id)?)?;
+            candidates::collect_size_histogram(
+                &mut run,
+                &scan,
+                scope,
+                config.min_size_bytes,
+                &cancel,
+            )?;
+        }
+        run.prune_singleton_sizes()?;
+        for scope in scopes {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let scan = crate::db::ScanDb::open_read_only(self.dirs.scan_db(&scope.scan_id)?)?;
+            let tally = candidates::collect_candidates(
+                &mut run,
+                &scan,
+                scope,
+                self.config.batch_size,
+                &cancel,
+            )?;
+            self.bump(session, |p| {
+                p.candidate_files += tally.files;
+                p.candidate_bytes = p.candidate_bytes.saturating_add(tally.bytes);
+            });
+            self.publish(run_id, session, &run, &mut tracker, false);
+        }
+        // A size class can lose members to a subtree filter; drop what is left
+        // alone before a single byte is read.
+        run.prune_singleton_candidates()?;
+
+        // ---- stage B ------------------------------------------------------
+        if config.fingerprint && !cancel.is_cancelled() {
+            self.set_phase(session, DuplicatePhase::Fingerprinting);
+            self.fingerprint_stage(run_id, config, session, &mut run, &mut tracker)?;
+            run.exclude_unique_fingerprints()?;
+        }
+
+        // ---- stage C ------------------------------------------------------
+        if !cancel.is_cancelled() {
+            self.set_phase(session, DuplicatePhase::Hashing);
+            self.hash_stage(run_id, session, &mut run, &mut tracker)?;
+            run.exclude_unique_hashes()?;
+        }
+
+        // ---- stage D ------------------------------------------------------
+        if config.verify_bytes && !cancel.is_cancelled() {
+            self.set_phase(session, DuplicatePhase::Verifying);
+            self.verify_stage(run_id, session, &mut run, &mut tracker)?;
+            run.exclude_unique_hashes()?;
+        }
+
+        // ---- results ------------------------------------------------------
+        self.set_phase(session, DuplicatePhase::Grouping);
+        run.build_groups(config.verify_bytes)?;
+        run.refresh_result_counters()?;
+        let stored = run.counters()?;
+        self.bump(session, |p| {
+            p.group_count = stored.group_count;
+            p.duplicate_files = stored.duplicate_files;
+            p.redundant_bytes = stored.redundant_bytes;
+            p.failure_count = stored.failure_count;
+        });
+        self.publish(run_id, session, &run, &mut tracker, true);
+        Ok(())
+    }
+
+    fn fingerprint_stage(
+        &self,
+        run_id: &DuplicateRunId,
+        config: &DuplicateRunConfig,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+    ) -> AppResult<()> {
+        let block = self.config.fingerprint_block_bytes;
+        let mut after_size = 0u64;
+        loop {
+            if session.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let classes = run.pending_size_classes(after_size, SIZE_CLASS_PAGE)?;
+            let Some(last) = classes.last().copied() else {
+                return Ok(());
+            };
+            after_size = last.size;
+            for class in classes {
+                if !config.fingerprint_worthwhile(class.size, class.members, block) {
+                    continue;
+                }
+                let mut after_id = 0i64;
+                loop {
+                    if session.cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    let tasks =
+                        run.pending_tasks_for_size(class.size, after_id, self.config.batch_size)?;
+                    let Some(last_task) = tasks.last() else { break };
+                    after_id = last_task.candidate_id;
+                    let results = self.read_batch(session, &tasks, Stage::Fingerprint(block));
+                    self.apply(run_id, session, run, tracker, results, false)?;
+                }
+            }
+        }
+    }
+
+    fn hash_stage(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+    ) -> AppResult<()> {
+        let mut after_id = 0i64;
+        loop {
+            if session.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let tasks = run.pending_tasks(after_id, self.config.batch_size)?;
+            let Some(last) = tasks.last() else {
+                return Ok(());
+            };
+            after_id = last.candidate_id;
+            let results = self.read_batch(session, &tasks, Stage::Content);
+            self.apply(run_id, session, run, tracker, results, true)?;
+        }
+    }
+
+    /// Stage D. Every member is compared against the first member of its class;
+    /// a mismatch drops that member rather than the group.
+    fn verify_stage(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+    ) -> AppResult<()> {
+        let mut after: Option<(u64, String)> = None;
+        loop {
+            if session.cancel.is_cancelled() {
+                return Ok(());
+            }
+            let keys = run.confirmed_keys(
+                after.as_ref().map(|(size, hash)| (*size, hash.as_str())),
+                CONFIRMED_PAGE,
+            )?;
+            let Some(last) = keys.last().cloned() else {
+                return Ok(());
+            };
+            after = Some(last);
+            for (size, hash) in keys {
+                if session.cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let members = run.confirmed_members(size, &hash)?;
+                let Some((reference, rest)) = members.split_first() else {
+                    continue;
+                };
+                let mut failures = Vec::new();
+                let mut bytes = 0u64;
+                let reference_expected = Expected {
+                    size: reference.size,
+                    modified_at: reference.modified_at,
+                };
+                for member in rest {
+                    if session.cancel.is_cancelled() {
+                        break;
+                    }
+                    let outcome = hash::bytes_equal(
+                        Path::new(&reference.internal_path),
+                        reference_expected,
+                        Path::new(&member.internal_path),
+                        Expected {
+                            size: member.size,
+                            modified_at: member.modified_at,
+                        },
+                        self.config.read_buffer_bytes,
+                        &session.cancel,
+                    );
+                    match outcome {
+                        Err(cancelled) => {
+                            bytes += cancelled.bytes_read;
+                            break;
+                        }
+                        Ok(Ok((true, read))) => bytes += read,
+                        Ok(Ok((false, read))) => {
+                            bytes += read;
+                            failures.push((
+                                member.candidate_id,
+                                failure_row(
+                                    member,
+                                    DuplicateFailureKind::VerifyMismatch,
+                                    None,
+                                    "Bytes differ from the other members despite an equal hash",
+                                ),
+                            ));
+                        }
+                        Ok(Err(failure)) => {
+                            bytes += failure.bytes_read;
+                            failures.push((
+                                member.candidate_id,
+                                failure_row(
+                                    member,
+                                    failure.kind,
+                                    failure.os_code,
+                                    &failure.message,
+                                ),
+                            ));
+                        }
+                    }
+                }
+                let failed = failures.len() as u64;
+                if !failures.is_empty() {
+                    run.record_failures(&failures)?;
+                }
+                self.bump(session, |p| {
+                    p.bytes_read = p.bytes_read.saturating_add(bytes);
+                    p.failure_count += failed;
+                });
+                self.publish(run_id, session, run, tracker, false);
+            }
+        }
+    }
+
+    /// Run one batch of reads across the pool. Bounded: the batch is already
+    /// sized by `batch_size`, and exactly `workers` threads exist at a time.
+    fn read_batch(
+        &self,
+        session: &Arc<Session>,
+        tasks: &[HashTask],
+        stage: Stage,
+    ) -> Vec<(usize, ReadResult)> {
+        let workers = session.workers.max(1).min(tasks.len().max(1));
+        let next = AtomicU64::new(0);
+        let collected = Mutex::new(Vec::with_capacity(tasks.len()));
+        let buffer_bytes = self.config.read_buffer_bytes;
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut buf = vec![0u8; buffer_bytes];
+                    let mut local = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        let Some(task) = tasks.get(index) else { break };
+                        if session.cancel.is_cancelled() {
+                            break;
+                        }
+                        local.push((index, read_one(task, stage, &mut buf, &session.cancel)));
+                    }
+                    collected
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(local);
+                });
+            }
+        });
+        collected
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Write one batch's outcomes: digests, failures and counters.
+    fn apply(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+        results: Vec<(usize, ReadResult)>,
+        content_stage: bool,
+    ) -> AppResult<()> {
+        let mut digests = Vec::new();
+        let mut failures = Vec::new();
+        let mut bytes = 0u64;
+        for (_, result) in results {
+            bytes = bytes.saturating_add(result.bytes_read);
+            match result.outcome {
+                Outcome::Digest(id, digest) => digests.push((id, digest)),
+                Outcome::Failed(id, row) => failures.push((id, row)),
+                Outcome::Cancelled => {}
+            }
+        }
+        let hashed = digests.len() as u64;
+        let failed = failures.len() as u64;
+        if !digests.is_empty() {
+            if content_stage {
+                run.set_content_hashes(&digests)?;
+            } else {
+                run.set_fingerprints(&digests)?;
+            }
+        }
+        if !failures.is_empty() {
+            run.record_failures(&failures)?;
+        }
+        self.bump(session, |p| {
+            p.bytes_read = p.bytes_read.saturating_add(bytes);
+            p.failure_count += failed;
+            if content_stage {
+                p.hashed_files += hashed;
+            }
+        });
+        self.publish(run_id, session, run, tracker, false);
+        Ok(())
+    }
+
+    fn set_phase(&self, session: &Arc<Session>, phase: DuplicatePhase) {
+        *session.phase.lock().unwrap_or_else(PoisonError::into_inner) = phase;
+    }
+
+    fn bump<F: FnOnce(&mut DuplicateProgress)>(&self, session: &Arc<Session>, f: F) {
+        let mut progress = session
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(&mut progress);
+    }
+
+    /// Persist counters and emit an event, throttled unless `force`.
+    fn publish(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+        force: bool,
+    ) {
+        if !force && !tracker.should_emit(now_ms()) {
+            return;
+        }
+        let progress = *session
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _ = run.set_counters(&progress);
+        let _ = self.catalog().update_duplicate_run_progress(
+            run_id,
+            DuplicateRunState::Running,
+            &progress,
+        );
+        self.emit(DuplicateEventKind::Progress, run_id);
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Fingerprint(usize),
+    Content,
+}
+
+#[derive(Debug)]
+enum Outcome {
+    Digest(i64, String),
+    Failed(i64, FailureRow),
+    Cancelled,
+}
+
+#[derive(Debug)]
+struct ReadResult {
+    bytes_read: u64,
+    outcome: Outcome,
+}
+
+fn read_one(
+    task: &HashTask,
+    stage: Stage,
+    buf: &mut [u8],
+    cancel: &CancellationToken,
+) -> ReadResult {
+    let path = Path::new(&task.internal_path);
+    let expected = Expected {
+        size: task.size,
+        modified_at: task.modified_at,
+    };
+    let result = match stage {
+        Stage::Fingerprint(block) => hash::fingerprint(path, expected, block, buf, cancel),
+        Stage::Content => hash::content_hash(path, expected, buf, cancel),
+    };
+    match result {
+        Err(cancelled) => ReadResult {
+            bytes_read: cancelled.bytes_read,
+            outcome: Outcome::Cancelled,
+        },
+        Ok(Ok(outcome)) => ReadResult {
+            bytes_read: outcome.bytes_read,
+            outcome: Outcome::Digest(task.candidate_id, outcome.digest),
+        },
+        Ok(Err(failure)) => ReadResult {
+            bytes_read: failure.bytes_read,
+            outcome: Outcome::Failed(
+                task.candidate_id,
+                failure_row(task, failure.kind, failure.os_code, &failure.message),
+            ),
+        },
+    }
+}
+
+fn failure_row(
+    task: &HashTask,
+    kind: DuplicateFailureKind,
+    os_code: Option<i32>,
+    message: &str,
+) -> FailureRow {
+    FailureRow {
+        scan_id: task.scan_id.clone(),
+        node_id: Some(task.node_id),
+        display_path: task.display_path.clone(),
+        kind,
+        os_code,
+        message: message.to_string(),
+    }
+}
+
+/// Throttles progress writes/events to the configured interval.
+#[derive(Debug)]
+struct ProgressTracker {
+    interval_ms: u64,
+    last_ms: u64,
+}
+
+impl ProgressTracker {
+    fn new(interval_ms: u64) -> Self {
+        Self {
+            interval_ms,
+            last_ms: 0,
+        }
+    }
+
+    fn should_emit(&mut self, now: i64) -> bool {
+        let now = u64::try_from(now).unwrap_or(0);
+        if now.saturating_sub(self.last_ms) < self.interval_ms {
+            return false;
+        }
+        self.last_ms = now;
+        true
+    }
+}
+
+fn scope_summary(scopes: &[ScopeRow]) -> String {
+    scopes
+        .iter()
+        .map(|s| s.display_path.as_str())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn relative_db_file(run_id: &DuplicateRunId) -> String {
+    format!("duplicates/{}.db", run_id.as_str())
+}
+
+fn run_not_found() -> AppError {
+    AppError::validation("DUPLICATE_RUN_NOT_FOUND", "No such duplicate run")
+}
+
+fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<String> {
+    let path: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT display_path FROM nodes WHERE id = ?1 AND object_type = 1",
+            rusqlite::params![node_id.0],
+            |r| r.get(0),
+        )
+        .ok();
+    path.ok_or_else(|| {
+        AppError::validation(
+            "DUPLICATE_SCOPE_NOT_FOUND",
+            "The selected folder is not a directory in that scan",
+        )
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::domain::ScanId;
+
+    #[test]
+    fn progress_is_throttled_to_the_configured_interval() {
+        let mut tracker = ProgressTracker::new(250);
+        assert!(tracker.should_emit(1_000));
+        assert!(!tracker.should_emit(1_100));
+        assert!(tracker.should_emit(1_250));
+    }
+
+    #[test]
+    fn scope_summary_lists_every_root() {
+        let scopes = vec![
+            ScopeRow {
+                scan_id: ScanId::new("a"),
+                node_id: None,
+                display_path: "D:\\Data".into(),
+                network: false,
+            },
+            ScopeRow {
+                scan_id: ScanId::new("b"),
+                node_id: Some(NodeId(4)),
+                display_path: "\\\\fs01\\eng".into(),
+                network: true,
+            },
+        ];
+        assert_eq!(scope_summary(&scopes), "D:\\Data; \\\\fs01\\eng");
+    }
+
+    #[test]
+    fn run_db_paths_stay_under_the_duplicates_directory() {
+        assert_eq!(
+            relative_db_file(&DuplicateRunId::new("dup-1")),
+            "duplicates/dup-1.db"
+        );
+    }
+}
