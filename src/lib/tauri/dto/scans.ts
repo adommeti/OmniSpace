@@ -8,6 +8,8 @@ import type { AppError } from "../errors";
 export type ScanState =
   | "queued"
   | "running"
+  /** Enumeration parked by the user; the scan holds no worker permits. */
+  | "paused"
   | "cancelling"
   | "cancelled"
   | "completed"
@@ -60,6 +62,8 @@ export interface ScanProgress {
   allocatedBytes: number;
   recordsCommitted: number;
   errors: number;
+  /** Nodes visited by the owner-enrichment pass (`enriching` phase only). */
+  enrichedNodes?: number;
   currentPath?: string;
 }
 
@@ -85,6 +89,8 @@ export interface ScanSummary {
   progress?: ScanProgress;
   /** Estimated total objects for phase progress; unknown for first-time scans. */
   estimatedObjects?: number;
+  /** A pause was requested and the scanner has not parked yet. */
+  pauseRequested?: boolean;
   /** Set when `state === "failed"`. */
   failure?: AppError;
 }
@@ -129,9 +135,22 @@ export interface ScanEvent {
 export const ACTIVE_SCAN_STATES: ReadonlySet<ScanState> = new Set([
   "queued",
   "running",
+  "paused",
   "cancelling",
 ]);
 
 export function isActiveScan(scan: Pick<ScanSummary, "state">): boolean {
   return ACTIVE_SCAN_STATES.has(scan.state);
+}
+
+/**
+ * Whether the UI should offer "pause". The backend refuses a pause once the
+ * scan has stopped enumerating (`SCAN_NOT_PAUSABLE`), so the control is only
+ * shown while it can actually be honoured.
+ */
+export function canPauseScan(scan: Pick<ScanSummary, "state" | "progress">): boolean {
+  return (
+    scan.state === "running" &&
+    (scan.progress?.phase === "enumerating" || scan.progress?.phase === "queued")
+  );
 }

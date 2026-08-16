@@ -10,7 +10,7 @@ use std::thread;
 
 use omnispace_lib::db::{NewScan, ScanDb, ScanWriter};
 use omnispace_lib::domain::{
-    CancellationToken, FileRecord, NodeId, ObjectType, ScanId, ScanProfile, ScanState, TargetKind,
+    FileRecord, NodeId, ObjectType, ScanControl, ScanId, ScanProfile, ScanState, TargetKind,
 };
 use omnispace_lib::fixtures::{generate, CollectingSink, FixtureManifest, FixtureSpec};
 use omnispace_lib::query::{
@@ -50,13 +50,13 @@ fn build_scan(dir: &Path, id: &str, spec: &FixtureSpec) -> (FixtureManifest, Col
     )
     .unwrap();
     let mut writer = ScanWriter::new(db).unwrap();
-    let manifest = generate(spec, &mut writer, 97, &CancellationToken::new()).unwrap();
+    let manifest = generate(spec, &mut writer, 97, &ScanControl::new()).unwrap();
     writer
         .finalize(ScanState::CompletedWithErrors, 2_000)
         .unwrap();
 
     let mut collected = CollectingSink::default();
-    let again = generate(spec, &mut collected, 1_000, &CancellationToken::new()).unwrap();
+    let again = generate(spec, &mut collected, 1_000, &ScanControl::new()).unwrap();
     assert_eq!(manifest, again);
     (manifest, collected)
 }
@@ -120,8 +120,7 @@ fn two_scan_databases_are_written_concurrently_and_stay_isolated() {
                 let db =
                     ScanDb::create(dir.join(format!("{id}.db")), &new_scan(&id, "E:\\")).unwrap();
                 let mut writer = ScanWriter::new(db).unwrap();
-                let manifest =
-                    generate(&spec, &mut writer, 500, &CancellationToken::new()).unwrap();
+                let manifest = generate(&spec, &mut writer, 500, &ScanControl::new()).unwrap();
                 writer.finalize(ScanState::Completed, 5).unwrap();
                 (id, manifest)
             })
@@ -621,13 +620,7 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
     let mut writer = ScanWriter::new(db).unwrap();
 
     let mut sink = CollectingSink::default();
-    generate(
-        &FixtureSpec::tiny(5),
-        &mut sink,
-        1_000,
-        &CancellationToken::new(),
-    )
-    .unwrap();
+    generate(&FixtureSpec::tiny(5), &mut sink, 1_000, &ScanControl::new()).unwrap();
     let (first, rest) = sink.records.split_at(120);
     writer.write_records(first).unwrap();
 
@@ -704,8 +697,8 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
     writer.finalize(ScanState::Completed, 9).unwrap();
     assert_eq!(
         index_count(&path),
-        6,
-        "secondary covering indexes built at finalize"
+        8,
+        "secondary covering indexes (incl. hard-link and directory-parent) built at finalize"
     );
     let summary = service.scope_summary(&scan, None).unwrap();
     assert!(!summary.partial);
@@ -931,4 +924,527 @@ fn like_wildcards_in_user_text_are_literal_and_errors_are_typed() {
         )
         .unwrap();
     assert_eq!(big.total, Some(0));
+}
+
+#[test]
+fn node_ancestry_returns_root_to_node_chain_and_nothing_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spec = FixtureSpec::tiny(5);
+    let (_manifest, collected) = build_scan(tmp.path(), "scan-anc", &spec);
+    let service = SqliteQueryService::new(DirLocator(tmp.path().to_path_buf()));
+    let scan = ScanId::new("scan-anc");
+
+    // Deepest file in the fixture.
+    let deepest = collected
+        .records
+        .iter()
+        .filter(|r| is_file(r))
+        .max_by_key(|r| r.depth)
+        .unwrap();
+    let chain = service.node_ancestry(&scan, deepest.node_id).unwrap();
+    assert_eq!(chain.len() as u32, deepest.depth + 1, "one entry per level");
+    assert_eq!(chain.first().unwrap().node.node_id, NodeId(1), "root first");
+    assert_eq!(
+        chain.last().unwrap().node.node_id,
+        deepest.node_id,
+        "node last"
+    );
+    for pair in chain.windows(2) {
+        assert_eq!(pair[1].node.parent_id, Some(pair[0].node.node_id));
+    }
+    // Directories on the chain carry their rollups; the file does not.
+    assert!(chain[0].stats.is_some());
+    assert!(chain.last().unwrap().stats.is_none());
+
+    let root_only = service.node_ancestry(&scan, NodeId(1)).unwrap();
+    assert_eq!(root_only.len(), 1);
+
+    let err = service.node_ancestry(&scan, NodeId(9_999_999)).unwrap_err();
+    assert_eq!(err.code, "NODE_NOT_FOUND");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 07 acceptance: the explorer's request set against the 2M-row fixture
+// ---------------------------------------------------------------------------
+
+/// Builds the 2,000,001-row fixture database (TEST_STRATEGY.md §4 "Large")
+/// and replays exactly the bounded requests the React workspace issues
+/// (`src/features/explorer/hooks.ts` `LIMITS`): tree pages of 100, grid pages
+/// of 250 with one COUNT per filter, 40 treemap tiles, 60 extensions, 100
+/// owners, error pages of 200, largest 25, breadcrumb ancestry and scope
+/// summaries. Prints per-request timings; asserts every result is bounded by
+/// what was asked for. Run manually in release:
+///
+/// ```text
+/// cargo test --release --test query_service two_million -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "2M-row benchmark; run manually with --release --ignored --nocapture"]
+fn two_million_row_fixture_answers_the_explorer_request_set_bounded() {
+    use omnispace_lib::query::{AgeBreakdownRequest, OwnerBreakdownRequest};
+    use std::time::Instant;
+
+    // `OMNISPACE_BENCH_DIR=/some/dir` keeps/reuses the generated database
+    // between runs (a fresh temp dir otherwise); the fixture is deterministic.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir: PathBuf = std::env::var_os("OMNISPACE_BENCH_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.path().to_path_buf());
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = FixtureSpec::large(7);
+    let db_path = dir.join("big.db");
+    if db_path.exists() {
+        println!("fixture: reusing {}", db_path.display());
+    } else {
+        let started = Instant::now();
+        let db = ScanDb::create(&db_path, &new_scan("big", "D:\\Big")).unwrap();
+        let mut writer = ScanWriter::new(db).unwrap();
+        let manifest = generate(&spec, &mut writer, 2_000, &ScanControl::new()).unwrap();
+        writer
+            .finalize(ScanState::CompletedWithErrors, 2_000)
+            .unwrap();
+        println!(
+            "fixture: {} rows written+finalized in {:.1?}",
+            spec.total_rows(),
+            started.elapsed()
+        );
+        assert_eq!(
+            manifest.file_count + manifest.folder_count,
+            spec.total_rows()
+        );
+    }
+    let manifest = FixtureManifest {
+        file_count: spec.files,
+        folder_count: u64::from(spec.directories) + 1,
+        ..FixtureManifest::default()
+    };
+
+    let service = SqliteQueryService::new(DirLocator(dir.clone()));
+    let scan = ScanId::new("big");
+    let now = spec.now;
+    let by_size = SortSpec {
+        key: NodeSortKey::LogicalSize,
+        direction: SortDirection::Desc,
+    };
+    let page = |offset: u64, limit: u32| PageRequest { offset, limit };
+    let mut timings: Vec<(&str, std::time::Duration, usize)> = Vec::new();
+    macro_rules! timed {
+        ($label:expr, $expr:expr, $len:expr) => {{
+            let t = Instant::now();
+            let value = $expr;
+            let elapsed = t.elapsed();
+            let len = $len(&value);
+            timings.push(($label, elapsed, len));
+            value
+        }};
+    }
+
+    // Overview: summary cards + tree root + first tree page + treemap tiles + largest files.
+    let root_summary = timed!(
+        "scope_summary(root)",
+        service.scope_summary(&scan, None).unwrap(),
+        |_s: &_| 1usize
+    );
+    // Reparse points count as non-directory entries in the summary.
+    assert!(root_summary.file_count >= manifest.file_count);
+    let roots = timed!(
+        "list_children(None, 1)",
+        service
+            .list_children(&scan, None, by_size, page(0, 1))
+            .unwrap(),
+        |p: &omnispace_lib::query::Page<_>| p.items.len()
+    );
+    assert_eq!(roots.items.len(), 1);
+    let root_id = roots.items[0].node.node_id;
+    let tree_page = timed!(
+        "list_children(root, 100) tree page",
+        service
+            .list_children(&scan, Some(root_id), by_size, page(0, 100))
+            .unwrap(),
+        |p: &omnispace_lib::query::Page<_>| p.items.len()
+    );
+    assert!(tree_page.items.len() <= 100);
+    let big_dir = tree_page
+        .items
+        .iter()
+        .find(|e| e.node.object_type == ObjectType::Directory)
+        .map(|e| e.node.node_id)
+        .unwrap();
+    let tiles = timed!(
+        "list_children(root, 40) treemap tiles",
+        service
+            .list_children(&scan, Some(root_id), by_size, page(0, 40))
+            .unwrap(),
+        |p: &omnispace_lib::query::Page<_>| p.items.len()
+    );
+    assert!(tiles.items.len() <= 40);
+    let largest = timed!(
+        "largest_files(root, 25)",
+        service.largest_files(&scan, None, 25).unwrap(),
+        |b: &omnispace_lib::query::Breakdown<_>| b.items.len()
+    );
+    assert!(largest.items.len() <= 25);
+
+    // Tree "show more" deep page + a sub-scope summary + breadcrumb ancestry.
+    let show_more = timed!(
+        "list_children(root, 100 @900) show more",
+        service
+            .list_children(&scan, Some(root_id), by_size, page(900, 100))
+            .unwrap(),
+        |p: &omnispace_lib::query::Page<_>| p.items.len()
+    );
+    assert!(show_more.items.len() <= 100);
+    let sub_summary = timed!(
+        "scope_summary(dir)",
+        service.scope_summary(&scan, Some(big_dir)).unwrap(),
+        |_s: &_| 1usize
+    );
+    assert!(sub_summary.file_count <= root_summary.file_count);
+    let deepest = service
+        .search_nodes(
+            &scan,
+            &SearchRequest {
+                filter: NodeFilter {
+                    object_types: vec![ObjectType::File],
+                    ..NodeFilter::default()
+                },
+                sort: SortSpec {
+                    key: NodeSortKey::Path,
+                    direction: SortDirection::Desc,
+                },
+                page: page(0, 1),
+                include_totals: false,
+            },
+        )
+        .unwrap()
+        .page
+        .items
+        .remove(0);
+    let ancestry = timed!(
+        "node_ancestry(deep file)",
+        service.node_ancestry(&scan, deepest.node.node_id).unwrap(),
+        |v: &Vec<_>| v.len()
+    );
+    assert!(ancestry.len() <= 512);
+
+    // Files grid: page 0 with totals (one COUNT), page 1 without, filtered page.
+    // The grid's default: files only, whole scan (no scope CTE), size desc.
+    let grid_files = timed!(
+        "search_nodes(no scope, files only, 250, totals) [grid default]",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        object_types: vec![ObjectType::File],
+                        ..NodeFilter::default()
+                    },
+                    sort: by_size,
+                    page: page(0, 250),
+                    include_totals: true,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(grid_files.page.items.len() <= 250);
+    let grid_files_dir = timed!(
+        "search_nodes(scope=dir, files only, 250, totals)",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        scope: Some(big_dir),
+                        object_types: vec![ObjectType::File],
+                        ..NodeFilter::default()
+                    },
+                    sort: by_size,
+                    page: page(0, 250),
+                    include_totals: true,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(grid_files_dir.page.items.len() <= 250);
+    let grid_first = timed!(
+        "search_nodes(scope=root, files+folders, 250, totals)",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        scope: Some(root_id),
+                        ..NodeFilter::default()
+                    },
+                    sort: by_size,
+                    page: page(0, 250),
+                    include_totals: true,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(grid_first.page.items.len() <= 250);
+    assert_eq!(
+        grid_first.totals.as_ref().unwrap().matched,
+        spec.total_rows() - 1
+    );
+    let grid_second = timed!(
+        "search_nodes(scope=root, files+folders, 250 @250)",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        scope: Some(root_id),
+                        ..NodeFilter::default()
+                    },
+                    sort: by_size,
+                    page: page(250, 250),
+                    include_totals: false,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(grid_second.page.items.len() <= 250);
+    let filtered = timed!(
+        "search_nodes(scope=dir, ext=[dll], older 365d, sort modified, totals)",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        scope: Some(big_dir),
+                        extensions: vec!["dll".into()],
+                        modified_before: Some(now - 365 * DAY_MS),
+                        object_types: vec![ObjectType::File],
+                        ..NodeFilter::default()
+                    },
+                    sort: SortSpec {
+                        key: NodeSortKey::ModifiedAt,
+                        direction: SortDirection::Desc,
+                    },
+                    page: page(0, 250),
+                    include_totals: true,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(filtered.page.items.len() <= 250);
+    let by_name = timed!(
+        "search_nodes(no scope, files only, name contains 'report', 250, totals)",
+        service
+            .search_nodes(
+                &scan,
+                &SearchRequest {
+                    filter: NodeFilter {
+                        object_types: vec![ObjectType::File],
+                        name_contains: Some("report".into()),
+                        ..NodeFilter::default()
+                    },
+                    sort: by_size,
+                    page: page(0, 250),
+                    include_totals: true,
+                },
+            )
+            .unwrap(),
+        |r: &omnispace_lib::query::SearchResult| r.page.items.len()
+    );
+    assert!(by_name.page.items.len() <= 250);
+
+    // Analytics views.
+    let ext = timed!(
+        "extension_breakdown(root, 60)",
+        service.extension_breakdown(&scan, None, 60).unwrap(),
+        |b: &omnispace_lib::query::Breakdown<_>| b.items.len()
+    );
+    assert!(ext.items.len() <= 60);
+    let ext_sub = timed!(
+        "extension_breakdown(dir, 60)",
+        service
+            .extension_breakdown(&scan, Some(big_dir), 60)
+            .unwrap(),
+        |b: &omnispace_lib::query::Breakdown<_>| b.items.len()
+    );
+    assert!(ext_sub.items.len() <= 60);
+    let age = timed!(
+        "age_breakdown(root, default buckets)",
+        service
+            .age_breakdown(
+                &scan,
+                &AgeBreakdownRequest {
+                    scope: None,
+                    thresholds_days: vec![],
+                    now,
+                },
+            )
+            .unwrap(),
+        |a: &omnispace_lib::query::AgeBreakdown| a.buckets.len()
+    );
+    assert_eq!(age.buckets.len(), 5);
+    let age_custom = timed!(
+        "age_breakdown(root, older than 200d)",
+        service
+            .age_breakdown(
+                &scan,
+                &AgeBreakdownRequest {
+                    scope: None,
+                    thresholds_days: vec![200],
+                    now,
+                },
+            )
+            .unwrap(),
+        |a: &omnispace_lib::query::AgeBreakdown| a.buckets.len()
+    );
+    assert_eq!(age_custom.buckets.len(), 2);
+    let owners = timed!(
+        "owner_breakdown(root, stale 365d, 100)",
+        service
+            .owner_breakdown(
+                &scan,
+                &OwnerBreakdownRequest {
+                    scope: None,
+                    stale_after_days: 365,
+                    now,
+                    limit: 100,
+                },
+            )
+            .unwrap(),
+        |b: &omnispace_lib::query::Breakdown<_>| b.items.len()
+    );
+    assert!(owners.items.len() <= 100);
+    let owners_bucket = timed!(
+        "owner_breakdown(dir, stale 90d, 8) age-bucket owners",
+        service
+            .owner_breakdown(
+                &scan,
+                &OwnerBreakdownRequest {
+                    scope: Some(big_dir),
+                    stale_after_days: 90,
+                    now,
+                    limit: 8,
+                },
+            )
+            .unwrap(),
+        |b: &omnispace_lib::query::Breakdown<_>| b.items.len()
+    );
+    assert!(owners_bucket.items.len() <= 8);
+    let errors = timed!(
+        "scan_errors(200)",
+        service.scan_errors(&scan, page(0, 200)).unwrap(),
+        |p: &omnispace_lib::query::Page<_>| p.items.len()
+    );
+    assert!(errors.items.len() <= 200);
+
+    println!("\n{:<70} {:>10} {:>6}", "request", "elapsed", "rows");
+    for (label, elapsed, rows) in &timings {
+        println!("{label:<70} {elapsed:>10.1?} {rows:>6}");
+    }
+    let slowest = timings.iter().map(|t| t.1).max().unwrap();
+    println!("slowest request: {slowest:.1?}");
+    // Every result is bounded by what the UI asked for; nothing returned "all rows".
+    assert!(timings.iter().all(|t| t.2 <= 250));
+}
+
+/// Every scoped query starts with the same recursive CTE. It must run entirely
+/// inside a covering index once the scan is finalized: without
+/// `idx_nodes_dir_parent` the recursion reads the table row of *every* child
+/// just to test `object_type`, which is 3.25 s instead of 0.047 s for the whole
+/// tree of the 2M-row fixture (docs/adr/ADR-003).
+#[test]
+fn the_subtree_cte_of_a_finalized_scan_runs_inside_a_covering_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let spec = FixtureSpec::tiny(11);
+
+    // While the scan is running there are no secondary indexes at all, so the
+    // planner must be steered away from `idx_nodes_type_depth` by hand.
+    let db = ScanDb::create(
+        dir.join("cte.db"),
+        &new_scan("cte", &spec.root_display_path),
+    )
+    .unwrap();
+    let mut writer = ScanWriter::new(db).unwrap();
+    generate(&spec, &mut writer, 97, &ScanControl::new()).unwrap();
+    assert!(
+        !index_exists(writer.db().connection(), "idx_nodes_dir_parent"),
+        "secondary indexes are only built at finalize"
+    );
+    writer.finalize(ScanState::Completed, 2_000).unwrap();
+
+    let db = ScanDb::open_read_only(dir.join("cte.db")).unwrap();
+    assert!(index_exists(db.connection(), "idx_nodes_dir_parent"));
+    let plan = query_plan(
+        db.connection(),
+        "WITH RECURSIVE sub(id) AS (
+            SELECT 1 UNION ALL
+            SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE n2.object_type = 1
+         ) SELECT COUNT(*) FROM sub",
+    );
+    assert!(
+        plan.contains("COVERING INDEX idx_nodes_dir_parent"),
+        "the subtree recursion must stay inside the index; plan was:\n{plan}"
+    );
+
+    // The scoped queries themselves still answer correctly through it.
+    let service = SqliteQueryService::new(DirLocator(dir));
+    let scan = ScanId::new("cte");
+    let root_summary = service.scope_summary(&scan, None).unwrap();
+    let scoped = service.scope_summary(&scan, Some(NodeId(1))).unwrap();
+    assert_eq!(scoped.file_count, root_summary.file_count);
+    assert_eq!(scoped.logical_bytes, root_summary.logical_bytes);
+}
+
+fn index_exists(conn: &rusqlite::Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+fn query_plan(conn: &rusqlite::Connection, sql: &str) -> String {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.join("\n")
+}
+
+/// The query service caches one open connection per scan. Each holds a file
+/// handle and up to 64 MiB of SQLite page cache, so browsing many scans in one
+/// session must not grow it without limit (PRD PR-2).
+#[test]
+fn open_scan_connections_are_bounded_however_many_scans_are_queried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let ids: Vec<String> = (0..12).map(|i| format!("scan-{i}")).collect();
+    for (i, id) in ids.iter().enumerate() {
+        build_scan(&dir, id, &FixtureSpec::tiny(20 + i as u64));
+    }
+
+    let service = SqliteQueryService::new(DirLocator(dir));
+    for id in &ids {
+        let scan = ScanId::new(id.clone());
+        // Every scan still answers correctly, cached or reopened.
+        assert!(service.scope_summary(&scan, None).unwrap().file_count > 0);
+        assert!(
+            service.cached_connections() <= 4,
+            "connection cache grew unbounded"
+        );
+    }
+    assert_eq!(service.cached_connections(), 4);
+
+    // Re-querying an evicted scan simply reopens it.
+    let first = ScanId::new(ids[0].clone());
+    assert!(service.scope_summary(&first, None).unwrap().file_count > 0);
+    assert!(service.cached_connections() <= 4);
 }

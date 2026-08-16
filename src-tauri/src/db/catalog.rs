@@ -7,17 +7,20 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{ScanId, ScanMetadata, ScanProfile, ScanSource, ScanState, TargetKind};
+use crate::domain::{
+    ScanId, ScanMetadata, ScanPhase, ScanProfile, ScanSource, ScanState, TargetKind,
+};
 use crate::error::{AppError, AppResult};
 
 use super::codec::{enum_from_text, enum_to_text, u64_from_db, u64_to_db};
 use super::migrations::{apply_migrations, current_version, Migration};
 
 /// Versioned catalog schema. Append only.
-pub const CATALOG_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "catalog_core",
-    sql: r#"
+pub const CATALOG_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "catalog_core",
+        sql: r#"
 CREATE TABLE scans (
     scan_id         TEXT PRIMARY KEY NOT NULL,
     display_name    TEXT NOT NULL,
@@ -66,7 +69,19 @@ CREATE TABLE recent_imports (
     imported_at  INTEGER NOT NULL
 );
 "#,
-}];
+    },
+    // Lifecycle/recovery metadata: what the scan was doing and when it was
+    // last alive, so a crash can be described instead of guessed (PRD §12).
+    Migration {
+        version: 2,
+        name: "scan_lifecycle",
+        sql: r#"
+ALTER TABLE scans ADD COLUMN phase TEXT;
+ALTER TABLE scans ADD COLUMN heartbeat_at INTEGER;
+ALTER TABLE scans ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+];
 
 /// A row of `scans`. Mirrors the frontend `ScanSummary` minus live progress.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,8 +105,30 @@ pub struct CatalogScan {
     pub error_count: u64,
     /// Scan database path relative to the app data root.
     pub db_file: String,
+    /// Phase the scan was last seen in (`None` once terminal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ScanPhase>,
+    /// Unix ms of the last lifecycle heartbeat; how far a crashed scan got.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_at: Option<i64>,
+    /// Total time the scan spent paused.
+    #[serde(default)]
+    pub paused_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<AppError>,
+}
+
+/// Throttled progress write for a live scan (`update_scan_lifecycle`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanLifecycle {
+    pub state: ScanState,
+    pub phase: Option<ScanPhase>,
+    pub heartbeat_at: Option<i64>,
+    pub paused_ms: u64,
+    pub file_count: u64,
+    pub folder_count: u64,
+    pub logical_bytes: u64,
+    pub error_count: u64,
 }
 
 impl CatalogScan {
@@ -203,8 +240,10 @@ impl CatalogDb {
             "INSERT INTO scans (
                 scan_id, display_name, display_path, target_kind, profile, source, state,
                 started_at, completed_at, file_count, folder_count, logical_bytes,
-                allocated_bytes, error_count, db_file, failure_json
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                allocated_bytes, error_count, db_file, failure_json, phase, heartbeat_at,
+                paused_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                       ?17, ?18, ?19)
              ON CONFLICT(scan_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 display_path = excluded.display_path,
@@ -220,7 +259,10 @@ impl CatalogDb {
                 allocated_bytes = excluded.allocated_bytes,
                 error_count = excluded.error_count,
                 db_file = excluded.db_file,
-                failure_json = excluded.failure_json",
+                failure_json = excluded.failure_json,
+                phase = excluded.phase,
+                heartbeat_at = excluded.heartbeat_at,
+                paused_ms = excluded.paused_ms",
             params![
                 scan.scan_id.as_str(),
                 scan.display_name,
@@ -238,9 +280,39 @@ impl CatalogDb {
                 u64_to_db(scan.error_count),
                 scan.db_file,
                 failure_json,
+                scan.phase.map(|p| enum_to_text(&p)).transpose()?,
+                scan.heartbeat_at,
+                u64_to_db(scan.paused_ms),
             ],
         )?;
         Ok(())
+    }
+
+    /// Cheap lifecycle write for a running scan: state/phase/heartbeat and the
+    /// counters committed so far. Never touches the identity columns, so it
+    /// cannot resurrect a row deleted meanwhile.
+    pub fn update_scan_lifecycle(
+        &self,
+        scan_id: &ScanId,
+        lifecycle: &ScanLifecycle,
+    ) -> AppResult<bool> {
+        let updated = self.conn.execute(
+            "UPDATE scans SET state = ?2, phase = ?3, heartbeat_at = ?4, paused_ms = ?5,
+                file_count = ?6, folder_count = ?7, logical_bytes = ?8, error_count = ?9
+             WHERE scan_id = ?1",
+            params![
+                scan_id.as_str(),
+                enum_to_text(&lifecycle.state)?,
+                lifecycle.phase.map(|p| enum_to_text(&p)).transpose()?,
+                lifecycle.heartbeat_at,
+                u64_to_db(lifecycle.paused_ms),
+                u64_to_db(lifecycle.file_count),
+                u64_to_db(lifecycle.folder_count),
+                u64_to_db(lifecycle.logical_bytes),
+                u64_to_db(lifecycle.error_count),
+            ],
+        )?;
+        Ok(updated > 0)
     }
 
     pub fn get_scan(&self, scan_id: &ScanId) -> AppResult<Option<CatalogScan>> {
@@ -425,7 +497,7 @@ fn reject_secret_key(key: &str) -> AppResult<()> {
 const SCAN_SELECT: &str =
     "SELECT scan_id, display_name, display_path, target_kind, profile, source, state,
         started_at, completed_at, file_count, folder_count, logical_bytes, allocated_bytes,
-        error_count, db_file, failure_json FROM scans";
+        error_count, db_file, failure_json, phase, heartbeat_at, paused_ms FROM scans";
 
 fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
     let target_kind: String = r.get(3)?;
@@ -433,6 +505,7 @@ fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
     let source: String = r.get(5)?;
     let state: String = r.get(6)?;
     let failure_json: Option<String> = r.get(15)?;
+    let phase: Option<String> = r.get(16)?;
     let scan = (|| -> AppResult<CatalogScan> {
         let failure = failure_json
             .map(|j| serde_json::from_str::<AppError>(&j))
@@ -454,6 +527,9 @@ fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
             allocated_bytes: r.get::<_, Option<i64>>(12)?.map(u64_from_db),
             error_count: u64_from_db(r.get(13)?),
             db_file: r.get(14)?,
+            phase: phase.as_deref().map(enum_from_text).transpose()?,
+            heartbeat_at: r.get(17)?,
+            paused_ms: u64_from_db(r.get(18)?),
             failure,
         })
     })();
@@ -508,6 +584,9 @@ mod tests {
             allocated_bytes: None,
             error_count: 0,
             db_file: format!("scans/{id}.db"),
+            phase: Some(ScanPhase::Enumerating),
+            heartbeat_at: Some(started),
+            paused_ms: 0,
             failure: None,
         }
     }
@@ -516,7 +595,10 @@ mod tests {
     fn migrates_and_round_trips_scans() {
         let tmp = tempfile::tempdir().unwrap();
         let cat = CatalogDb::open(tmp.path().join("nested").join("catalog.db")).unwrap();
-        assert_eq!(cat.schema_version().unwrap(), 1);
+        assert_eq!(
+            cat.schema_version().unwrap(),
+            CATALOG_MIGRATIONS.last().unwrap().version
+        );
 
         cat.upsert_scan(&scan("a", 10)).unwrap();
         cat.upsert_scan(&scan("b", 20)).unwrap();

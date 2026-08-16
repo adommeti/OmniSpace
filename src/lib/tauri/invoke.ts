@@ -20,6 +20,9 @@ export const COMMANDS = {
   getScan: "get_scan",
   startScans: "start_scans",
   cancelScan: "cancel_scan",
+  pauseScan: "pause_scan",
+  resumeScan: "resume_scan",
+  getScanDiagnostics: "get_scan_diagnostics",
   // Query service (Phase 03)
   getScopeSummary: "get_scope_summary",
   listChildren: "list_children",
@@ -29,6 +32,7 @@ export const COMMANDS = {
   getAgeBreakdown: "get_age_breakdown",
   getOwnerBreakdown: "get_owner_breakdown",
   getScanErrors: "get_scan_errors",
+  getNodeAncestry: "get_node_ancestry",
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",

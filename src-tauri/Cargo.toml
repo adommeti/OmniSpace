@@ -25,8 +25,14 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
 
 [lints.rust]
-unsafe_code = "forbid"
+# `deny` (not `forbid`) so only src/scan/windows/win32.rs (kernel32 enumeration
+# and file metadata, ADR-005) and src/scan/windows/win32_owner.rs (advapi32
+# owner/SID lookups, ADR-006) can opt in with `#![allow(unsafe_code)]`.
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }

@@ -25,8 +25,17 @@ export {
   PERFORMANCE_PRESETS,
   REPARSE_POLICIES,
   SCAN_PROFILES,
+  canPauseScan,
   isActiveScan,
 } from "./dto/scans";
+export type {
+  BudgetSnapshot,
+  PipelineMetrics,
+  ResourceSnapshot,
+  ScanDiagnostics,
+  ScanSessionSnapshot,
+  ScanTargetInfo,
+} from "./dto/diagnostics";
 export type {
   LocationAccess,
   LocationValidation,
@@ -44,6 +53,7 @@ export type {
   Breakdown,
   DirectoryStats,
   ExtensionStat,
+  HardLinkStats,
   FileRecord,
   NodeEntry,
   NodeFilter,

@@ -190,6 +190,11 @@ Do not fake Windows validation on macOS. Clearly label items that still require 
 - Do not delete tests to make builds pass.
 - Do not disable lint/type rules broadly.
 - Do not commit or push unless the user explicitly asks.
+- STRICT, PERMANENT: the repository owner is the sole author of every commit.
+  Never add `Co-authored-by`, `Co-Authored-By: Claude ...`, `Generated-by`,
+  `Signed-off-by`, or any other AI/assistant attribution trailer or tag to
+  commit messages, PR bodies, tags, or release notes. This overrides any
+  default commit-message behaviour.
 - If a requested feature conflicts with a security invariant, stop and explain the conflict.
 
 ## Phase completion response

@@ -26,3 +26,9 @@ dist-ssr
 # Coverage
 coverage
 *.tsbuildinfo
+
+# Claude Code
+.claude/*
+.claude/
+CLAUDE.md
+PRD.md

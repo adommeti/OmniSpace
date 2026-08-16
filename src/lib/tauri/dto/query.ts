@@ -77,6 +77,12 @@ export interface AgeBucket {
 export interface OwnerStat {
   /** Raw SID string; `null` groups files whose owner was not collected. */
   ownerSid: string | null;
+  /**
+   * `DOMAIN\name` from the scan's cached SID resolution; `null` when the SID
+   * could not be resolved (deleted account, unreachable domain). The SID
+   * itself stays visible.
+   */
+  ownerName: string | null;
   fileCount: number;
   logicalBytes: number;
   allocatedBytesKnown: number;
@@ -131,6 +137,23 @@ export interface NodeEntry {
 }
 
 /** Rust `ScopeSummary`: rollup for a whole scan or a subtree. */
+/**
+ * Rust `HardLinkStats` (PRD FR-304). Every path entry stays a row and counts
+ * toward the entry/logical totals; `extra*` is what a physical
+ * (deduplicated-by-identity) interpretation would subtract. Only exact when
+ * `unresolvedEntries === 0`.
+ */
+export interface HardLinkStats {
+  /** File entries reporting a link count above one. */
+  linkEntries: number;
+  /** Multi-link entries without a usable identity (cannot be deduplicated). */
+  unresolvedEntries: number;
+  /** Entries beyond the first per identity within the scope. */
+  extraEntries: number;
+  extraLogicalBytes: number;
+  extraAllocatedBytes: number;
+}
+
 export interface ScopeSummary {
   scanId: string;
   nodeId: number | null;
@@ -138,9 +161,12 @@ export interface ScopeSummary {
   folderCount: number;
   logicalBytes: number;
   allocatedBytesKnown: number;
+  /** Files whose allocated size is unavailable; `> 0` means "Unavailable" for the total. */
   allocatedUnknownCount: number;
   errorCount: number;
   newestModifiedAt: number | null;
+  /** Zeros while the scan is still partial (computed from the finalized index). */
+  hardLinks: HardLinkStats;
   partial: boolean;
 }
 

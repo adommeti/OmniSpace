@@ -2,10 +2,12 @@
 //!
 //! Module boundaries (see `ARCHITECTURE.md` §3 and `docs/adr/ADR-001.md`):
 //!
-//! * `app_state` — managed state (storage dirs + query service) for commands.
+//! * `app_state` — managed state (storage dirs, catalog, query service, scan
+//!   manager) for commands.
 //! * `commands` — thin Tauri transport layer; no business logic.
 //! * `domain` — newtypes and core records shared by every service.
-//! * `scan` — orchestrator, `Scanner` trait, mock and Windows adapters.
+//! * `scan` — orchestrator, bounded pipeline, `Scanner` trait, mock and
+//!   Windows adapters, crash recovery.
 //! * `db` — SQLite (catalog + one DB per scan), migrations, batch writer.
 //! * `fixtures` — deterministic synthetic trees for tests and benchmarks.
 //! * `query` — sole read path for UI and AI.
@@ -28,9 +30,26 @@ pub mod query;
 pub mod scan;
 pub mod security;
 
+use std::sync::Arc;
+use std::time::Duration;
+
 pub use app_state::AppState;
 pub use error::{AppError, AppResult, ErrorCategory};
-use tauri::Manager;
+use scan::{ScanEvent, ScanEventSink};
+use tauri::{Emitter, Manager};
+
+/// Emits scan events to every webview (`scan://progress`, `scan://state`).
+struct TauriScanEvents(tauri::AppHandle);
+
+impl ScanEventSink for TauriScanEvents {
+    fn scan_event(&self, event: &ScanEvent) {
+        // A closed webview is not an error for the pipeline.
+        let _ = self.0.emit(event.channel(), event);
+    }
+}
+
+/// How long shutdown waits for cancelled scans to persist their partial state.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
 /// Build the Tauri application. Kept separate from `run` so tests and future
 /// integration harnesses can construct the builder without starting the loop.
@@ -38,7 +57,19 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
-            app.manage(AppState::new(root)?);
+            let events = Arc::new(TauriScanEvents(app.handle().clone()));
+            let state = AppState::with_events(root, events)?;
+            // Label scans interrupted by a previous crash. Runs off the main
+            // thread; large partial databases take seconds to finalize.
+            let recovery = state.clone();
+            std::thread::Builder::new()
+                .name("omnispace-scan-recovery".into())
+                .spawn(move || {
+                    if let Err(err) = recovery.recover_incomplete_scans() {
+                        eprintln!("scan recovery failed: {err}");
+                    }
+                })?;
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(commands::handler())
@@ -46,9 +77,33 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if let Err(err) = build_app().run(tauri::generate_context!()) {
-        // Nothing sensible can be done if the runtime cannot start; surface and exit.
-        eprintln!("error while running OmniSpace AI: {err}");
-        std::process::exit(1);
+    let app = match build_app().build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("error while building OmniSpace AI: {err}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            if let Some(state) = handle.try_state::<AppState>() {
+                shutdown_scans(&state);
+            }
+        }
+    });
+}
+
+/// Cancel running scans and give them a bounded grace period to finalize so
+/// their partial results are inspectable after restart. Anything still running
+/// afterwards is labelled by recovery on the next start.
+pub fn shutdown_scans(state: &AppState) {
+    state.scans.cancel_all();
+    let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+    for session in state.scans.list_sessions() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = state.scans.wait(&session.scan_id, remaining);
     }
 }

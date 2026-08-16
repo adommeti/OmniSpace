@@ -99,6 +99,15 @@ pub fn scan_errors(
     service(state).scan_errors(scan_id, page)
 }
 
+pub fn node_ancestry(
+    state: &AppState,
+    scan_id: &ScanId,
+    node_id: NodeId,
+) -> AppResult<Vec<NodeEntry>> {
+    validate_scan_id(scan_id)?;
+    service(state).node_ancestry(scan_id, node_id)
+}
+
 // ---------------------------------------------------------------------------
 // Tauri command wrappers (names mirrored in `src/lib/tauri/invoke.ts`)
 //
@@ -115,10 +124,7 @@ where
     T: Send + 'static,
     F: FnOnce(&AppState) -> AppResult<T> + Send + 'static,
 {
-    let snapshot = AppState {
-        dirs: state.dirs.clone(),
-        query: state.query.clone(),
-    };
+    let snapshot = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || f(&snapshot))
         .await
         .map_err(|e| {
@@ -209,12 +215,21 @@ pub async fn get_scan_errors(
     blocking(&state, move |s| scan_errors(s, &scan_id, page)).await
 }
 
+#[tauri::command]
+pub async fn get_node_ancestry(
+    state: State<'_, AppState>,
+    scan_id: ScanId,
+    node_id: NodeId,
+) -> AppResult<Vec<NodeEntry>> {
+    blocking(&state, move |s| node_ancestry(s, &scan_id, node_id)).await
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use crate::db::{NewScan, ScanDb, ScanWriter};
-    use crate::domain::{CancellationToken, ScanProfile, ScanState, TargetKind};
+    use crate::domain::{ScanControl, ScanProfile, ScanState, TargetKind};
     use crate::fixtures::{generate, FixtureManifest, FixtureSpec};
     use crate::query::{NodeFilter, MAX_PAGE_SIZE};
 
@@ -238,7 +253,7 @@ mod tests {
         )
         .unwrap();
         let mut writer = ScanWriter::new(db).unwrap();
-        let manifest = generate(&spec, &mut writer, 97, &CancellationToken::new()).unwrap();
+        let manifest = generate(&spec, &mut writer, 97, &ScanControl::new()).unwrap();
         writer
             .finalize(ScanState::CompletedWithErrors, 2_000)
             .unwrap();

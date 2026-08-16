@@ -1,5 +1,5 @@
 use crate::domain::{
-    CancellationToken, FileRecord, ScanErrorRecord, ScanOptions, ScanProgress, ScanTarget,
+    FileRecord, ScanControl, ScanErrorRecord, ScanOptions, ScanProgress, ScanTarget,
 };
 use crate::error::AppError;
 
@@ -52,14 +52,19 @@ pub struct ScanOutcome {
 /// Platform-agnostic enumeration contract (ARCHITECTURE.md §5).
 ///
 /// Implementations: `MockScanner` (dev/tests), `WindowsDirectoryScanner`
-/// (production, later phase). Implementations must be bounded (no unbounded
-/// spawn), cancellation-aware, and must preserve OS error codes.
+/// (production). Implementations must be bounded (no unbounded spawn),
+/// cancellation-aware, and must preserve OS error codes.
+///
+/// `control` carries both cancellation and the pause gate. Pause must be
+/// honoured at a *job* boundary — after a directory is fully enumerated and its
+/// handles are closed — so a paused scan keeps no filesystem handle open
+/// (important for SMB targets).
 pub trait Scanner: Send + Sync {
     fn scan(
         &self,
         target: &ScanTarget,
         options: &ScanOptions,
         sink: &mut dyn ScanSink,
-        cancellation: &CancellationToken,
+        control: &ScanControl,
     ) -> Result<ScanOutcome, ScanFailure>;
 }

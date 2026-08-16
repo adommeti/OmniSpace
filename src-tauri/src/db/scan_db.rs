@@ -8,17 +8,18 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use crate::domain::{ScanId, ScanMetadata, ScanProfile, ScanState, TargetKind};
+use crate::domain::{HardLinkStats, ScanId, ScanMetadata, ScanProfile, ScanState, TargetKind};
 use crate::error::{AppError, AppResult};
 
 use super::codec::{enum_from_text, enum_to_text, u64_from_db};
 use super::migrations::{apply_migrations, current_version, Migration};
 
 /// Versioned schema for a per-scan database. Append only; never edit a shipped step.
-pub const SCAN_DB_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "scan_core",
-    sql: r#"
+pub const SCAN_DB_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "scan_core",
+        sql: r#"
 CREATE TABLE scan_metadata (
     scan_id            TEXT PRIMARY KEY NOT NULL,
     root_display_path  TEXT NOT NULL,
@@ -85,7 +86,29 @@ CREATE INDEX idx_nodes_parent     ON nodes(parent_id);
 CREATE INDEX idx_nodes_type_depth ON nodes(object_type, depth);
 CREATE INDEX idx_errors_node      ON scan_errors(node_id);
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "enrichment_owner_names_and_link_stats",
+        sql: r#"
+ALTER TABLE scan_metadata ADD COLUMN allocated_unknown_count    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scan_metadata ADD COLUMN owner_state                TEXT    NOT NULL DEFAULT 'notCollected';
+ALTER TABLE scan_metadata ADD COLUMN link_entries               INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scan_metadata ADD COLUMN link_unresolved_entries    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scan_metadata ADD COLUMN link_extra_entries         INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scan_metadata ADD COLUMN link_extra_logical_bytes   INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scan_metadata ADD COLUMN link_extra_allocated_bytes INTEGER NOT NULL DEFAULT 0;
+
+-- Cached SID -> account resolution for this scan (PRD FR-403). `account` is
+-- NULL for SIDs that could not be resolved; the SID stays visible.
+CREATE TABLE owner_names (
+    sid         TEXT PRIMARY KEY NOT NULL,
+    account     TEXT,
+    resolved_at INTEGER NOT NULL
+);
+"#,
+    },
+];
 
 /// Secondary indexes created once at finalize (sorted bulk build is far cheaper
 /// than maintaining them during 2M random inserts: 131k → 37k rows/s measured).
@@ -111,6 +134,18 @@ pub const SCAN_DB_SECONDARY_INDEXES: &[(&str, &str)] = &[
     (
         "idx_nodes_owner",
         "CREATE INDEX IF NOT EXISTS idx_nodes_owner ON nodes(owner_sid, modified_at, logical_size, allocated_size) WHERE object_type <> 1",
+    ),
+    (
+        "idx_nodes_hardlink",
+        "CREATE INDEX IF NOT EXISTS idx_nodes_hardlink ON nodes(file_identity, logical_size, allocated_size) WHERE hard_link_count > 1",
+    ),
+    (
+        // Covers the subtree CTE every scoped query starts with. Without it
+        // the recursion has to read the table row of all 2M children just to
+        // test `object_type`: 3.25 s vs 0.047 s for the whole tree of the 2M
+        // fixture (docs/adr/ADR-003).
+        "idx_nodes_dir_parent",
+        "CREATE INDEX IF NOT EXISTS idx_nodes_dir_parent ON nodes(parent_id) WHERE object_type = 1",
     ),
 ];
 
@@ -235,6 +270,18 @@ impl ScanDb {
             )
             .with_path(path.to_string_lossy().into_owned()));
         }
+        if version < latest_scan_db_version() {
+            // Read-only handles never migrate; callers must open read/write
+            // once (recovery/import do) before serving queries.
+            return Err(AppError::database(
+                "SCAN_DB_SCHEMA_OUTDATED",
+                format!(
+                    "The scan database uses schema version {version}; open it read/write to migrate to {}",
+                    latest_scan_db_version()
+                ),
+            )
+            .with_path(path.to_string_lossy().into_owned()));
+        }
         check_core_tables(&conn, path)?;
         Ok(Self {
             conn,
@@ -275,7 +322,9 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
             "SELECT scan_id, root_display_path, root_internal_path, target_kind, profile,
                     started_at, completed_at, state, filesystem_type, volume_identity,
                     logical_bytes, allocated_bytes, file_count, folder_count, error_count,
-                    aggregates_ready
+                    aggregates_ready, allocated_unknown_count, owner_state, link_entries,
+                    link_unresolved_entries, link_extra_entries, link_extra_logical_bytes,
+                    link_extra_allocated_bytes
              FROM scan_metadata LIMIT 1",
             [],
             |r| {
@@ -296,6 +345,15 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
                     r.get::<_, i64>(13)?,
                     r.get::<_, i64>(14)?,
                     r.get::<_, i64>(15)?,
+                    r.get::<_, i64>(16)?,
+                    r.get::<_, String>(17)?,
+                    [
+                        r.get::<_, i64>(18)?,
+                        r.get::<_, i64>(19)?,
+                        r.get::<_, i64>(20)?,
+                        r.get::<_, i64>(21)?,
+                        r.get::<_, i64>(22)?,
+                    ],
                 ))
             },
         )
@@ -323,6 +381,15 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
         folder_count: u64_from_db(row.13),
         error_count: u64_from_db(row.14),
         aggregates_ready: row.15 != 0,
+        allocated_unknown_count: u64_from_db(row.16),
+        owner_state: enum_from_text(&row.17)?,
+        hard_links: HardLinkStats {
+            link_entries: u64_from_db(row.18[0]),
+            unresolved_entries: u64_from_db(row.18[1]),
+            extra_entries: u64_from_db(row.18[2]),
+            extra_logical_bytes: u64_from_db(row.18[3]),
+            extra_allocated_bytes: u64_from_db(row.18[4]),
+        },
     })
 }
 
@@ -463,11 +530,28 @@ mod tests {
                  CREATE VIEW nodes AS SELECT 1 AS id;",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.pragma_update(None, "user_version", latest_scan_db_version())
+                .unwrap();
         }
         assert_eq!(
             ScanDb::open_read_only(&crafted).unwrap_err().code,
             "SCAN_DB_SCHEMA_INVALID"
+        );
+        // Older-but-valid schema: read-only handles never migrate.
+        let outdated = tmp.path().join("outdated.db");
+        {
+            let conn = Connection::open(&outdated).unwrap();
+            conn.execute_batch(SCAN_DB_MIGRATIONS[0].sql).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        assert_eq!(
+            ScanDb::open_read_only(&outdated).unwrap_err().code,
+            "SCAN_DB_SCHEMA_OUTDATED"
+        );
+        // Read/write open migrates it forward.
+        assert_eq!(
+            ScanDb::open(&outdated).unwrap().schema_version().unwrap(),
+            latest_scan_db_version()
         );
 
         let empty = tmp.path().join("empty.db");

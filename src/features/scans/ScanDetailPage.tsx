@@ -1,39 +1,55 @@
-import { ArrowLeft, Square } from "lucide-react";
-import { useState } from "react";
+import { ArrowLeft, Pause, Play, Square } from "lucide-react";
+import { useCallback, useMemo, useState } from "react";
 
+import type { WorkspaceView } from "@/app/routes";
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { MetricCard } from "@/components/metric-card";
 import { ProgressRow } from "@/components/progress-row";
 import { EmptyState, ErrorState } from "@/components/states";
 import { ScanSourceBadge, ScanStateBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ScanWorkspace, workspaceStateFromRoute, type WorkspaceState } from "@/features/explorer";
 import { useNow } from "@/hooks/use-now";
-import { formatBytes } from "@/lib/formatting/bytes";
 import { formatDateTime, formatDuration } from "@/lib/formatting/date";
 import { formatCount } from "@/lib/formatting/number";
 import { SCAN_PROFILE_DESCRIPTORS } from "@/lib/scan-profiles";
 import { PHASE_LABELS } from "@/lib/scan-state";
-import { isActiveScan, toAppError } from "@/lib/tauri";
+import { canPauseScan, isActiveScan, toAppError } from "@/lib/tauri";
 
-import { useCancelScan, useScan } from "./hooks";
+import { useCancelScan, usePauseScan, useResumeScan, useScan } from "./hooks";
 import { scanProgressPercent } from "./progress";
 
 interface ScanDetailPageProps {
   scanId: string;
+  /** Workspace view/params from the route (restorable state lives in the URL). */
+  view?: WorkspaceView;
+  params?: Readonly<Record<string, string>>;
   onBack: () => void;
+  onWorkspaceChange: (next: WorkspaceState) => void;
 }
 
 /**
- * Scan workspace shell (UX_SPEC §6). Live header/progress now; the explorer,
- * analytics and error tabs plug in with the query phase.
+ * Scan detail = compact live header (state, progress, cancel) + the query-backed
+ * workspace (UX_SPEC §6): tree, breadcrumb, size toggle, files/treemap/analytics/errors.
  */
-export function ScanDetailPage({ scanId, onBack }: ScanDetailPageProps) {
+export function ScanDetailPage({
+  scanId,
+  view,
+  params,
+  onBack,
+  onWorkspaceChange,
+}: ScanDetailPageProps) {
   const scan = useScan(scanId);
   const cancel = useCancelScan();
+  const pause = usePauseScan();
+  const resume = useResumeScan();
   const now = useNow(1_000);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const workspaceState = useMemo(() => workspaceStateFromRoute(view, params), [view, params]);
+  const onStateChange = useCallback(
+    (next: WorkspaceState) => onWorkspaceChange(next),
+    [onWorkspaceChange],
+  );
 
   if (scan.isPending) {
     return (
@@ -63,59 +79,92 @@ export function ScanDetailPage({ scanId, onBack }: ScanDetailPageProps) {
   const s = scan.data;
   const active = isActiveScan(s);
   const cancelling = s.state === "cancelling";
+  const paused = s.state === "paused";
   const percent = scanProgressPercent(s);
   const phase = s.progress ? PHASE_LABELS[s.progress.phase] : undefined;
 
+  const hasData =
+    s.state !== "queued" && !(s.state === "failed" && s.fileCount === 0 && s.folderCount === 0);
+
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-4">
-      <nav
-        aria-label="Breadcrumb"
-        className="text-muted-foreground flex items-center gap-1 text-xs"
-      >
-        <Button variant="ghost" size="sm" className="-ml-2 h-7 px-2" onClick={onBack}>
+    <div className="flex h-full min-h-0 flex-col gap-3">
+      <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="-ml-2 h-7 px-2"
+          onClick={onBack}
+          aria-label="Back to scans"
+        >
           <ArrowLeft aria-hidden="true" /> Scans
         </Button>
-        <span aria-hidden="true">/</span>
-        <span className="text-foreground truncate font-medium">{s.displayName}</span>
-      </nav>
-
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 className="truncate text-lg font-semibold tracking-tight">{s.displayName}</h2>
-            <ScanStateBadge state={s.state} />
-            <ScanSourceBadge source={s.source} />
-          </div>
-          <p className="text-muted-foreground truncate font-mono text-xs" title={s.displayPath}>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+          <h2 className="truncate text-base font-semibold tracking-tight">{s.displayName}</h2>
+          <ScanStateBadge state={s.state} />
+          <ScanSourceBadge source={s.source} />
+          <span
+            className="text-muted-foreground hidden truncate font-mono text-xs lg:inline"
+            title={s.displayPath}
+          >
             {s.displayPath}
-          </p>
-          <p className="text-muted-foreground mt-1 text-xs">
-            {SCAN_PROFILE_DESCRIPTORS[s.profile].label} profile · started{" "}
-            {formatDateTime(s.startedAt)}
-            {s.completedAt && ` · finished ${formatDateTime(s.completedAt)}`}
-            {` · ${formatDuration(s.startedAt, s.completedAt, now)}`}
-          </p>
+          </span>
+          <span className="text-muted-foreground hidden text-xs xl:inline">
+            · {SCAN_PROFILE_DESCRIPTORS[s.profile].label} · started {formatDateTime(s.startedAt)} ·{" "}
+            {formatDuration(s.startedAt, s.completedAt, now)}
+          </span>
         </div>
         {active && (
-          <Button
-            variant="outline"
-            onClick={() => setConfirmOpen(true)}
-            disabled={cancelling}
-            aria-label={`Cancel scan ${s.displayName}`}
-          >
-            <Square aria-hidden="true" /> {cancelling ? "Cancelling…" : "Cancel scan"}
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            {paused ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => resume.mutate(s.scanId)}
+                aria-label={`Resume scan ${s.displayName}`}
+              >
+                <Play aria-hidden="true" /> Resume
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => pause.mutate(s.scanId)}
+                disabled={!canPauseScan(s) || s.pauseRequested === true}
+                title="Park the scan and release its workers; results stay browsable"
+                aria-label={`Pause scan ${s.displayName}`}
+              >
+                <Pause aria-hidden="true" /> {s.pauseRequested === true ? "Pausing…" : "Pause scan"}
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setConfirmOpen(true)}
+              disabled={cancelling}
+              aria-label={`Cancel scan ${s.displayName}`}
+            >
+              <Square aria-hidden="true" /> {cancelling ? "Cancelling…" : "Cancel scan"}
+            </Button>
+          </div>
         )}
       </header>
 
       {active && (
-        <div className="bg-card flex flex-col gap-2 rounded-lg border p-3">
+        <div className="bg-card flex shrink-0 flex-col gap-1 rounded-lg border px-3 py-2">
           <ProgressRow
             label={`Scan progress for ${s.displayName}`}
-            value={cancelling ? null : percent}
-            tone={cancelling ? "warning" : "default"}
-            caption={cancelling ? "Stopping and flushing committed batches…" : (phase ?? "Queued")}
-            detail={percent === null || cancelling ? undefined : `${Math.round(percent)}%`}
+            value={cancelling || paused ? null : percent}
+            tone={cancelling || paused ? "warning" : "default"}
+            caption={
+              cancelling
+                ? "Stopping and flushing committed batches…"
+                : paused
+                  ? `Paused · ${formatCount(s.fileCount)} files so far · workers released to other scans`
+                  : `${phase ?? "Queued"} · ${formatCount(s.fileCount)} files so far · results below are provisional`
+            }
+            detail={
+              percent === null || cancelling || paused ? undefined : `${Math.round(percent)}%`
+            }
           />
           {s.progress?.currentPath && (
             <p
@@ -130,59 +179,37 @@ export function ScanDetailPage({ scanId, onBack }: ScanDetailPageProps) {
         </div>
       )}
 
-      {s.failure && <ErrorState compact error={s.failure} title="Scan failed" />}
-
-      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
-        <MetricCard label="Files" value={formatCount(s.fileCount)} provisional={active} />
-        <MetricCard label="Folders" value={formatCount(s.folderCount)} provisional={active} />
-        <MetricCard
-          label="Logical size"
-          value={formatBytes(s.logicalBytes)}
-          hint={`Allocated ${formatBytes(s.allocatedBytes)}`}
-          provisional={active}
+      {s.failure && (
+        <ErrorState
+          compact
+          error={s.failure}
+          title={
+            s.state === "completedWithErrors"
+              ? "Scan ended early — everything scanned so far was kept"
+              : s.state === "failed"
+                ? "Scan failed"
+                : "Scan reported a problem"
+          }
         />
-        <MetricCard
-          label="Errors"
-          value={formatCount(s.errorCount)}
-          className={s.errorCount > 0 ? "border-warning/50" : undefined}
-          provisional={active}
-        />
-      </div>
+      )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Explorer</CardTitle>
-            <CardDescription>Folder tree, largest files and search for this scan.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              compact
-              title={active ? "Available when enumeration finishes" : "Available in a later phase"}
-              description="Tree and file grids are query-backed and land with the scan database phase."
-            />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle>Scan errors</CardTitle>
-            <CardDescription>
-              Inaccessible folders and other problems are preserved, never skipped silently.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <EmptyState
-              compact
-              title={
-                s.errorCount > 0
-                  ? `${formatCount(s.errorCount)} recorded so far`
-                  : "No errors recorded"
-              }
-              description="The full error list is available once per-scan databases are queryable."
-            />
-          </CardContent>
-        </Card>
-      </div>
+      {hasData ? (
+        <ScanWorkspace
+          scan={s}
+          state={workspaceState}
+          onStateChange={onStateChange}
+          className="min-h-0 flex-1"
+        />
+      ) : (
+        <EmptyState
+          title={s.state === "queued" ? "Waiting for a scan slot" : "No results were stored"}
+          description={
+            s.state === "queued"
+              ? "The workspace opens as soon as enumeration starts committing batches."
+              : "The scan failed before any folder was recorded, so there is nothing to explore."
+          }
+        />
+      )}
 
       <ConfirmDialog
         open={confirmOpen}

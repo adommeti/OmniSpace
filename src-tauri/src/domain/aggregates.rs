@@ -5,6 +5,50 @@ use serde::{Deserialize, Serialize};
 
 use super::{NodeId, ScanId, ScanProfile, ScanState, TargetKind};
 
+/// Progress of an optional post-enumeration enrichment pass (owner SIDs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EnrichmentState {
+    /// The profile did not ask for it.
+    #[default]
+    NotCollected,
+    /// Started but stopped early (cancelled/failed); some rows carry values.
+    Partial,
+    /// Every node was visited (individual lookups may still have failed and
+    /// are preserved as scan errors).
+    Complete,
+}
+
+/// Hard-link accounting for a scope (PRD FR-304, ARCHITECTURE.md §14).
+///
+/// Every path entry stays a row and counts toward the *entry/logical*
+/// totals. `extra_*` measures what a *physical* interpretation would remove:
+/// for each stable identity seen more than once inside the scope, all
+/// entries but the first. It is only computed from rows that carry a
+/// reliable identity; `unresolved_entries` counts multi-link files whose
+/// identity was unavailable and therefore could not be deduplicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HardLinkStats {
+    /// File entries reporting a link count above one.
+    pub link_entries: u64,
+    /// Multi-link entries without a usable identity (cannot be deduplicated).
+    pub unresolved_entries: u64,
+    /// Entries beyond the first per identity within the scope.
+    pub extra_entries: u64,
+    /// Logical bytes those extra entries repeat.
+    pub extra_logical_bytes: u64,
+    /// Known allocated bytes those extra entries repeat.
+    pub extra_allocated_bytes: u64,
+}
+
+impl HardLinkStats {
+    /// `true` when a physical (deduplicated) figure can be stated exactly.
+    pub fn physical_is_exact(&self) -> bool {
+        self.unresolved_entries == 0
+    }
+}
+
 /// Row of the per-scan `scan_metadata` table (ARCHITECTURE.md §8).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +71,11 @@ pub struct ScanMetadata {
     pub file_count: u64,
     pub folder_count: u64,
     pub error_count: u64,
+    /// Files whose allocated size is unavailable (`allocated_size IS NULL`).
+    /// Zero means `allocated_bytes` is exact for the whole scan.
+    pub allocated_unknown_count: u64,
+    pub owner_state: EnrichmentState,
+    pub hard_links: HardLinkStats,
     /// True once `directory_stats` has been materialised for the whole tree.
     pub aggregates_ready: bool,
 }
@@ -89,6 +138,10 @@ pub struct AgeBucket {
 pub struct OwnerStat {
     /// Raw SID string; `None` groups files whose owner was not collected.
     pub owner_sid: Option<String>,
+    /// `DOMAIN\name` from the cached SID resolution; `None` when the SID
+    /// could not be resolved (deleted account, unreachable domain) — the SID
+    /// itself stays visible.
+    pub owner_name: Option<String>,
     pub file_count: u64,
     pub logical_bytes: u64,
     pub allocated_bytes_known: u64,

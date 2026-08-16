@@ -3,17 +3,17 @@
 //! One cached read-only connection per scan (WAL lets it read while the scan's
 //! writer commits). Every statement is parameterised and every list is bounded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, Row};
 
-use crate::db::{AppDirs, ScanDb};
+use crate::db::{hard_link_stats, AppDirs, ScanDb};
 use crate::domain::{
-    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, NodeId, ObjectType, OwnerStat, ScanId,
-    ScanMetadata,
+    AgeBucket, DirectoryStats, ExtensionStat, FileRecord, HardLinkStats, NodeId, ObjectType,
+    OwnerStat, ScanId, ScanMetadata,
 };
 use crate::error::{AppError, AppResult};
 
@@ -21,7 +21,7 @@ use super::{
     AgeBreakdown, AgeBreakdownRequest, Breakdown, NodeEntry, NodeFilter, NodeSortKey,
     OwnerBreakdownRequest, Page, PageRequest, QueryService, ScanErrorEntry, ScopeSummary,
     SearchRequest, SearchResult, SearchTotals, SortDirection, SortSpec,
-    DEFAULT_AGE_THRESHOLDS_DAYS, MAX_BREAKDOWN_LIMIT,
+    DEFAULT_AGE_THRESHOLDS_DAYS, MAX_ANCESTRY_DEPTH, MAX_BREAKDOWN_LIMIT,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -38,16 +38,64 @@ impl ScanDbLocator for AppDirs {
     }
 }
 
+/// How many scan connections stay open at once.
+///
+/// Each one is an open file handle plus up to `cache_size` (64 MiB) of SQLite
+/// page cache, so the cache has to be bounded rather than grow with every scan
+/// the user ever opens (PRD PR-2: memory bounded by window sizes, not by
+/// retention). Comfortably more than the workspace (one scan) plus the compare
+/// views that will follow.
+const MAX_CACHED_CONNECTIONS: usize = 4;
+
+#[derive(Default)]
+struct ConnectionCache {
+    open: HashMap<ScanId, Arc<Mutex<ScanDb>>>,
+    /// Least-recently-used first.
+    order: VecDeque<ScanId>,
+}
+
+impl ConnectionCache {
+    fn touch(&mut self, scan_id: &ScanId) {
+        if let Some(pos) = self.order.iter().position(|id| id == scan_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(scan_id.clone());
+    }
+
+    fn remove(&mut self, scan_id: &ScanId) {
+        self.open.remove(scan_id);
+        if let Some(pos) = self.order.iter().position(|id| id == scan_id) {
+            self.order.remove(pos);
+        }
+    }
+
+    /// Insert and drop the least recently used entries over the cap. A handle
+    /// still in use by a running query stays alive through its `Arc`; only the
+    /// cache stops holding it.
+    fn insert(&mut self, scan_id: ScanId, db: Arc<Mutex<ScanDb>>) {
+        self.open.insert(scan_id.clone(), db);
+        self.touch(&scan_id);
+        while self.open.len() > MAX_CACHED_CONNECTIONS {
+            match self.order.pop_front() {
+                Some(oldest) => {
+                    self.open.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
 pub struct SqliteQueryService {
     locator: Box<dyn ScanDbLocator>,
-    connections: Mutex<HashMap<ScanId, Arc<Mutex<ScanDb>>>>,
+    connections: Mutex<ConnectionCache>,
 }
 
 impl SqliteQueryService {
     pub fn new(locator: impl ScanDbLocator + 'static) -> Self {
         Self {
             locator: Box::new(locator),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::new(ConnectionCache::default()),
         }
     }
 
@@ -59,17 +107,28 @@ impl SqliteQueryService {
             .remove(scan_id);
     }
 
+    /// Scan databases currently held open (bounded by `MAX_CACHED_CONNECTIONS`).
+    pub fn cached_connections(&self) -> usize {
+        self.connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .len()
+    }
+
     fn db(&self, scan_id: &ScanId) -> AppResult<Arc<Mutex<ScanDb>>> {
-        let mut map = self
+        let mut cache = self
             .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(db) = map.get(scan_id) {
-            return Ok(Arc::clone(db));
+        if let Some(db) = cache.open.get(scan_id) {
+            let db = Arc::clone(db);
+            cache.touch(scan_id);
+            return Ok(db);
         }
         let path = self.locator.locate(scan_id)?;
         let db = Arc::new(Mutex::new(ScanDb::open_read_only(&path)?));
-        map.insert(scan_id.clone(), Arc::clone(&db));
+        cache.insert(scan_id.clone(), Arc::clone(&db));
         Ok(db)
     }
 
@@ -104,13 +163,32 @@ const NODE_FROM: &str = "FROM nodes n LEFT JOIN directory_stats s ON s.node_id =
 /// Recursive CTE enumerating a directory subtree (directories only; files are
 /// then matched through `parent_id IN sub`). Binds one parameter.
 ///
-/// The unary `+` on `object_type` stops the planner from walking the
-/// `(object_type, depth)` index for every recursion step — measured at 82 s vs
-/// 0.4 s on the 2M-row fixture before `ANALYZE` statistics exist (ADR-003).
-const SUBTREE_CTE: &str = "WITH RECURSIVE sub(id) AS (
+/// Two forms, chosen by whether the scan has been finalized:
+///
+/// * **finalized** — `idx_nodes_dir_parent` (partial index on directory rows)
+///   covers the recursion, so it never leaves the index. Measured on the 2M-row
+///   fixture, whole-tree scope: 3.25 s → 0.047 s (ADR-003).
+/// * **running** — a scan in progress has no secondary indexes and no `ANALYZE`
+///   statistics. There the unary `+` is still required to keep the planner off
+///   `idx_nodes_type_depth`, which costs 82 s on the same tree.
+const SUBTREE_CTE_INDEXED: &str = "WITH RECURSIVE sub(id) AS (
+    SELECT ? UNION ALL
+    SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE n2.object_type = 1
+)";
+
+const SUBTREE_CTE_UNINDEXED: &str = "WITH RECURSIVE sub(id) AS (
     SELECT ? UNION ALL
     SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE +n2.object_type = 1
 )";
+
+/// `aggregates_ready` means finalize ran, so the secondary indexes exist.
+fn subtree_cte(aggregates_ready: bool) -> &'static str {
+    if aggregates_ready {
+        SUBTREE_CTE_INDEXED
+    } else {
+        SUBTREE_CTE_UNINDEXED
+    }
+}
 
 fn node_from_row(r: &Row<'_>) -> rusqlite::Result<NodeEntry> {
     let object_type = ObjectType::from_db(r.get(6)?);
@@ -163,18 +241,33 @@ fn to_i64(v: u64) -> i64 {
 }
 
 fn order_clause(sort: SortSpec) -> String {
+    order_clause_for(sort, false)
+}
+
+/// `files_only`: the result set cannot contain directories, so size sorts use
+/// the row's own columns instead of `COALESCE(rollup, own)`. That lets SQLite
+/// run a top-N sort over `nodes` alone (no `directory_stats` lookup per row):
+/// measured 0.25 s vs 3.7 s for "largest files first" over 2M rows.
+fn order_clause_for(sort: SortSpec, files_only: bool) -> String {
     let dir = match sort.direction {
         SortDirection::Asc => "ASC",
         SortDirection::Desc => "DESC",
     };
+    let (logical, allocated) = if files_only {
+        ("n.logical_size", "n.allocated_size")
+    } else {
+        (
+            "COALESCE(s.logical_bytes, n.logical_size)",
+            "COALESCE(s.allocated_bytes_known, n.allocated_size)",
+        )
+    };
     let expr = match sort.key {
         NodeSortKey::Name => "n.name COLLATE NOCASE".to_string(),
-        NodeSortKey::LogicalSize => "COALESCE(s.logical_bytes, n.logical_size)".to_string(),
+        NodeSortKey::LogicalSize => logical.to_string(),
         NodeSortKey::AllocatedSize => {
             // Unknown allocated sizes always sort last.
             return format!(
-                "COALESCE(s.allocated_bytes_known, n.allocated_size) IS NULL ASC, \
-                 COALESCE(s.allocated_bytes_known, n.allocated_size) {dir}, n.name COLLATE NOCASE ASC"
+                "{allocated} IS NULL ASC, {allocated} {dir}, n.name COLLATE NOCASE ASC"
             );
         }
         NodeSortKey::ModifiedAt => "n.modified_at".to_string(),
@@ -232,11 +325,18 @@ fn files_index_hint(scope: Option<NodeId>, aggregates_ready: bool, index: &str) 
 
 /// Build the scope prefix (CTE) and the scope predicate for descendants of
 /// `scope`. Returns `(cte_sql, cte_params)`; the predicate goes into `w`.
-fn apply_scope(scope: Option<NodeId>, w: &mut Where) -> (String, Vec<Value>) {
+fn apply_scope(
+    scope: Option<NodeId>,
+    aggregates_ready: bool,
+    w: &mut Where,
+) -> (String, Vec<Value>) {
     match scope {
         Some(id) => {
             w.push("n.parent_id IN (SELECT id FROM sub)", []);
-            (SUBTREE_CTE.to_string(), vec![Value::Integer(id.0)])
+            (
+                subtree_cte(aggregates_ready).to_string(),
+                vec![Value::Integer(id.0)],
+            )
         }
         None => (String::new(), Vec::new()),
     }
@@ -294,8 +394,11 @@ fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
         types.sort_unstable();
         types.dedup();
         let marks = vec!["?"; types.len()].join(", ");
+        // Unary `+` keeps the planner off `idx_nodes_type_depth`: probing that
+        // index for ~2M file rows costs 1.5 s of rowid lookups, a plain scan
+        // (or the parent-index scope probe) 0.25 s.
         w.push(
-            &format!("n.object_type IN ({marks})"),
+            &format!("+n.object_type IN ({marks})"),
             types.into_iter().map(Value::Integer),
         );
     }
@@ -373,6 +476,28 @@ fn query_nodes(conn: &Connection, sql: &str, params: &[Value]) -> AppResult<Vec<
 // ---------------------------------------------------------------------------
 
 impl QueryService for SqliteQueryService {
+    fn node_ancestry(&self, scan_id: &ScanId, node_id: NodeId) -> AppResult<Vec<NodeEntry>> {
+        self.with_db(scan_id, |conn, _meta| {
+            // Walk parent pointers upward (each hop is a primary-key lookup),
+            // then emit root-first. Bounded by MAX_ANCESTRY_DEPTH.
+            let sql = format!(
+                "WITH RECURSIVE up(id, parent_id, hop) AS (
+                    SELECT id, parent_id, 0 FROM nodes WHERE id = ?1
+                    UNION ALL
+                    SELECT n2.id, n2.parent_id, up.hop + 1 FROM nodes n2
+                    JOIN up ON n2.id = up.parent_id
+                    WHERE up.hop < {MAX_ANCESTRY_DEPTH}
+                 )
+                 SELECT {NODE_COLUMNS} {NODE_FROM} JOIN up ON up.id = n.id ORDER BY up.hop DESC"
+            );
+            let items = query_nodes(conn, &sql, &[Value::Integer(node_id.0)])?;
+            if items.is_empty() {
+                return Err(node_not_found(node_id));
+            }
+            Ok(items)
+        })
+    }
+
     fn scope_summary(&self, scan_id: &ScanId, node_id: Option<NodeId>) -> AppResult<ScopeSummary> {
         self.with_db(scan_id, |conn, meta| {
             let partial = meta.is_partial();
@@ -386,8 +511,15 @@ impl QueryService for SqliteQueryService {
                 allocated_unknown_count: 0,
                 error_count: 0,
                 newest_modified_at: None,
+                hard_links: HardLinkStats::default(),
                 partial,
             };
+            if meta.aggregates_ready {
+                summary.hard_links = match node_id {
+                    None => meta.hard_links,
+                    Some(id) => hard_link_stats(conn, Some(id.0))?,
+                };
+            }
             match (node_id, meta.aggregates_ready) {
                 (Some(id), true) => {
                     // Directory: one indexed row. File/reparse: its own values.
@@ -487,7 +619,7 @@ impl QueryService for SqliteQueryService {
                 (scope @ Some(_), false) => {
                     // Partial scan, subtree scope: aggregate live over the subtree.
                     let mut w = Where::default();
-                    let (cte, cte_params) = apply_scope(scope, &mut w);
+                    let (cte, cte_params) = apply_scope(scope, meta.aggregates_ready, &mut w);
                     let mut params = cte_params;
                     params.append(&mut w.params);
                     let sql = format!(
@@ -518,8 +650,9 @@ impl QueryService for SqliteQueryService {
                     summary.allocated_unknown_count = to_u64(row.4);
                     summary.newest_modified_at = row.5;
                     if let Some(id) = scope {
+                        let cte = subtree_cte(false);
                         let sql = format!(
-                            "{SUBTREE_CTE} SELECT COUNT(*) FROM scan_errors e
+                            "{cte} SELECT COUNT(*) FROM scan_errors e
                              WHERE e.node_id = ? OR e.node_id IN
                                 (SELECT n.id FROM nodes n WHERE n.parent_id IN (SELECT id FROM sub))"
                         );
@@ -577,7 +710,7 @@ impl QueryService for SqliteQueryService {
         let limit = clamp_limit(limit);
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(scope, &mut w);
+            let (cte, mut params) = apply_scope(scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(i64::from(limit)));
@@ -596,7 +729,7 @@ impl QueryService for SqliteQueryService {
         let page = request.page.clamped();
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, cte_params) = apply_scope(request.filter.scope, &mut w);
+            let (cte, cte_params) = apply_scope(request.filter.scope, meta.aggregates_ready, &mut w);
             apply_filter(&request.filter, &mut w)?;
             let mut params = cte_params;
             params.extend(w.params.iter().cloned());
@@ -623,9 +756,25 @@ impl QueryService for SqliteQueryService {
                 None
             };
 
+            // Two phases: pick the page's ids with the cheapest possible scan
+            // (files-only sorts touch `nodes` alone), then hydrate just those
+            // rows with their rollups. Ordering is repeated outside so the
+            // page comes back in sort order.
+            let files_only = !request.filter.object_types.is_empty()
+                && !request
+                    .filter
+                    .object_types
+                    .contains(&ObjectType::Directory);
+            let order = order_clause_for(request.sort, files_only);
+            let pick_from = if files_only {
+                "FROM nodes n"
+            } else {
+                NODE_FROM
+            };
             let sql = format!(
-                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM} {where_sql} ORDER BY {} LIMIT ? OFFSET ?",
-                order_clause(request.sort)
+                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM}
+                 WHERE n.id IN (SELECT n.id {pick_from} {where_sql} ORDER BY {order} LIMIT ? OFFSET ?)
+                 ORDER BY {order}"
             );
             params.push(Value::Integer(i64::from(page.limit)));
             params.push(Value::Integer(to_i64(page.offset)));
@@ -651,7 +800,7 @@ impl QueryService for SqliteQueryService {
         let limit = clamp_limit(limit);
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(scope, &mut w);
+            let (cte, mut params) = apply_scope(scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(i64::from(limit)));
@@ -705,7 +854,7 @@ impl QueryService for SqliteQueryService {
         }
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            let (cte, mut params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             // Bucket expression: -1 unknown, 0 newest ... k oldest.
@@ -777,21 +926,30 @@ impl QueryService for SqliteQueryService {
             .saturating_sub(i64::from(request.stale_after_days).saturating_mul(DAY_MS));
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(request.scope, &mut w);
+            let (cte, mut params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(stale_cutoff));
             params.push(Value::Integer(stale_cutoff));
             params.push(Value::Integer(i64::from(limit)));
             let hint = files_index_hint(request.scope, meta.aggregates_ready, "idx_nodes_owner");
+            // Names come from the per-scan SID cache (`owner_names`, filled by
+            // the enrichment pass); joining after the GROUP BY keeps the
+            // aggregate on the covering index and touches one row per owner.
             let sql = format!(
-                "{cte} SELECT n.owner_sid, COUNT(*), COALESCE(SUM(n.logical_size), 0),
-                        COALESCE(SUM(n.allocated_size), 0),
-                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN n.logical_size ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN 1 ELSE 0 END), 0)
-                 FROM nodes n {hint} {} GROUP BY n.owner_sid
-                 ORDER BY 3 DESC, 2 DESC, n.owner_sid LIMIT ?",
+                "{cte} SELECT g.owner_sid, g.n, g.logical, g.alloc, g.alloc_unknown,
+                        g.stale_logical, g.stale_n, o.account
+                 FROM (
+                    SELECT n.owner_sid AS owner_sid, COUNT(*) AS n,
+                        COALESCE(SUM(n.logical_size), 0) AS logical,
+                        COALESCE(SUM(n.allocated_size), 0) AS alloc,
+                        COALESCE(SUM(CASE WHEN n.allocated_size IS NULL THEN 1 ELSE 0 END), 0) AS alloc_unknown,
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN n.logical_size ELSE 0 END), 0) AS stale_logical,
+                        COALESCE(SUM(CASE WHEN n.modified_at < ? THEN 1 ELSE 0 END), 0) AS stale_n
+                    FROM nodes n {hint} {} GROUP BY n.owner_sid
+                    ORDER BY 3 DESC, 2 DESC, n.owner_sid LIMIT ?
+                 ) g LEFT JOIN owner_names o ON o.sid = g.owner_sid
+                 ORDER BY g.logical DESC, g.n DESC, g.owner_sid",
                 w.sql()
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -804,6 +962,7 @@ impl QueryService for SqliteQueryService {
                     allocated_unknown_count: to_u64(r.get(4)?),
                     stale_logical_bytes: to_u64(r.get(5)?),
                     stale_file_count: to_u64(r.get(6)?),
+                    owner_name: r.get(7)?,
                 })
             })?;
             let mut items = Vec::new();
@@ -872,5 +1031,25 @@ mod tests {
         let sql = order_clause(SortSpec::default());
         assert!(sql.starts_with("COALESCE(s.logical_bytes, n.logical_size) DESC"));
         assert!(sql.ends_with("n.id ASC"));
+    }
+
+    #[test]
+    fn files_only_sorts_use_row_columns_so_the_pick_query_needs_no_join() {
+        let files = order_clause_for(SortSpec::default(), true);
+        assert!(files.starts_with("n.logical_size DESC"));
+        assert!(!files.contains("s."));
+        let alloc = order_clause_for(
+            SortSpec {
+                key: NodeSortKey::AllocatedSize,
+                direction: SortDirection::Asc,
+            },
+            true,
+        );
+        assert_eq!(
+            alloc,
+            "n.allocated_size IS NULL ASC, n.allocated_size ASC, n.name COLLATE NOCASE ASC"
+        );
+        let mixed = order_clause_for(SortSpec::default(), false);
+        assert!(mixed.contains("COALESCE(s.logical_bytes, n.logical_size)"));
     }
 }

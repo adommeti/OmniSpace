@@ -4,6 +4,7 @@ import { AiPage } from "@/features/ai";
 import { AnalyticsPage } from "@/features/analytics";
 import { DuplicatesPage } from "@/features/duplicates";
 import { OperationsPage } from "@/features/operations";
+import { routeParamsFromWorkspaceState } from "@/features/explorer";
 import { ScanDetailPage, ScansPage } from "@/features/scans";
 import { SettingsPage } from "@/features/settings";
 import type { OmniSpaceBackend } from "@/lib/backend";
@@ -22,12 +23,28 @@ function RouteView({ route, onNavigate }: { route: AppRoute; onNavigate: (r: App
       return <HomePage onOpenScan={openScan} />;
     case "scans":
       return route.scanId ? (
-        <ScanDetailPage scanId={route.scanId} onBack={() => onNavigate({ id: "scans" })} />
+        <ScanDetailPage
+          key={route.scanId}
+          scanId={route.scanId}
+          view={route.view}
+          params={route.params}
+          onBack={() => onNavigate({ id: "scans" })}
+          onWorkspaceChange={(state) =>
+            onNavigate({
+              id: "scans",
+              scanId: route.scanId,
+              view: state.view,
+              params: routeParamsFromWorkspaceState(state),
+            })
+          }
+        />
       ) : (
         <ScansPage onOpenScan={openScan} />
       );
     case "analyze":
-      return <AnalyticsPage />;
+      return (
+        <AnalyticsPage onOpenScan={(scanId, view) => onNavigate({ id: "scans", scanId, view })} />
+      );
     case "duplicates":
       return <DuplicatesPage />;
     case "operations":

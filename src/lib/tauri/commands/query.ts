@@ -109,3 +109,11 @@ export function getScanErrors(args: {
     args,
   );
 }
+
+/** Root-to-node chain (node last); bounded by tree depth, never siblings. */
+export function getNodeAncestry(args: { scanId: string; nodeId: number }): Promise<NodeEntry[]> {
+  return invokeCommand<NodeEntry[], { scanId: string; nodeId: number }>(
+    COMMANDS.getNodeAncestry,
+    args,
+  );
+}

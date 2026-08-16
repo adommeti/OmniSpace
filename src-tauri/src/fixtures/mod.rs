@@ -7,7 +7,7 @@
 //! [`FixtureScanner`] adapts the same generator to the `Scanner` trait.
 
 use crate::domain::{
-    CancellationToken, FileRecord, NodeId, ObjectType, ScanErrorRecord, ScanOptions, ScanPhase,
+    FileRecord, NodeId, ObjectType, ScanControl, ScanErrorRecord, ScanOptions, ScanPhase,
     ScanProgress, ScanTarget,
 };
 use crate::error::AppError;
@@ -180,7 +180,7 @@ pub fn generate(
     spec: &FixtureSpec,
     sink: &mut dyn ScanSink,
     batch_size: usize,
-    cancellation: &CancellationToken,
+    control: &ScanControl,
 ) -> Result<FixtureManifest, ScanFailure> {
     let batch_size = batch_size.max(1);
     let mut rng = Rng::new(spec.seed);
@@ -194,6 +194,7 @@ pub fn generate(
         allocated_bytes: 0,
         records_committed: 0,
         errors: 0,
+        enriched_nodes: 0,
         current_path: None,
     };
 
@@ -243,7 +244,8 @@ pub fn generate(
 
     let mut next_id: i64 = 2;
     for i in 0..spec.directories {
-        if cancellation.is_cancelled() {
+        // Directory/file boundary: also the pause point (nothing is held open).
+        if !control.wait_while_paused() {
             return Err(ScanFailure::Cancelled);
         }
         // Prefer recent directories so the tree grows deep, but keep it bushy.
@@ -302,7 +304,8 @@ pub fn generate(
         .map(|(i, _)| i)
         .collect();
     for i in 0..spec.files {
-        if cancellation.is_cancelled() {
+        // Directory/file boundary: also the pause point (nothing is held open).
+        if !control.wait_while_paused() {
             return Err(ScanFailure::Cancelled);
         }
         let dir = &dirs[real_dirs[rng.below(real_dirs.len() as u64) as usize]];
@@ -544,9 +547,9 @@ impl Scanner for FixtureScanner {
         _target: &ScanTarget,
         options: &ScanOptions,
         sink: &mut dyn ScanSink,
-        cancellation: &CancellationToken,
+        control: &ScanControl,
     ) -> Result<ScanOutcome, ScanFailure> {
-        let manifest = generate(&self.spec, sink, options.batch_size, cancellation)?;
+        let manifest = generate(&self.spec, sink, options.batch_size, control)?;
         Ok(ScanOutcome {
             files_seen: manifest.file_count,
             folders_seen: manifest.folder_count,
@@ -590,9 +593,9 @@ mod tests {
     fn deterministic_and_consistent_with_manifest() {
         let spec = FixtureSpec::tiny(7);
         let mut a = CollectingSink::default();
-        let manifest_a = generate(&spec, &mut a, 64, &CancellationToken::new()).unwrap();
+        let manifest_a = generate(&spec, &mut a, 64, &ScanControl::new()).unwrap();
         let mut b = CollectingSink::default();
-        let manifest_b = generate(&spec, &mut b, 1_000, &CancellationToken::new()).unwrap();
+        let manifest_b = generate(&spec, &mut b, 1_000, &ScanControl::new()).unwrap();
         assert_eq!(
             a.records, b.records,
             "same seed → same rows regardless of batch size"
@@ -640,28 +643,16 @@ mod tests {
     #[test]
     fn different_seeds_differ_and_cancellation_stops() {
         let mut a = CollectingSink::default();
-        generate(
-            &FixtureSpec::tiny(1),
-            &mut a,
-            100,
-            &CancellationToken::new(),
-        )
-        .unwrap();
+        generate(&FixtureSpec::tiny(1), &mut a, 100, &ScanControl::new()).unwrap();
         let mut b = CollectingSink::default();
-        generate(
-            &FixtureSpec::tiny(2),
-            &mut b,
-            100,
-            &CancellationToken::new(),
-        )
-        .unwrap();
+        generate(&FixtureSpec::tiny(2), &mut b, 100, &ScanControl::new()).unwrap();
         assert_ne!(a.records, b.records);
 
-        let token = CancellationToken::new();
-        token.cancel();
+        let control = ScanControl::new();
+        control.cancel();
         let mut c = CollectingSink::default();
         assert_eq!(
-            generate(&FixtureSpec::tiny(1), &mut c, 100, &token),
+            generate(&FixtureSpec::tiny(1), &mut c, 100, &control),
             Err(ScanFailure::Cancelled)
         );
     }
