@@ -14,10 +14,24 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::db::{AppDirs, CatalogDb};
 use crate::error::AppResult;
 use crate::query::SqliteQueryService;
+#[cfg(not(windows))]
+use crate::scan::MockScannerFactory;
 use crate::scan::{
-    recover_incomplete_scans, MockScannerFactory, NoopEvents, RecoveredScan, ScanEventSink,
-    ScanManager, ScanResourceConfig, ScannerFactory, SCAN_RESOURCES_SETTING_KEY,
+    recover_incomplete_scans, NoopEvents, RecoveredScan, ScanEventSink, ScanManager,
+    ScanResourceConfig, ScannerFactory, SCAN_RESOURCES_SETTING_KEY,
 };
+
+/// Production scanner on Windows; the deterministic mock everywhere else
+/// (there is no non-Windows enumerator by design — see ADR-005).
+#[cfg(windows)]
+fn default_scanner_factory() -> Arc<dyn ScannerFactory> {
+    Arc::new(crate::scan::WindowsScannerFactory::default())
+}
+
+#[cfg(not(windows))]
+fn default_scanner_factory() -> Arc<dyn ScannerFactory> {
+    Arc::new(MockScannerFactory::default())
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -59,7 +73,7 @@ impl AppState {
             query,
             catalog,
             scans,
-            scanners: Arc::new(MockScannerFactory::default()),
+            scanners: default_scanner_factory(),
         })
     }
 

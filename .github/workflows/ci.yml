@@ -89,5 +89,8 @@ jobs:
         working-directory: src-tauri
       - run: cargo test
         working-directory: src-tauri
+      - name: Windows scanner integration tests (verbose so SKIP notes are visible)
+        run: cargo test --test windows_scanner -- --nocapture
+        working-directory: src-tauri
       - name: Build Tauri app (no bundle)
         run: pnpm tauri build --no-bundle

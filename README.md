@@ -9,14 +9,19 @@ Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
 
 ## Status
 
-Phases 00–04 done: shell and design system, add-location wizard against a
+Phases 00–05 done: shell and design system, add-location wizard against a
 simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
-writer, query service, typed query commands) and the scan orchestrator
-(bounded producer→writer pipeline, per-scan sessions, global worker budget,
-throttled `scan://*` events, crash recovery, `start_scans`/`cancel_scan`
-commands). Windows enumeration, duplicates, file operations, import/export
-and AI arrive in later phases. The production filesystem scanner is
-Windows-only; every platform currently scans deterministic mock trees.
+writer, query service, typed query commands), the scan orchestrator (bounded
+producer→writer pipeline, per-scan sessions, global worker budget, throttled
+`scan://*` events, crash recovery, `start_scans`/`cancel_scan` commands) and
+the native Windows enumerator (`FindFirstFileExW`-based, long-path/UNC/Unicode
+safe, bounded worker pool, reparse-aware, per-path Win32 errors). Phase 05 is
+implemented and unit-tested on every platform against a fake lister, but its
+Windows integration suite (`src-tauri/tests/windows_scanner.rs`) still has to
+pass on Windows before the phase is called complete. Enrichment (allocated
+size, owner SID, file identity), duplicates, file operations, import/export
+and AI arrive in later phases. On macOS/Linux the app scans deterministic
+mock trees.
 
 ## Prerequisites
 
@@ -72,6 +77,17 @@ cd src-tauri && cargo test --release --test scan_pipeline -- --ignored
 Scan resource bounds (batch size, queue depth, worker budget, progress event
 interval) live in `ScanResourceConfig` (`src-tauri/src/scan/config.rs`) and can
 be overridden through the catalog setting `scan.resources`; see `ADR-004`.
+The enumerator's own bounds (chunk size, worker↔scan-thread channel depth,
+worker ceiling, depth limit) are `EnumeratorConfig` in
+`src-tauri/src/scan/windows/enumerate.rs`; see `ADR-005`.
+
+Windows-only scanner integration tests (sandbox trees under `%TEMP%`; the
+permission test uses `icacls`, the junction test `mklink /J`, and the UNC test
+reads `OMNISPACE_TEST_UNC_ROOT` or tries `\\localhost\<drive>$`):
+
+```powershell
+cd src-tauri; cargo test --test windows_scanner
+```
 
 Build the desktop binary without an installer: `pnpm tauri build --no-bundle`.
 Installer (MSI/NSIS) generation is only authoritative from Windows CI.
@@ -119,10 +135,11 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
   src/db/            catalog.db + per-scan SQLite: migrations, ScanWriter, codec
   src/query/         QueryService trait + SQLite implementation (sole read path)
   src/scan/          ScanManager/sessions, bounded pipeline, worker budget, recovery, mock scanner
+  src/scan/windows/  Windows enumerator: path adapter, walker, reparse policy; win32.rs is the only unsafe/FFI code
   src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
   src/commands/      thin Tauri commands (app info, scans, query)
   examples/          query_bench (2M-row fixture + timings + query plans)
-  tests/             database + scan pipeline integration tests
+  tests/             database + scan pipeline integration tests; windows_scanner.rs (Windows only)
 docs/adr/            architecture decision records
 .github/workflows/   CI: ubuntu/macOS checks + Windows build job
 ```

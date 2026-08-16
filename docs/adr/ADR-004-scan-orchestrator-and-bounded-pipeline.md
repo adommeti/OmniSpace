@@ -25,8 +25,9 @@ scanners first.
    Tauri commands stay `async` and hop to `spawn_blocking`, so nothing here
    needs tokio and the manager is fully testable in plain `cargo test`.
    Queue occupancy is tracked with a signed counter updated before the
-   handoff, so `peak_queue_depth` is bounded by `queue_capacity_batches + 1`
-   (queued messages plus the one in flight) and can never underflow.
+   handoff, so `peak_queue_depth` is bounded by `queue_capacity_batches + 2`
+   (queued messages, the one in flight, and the one just received but not yet
+   uncounted) and can never underflow.
 2. **Every bound is explicit configuration** (`ScanResourceConfig`:
    `max_concurrent_scans`, `global_worker_budget`, `max_workers_per_scan`,
    `batch_size`, `queue_capacity_batches`, `progress_interval_ms`). Read from

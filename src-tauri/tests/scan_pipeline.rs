@@ -38,10 +38,11 @@ use omnispace_lib::AppResult;
 const WAIT: Duration = Duration::from_secs(60);
 
 /// `PipelineMetrics::peak_queue_depth` counts a message from the moment the
-/// scanner commits to sending it (before the channel handoff), so it may read
-/// `queue_capacity_batches + 1`: the queued messages plus the one being handed
-/// over. That is the documented bound (`src/scan/pipeline.rs`, `QueueStats`).
-const REPORTED_QUEUE_DEPTH_SLACK: usize = 1;
+/// scanner commits to sending it (before the channel handoff) until the writer
+/// has *received and uncounted* it, so it may read `queue_capacity_batches + 2`:
+/// the queued messages, the one being handed over, and the one just received.
+/// That is the documented bound (`src/scan/pipeline.rs`, `QueueStats`).
+const REPORTED_QUEUE_DEPTH_SLACK: usize = 2;
 
 // ---------------------------------------------------------------------------
 // Helpers

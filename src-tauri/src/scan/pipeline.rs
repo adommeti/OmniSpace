@@ -128,7 +128,8 @@ enum Message {
 /// the moment it commits to sending (before the handoff) and the consumer
 /// uncounts after `recv`, so the two updates never pair up exactly: the
 /// counter is signed (transient negatives are fine) and `peak` may legitimately
-/// read `capacity + 1` (queued messages plus the one being handed over).
+/// read `capacity + 2` (queued messages, the one being handed over, and the
+/// one already received but not yet uncounted).
 #[derive(Debug, Default)]
 struct QueueStats {
     depth: AtomicIsize,
@@ -626,7 +627,7 @@ mod tests {
         assert_eq!(view.batches, 3);
         assert_eq!(view.finalized, Some((ScanState::Completed, 42)));
         assert_eq!(out.metrics.records_written, 25);
-        assert!(out.metrics.peak_queue_depth <= 3, "{:?}", out.metrics);
+        assert!(out.metrics.peak_queue_depth <= 4, "{:?}", out.metrics);
         // Throttled: with a 10 s interval only the first batch and the forced
         // final publish fire.
         assert_eq!(events.len(), 2);
@@ -701,7 +702,7 @@ mod tests {
         assert_eq!(out.state, ScanState::Completed);
         assert_eq!(view.records, 400);
         assert!(out.metrics.backpressure_waits > 0, "{:?}", out.metrics);
-        assert!(out.metrics.peak_queue_depth <= 4, "{:?}", out.metrics);
+        assert!(out.metrics.peak_queue_depth <= 5, "{:?}", out.metrics);
     }
 
     #[test]

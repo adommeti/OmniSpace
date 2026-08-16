@@ -16,7 +16,6 @@ pub mod recovery;
 pub mod summary;
 pub mod time;
 pub mod traits;
-#[cfg(windows)]
 pub mod windows;
 
 pub use api::{
@@ -35,3 +34,6 @@ pub use pipeline::{PipelineConfig, PipelineMetrics, PipelineWriter, ProgressCell
 pub use recovery::{recover_incomplete_scans, RecoveredScan};
 pub use summary::{ScanEvent, ScanEventKind, ScanSummary};
 pub use traits::{ScanFailure, ScanOutcome, ScanSink, Scanner};
+#[cfg(windows)]
+pub use windows::WindowsScannerFactory;
+pub use windows::{EnumeratorConfig, WindowsDirectoryScanner};
