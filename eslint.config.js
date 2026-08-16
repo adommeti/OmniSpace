@@ -59,7 +59,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["*.config.{js,ts}"],
+    files: ["*.config.{js,ts}", "scripts/**/*.{js,mjs}"],
     languageOptions: {
       globals: globals.node,
     },

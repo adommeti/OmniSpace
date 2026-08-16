@@ -46,12 +46,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf build-essential curl wget file libxdo-dev libssl-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(grep -E '^[[:space:]]*channel[[:space:]]*=' rust-toolchain.toml \
+            | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml has no channel entry" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Confirm the pinned toolchain is the one running
+        shell: bash
+        run: |
+          expected='${{ steps.rust-toolchain.outputs.channel }}'
+          actual=$(rustc --version | cut -d' ' -f2)
+          if [ "$actual" != "$expected" ]; then
+            echo "rust-toolchain.toml pins $expected but rustc is $actual" >&2
+            exit 1
+          fi
+          echo "rustc $actual (pinned $expected)"
       - run: cargo fmt --all --check
         working-directory: src-tauri
       - run: cargo clippy --all-targets -- -D warnings
@@ -65,10 +87,12 @@ jobs:
         working-directory: src-tauri
 
   windows:
-    # Placeholder Windows job: compiles the Tauri app on Windows so platform-specific
-    # code (src-tauri/src/scan/windows) is exercised. Win32 integration tests and
-    # installer packaging are added in later phases. This job is authoritative for
-    # anything Windows-specific; macOS/Linux jobs cannot validate it.
+    # The only job that compiles `#[cfg(windows)]` code at all. The Linux and
+    # macOS jobs cannot: those files are not in their build graph, so a green
+    # `pnpm check` on a dev machine says nothing about them. Cross-checking from
+    # a unix host was evaluated and rejected (ADR-011). Treat this job as the
+    # gate for anything Windows-specific -- both that it compiles and that its
+    # assertions actually hold.
     name: Windows build
     runs-on: windows-latest
     steps:
@@ -78,13 +102,38 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(grep -E '^[[:space:]]*channel[[:space:]]*=' rust-toolchain.toml \
+            | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml has no channel entry" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+      - name: Confirm the pinned toolchain is the one running
+        shell: bash
+        run: |
+          expected='${{ steps.rust-toolchain.outputs.channel }}'
+          actual=$(rustc --version | cut -d' ' -f2)
+          if [ "$actual" != "$expected" ]; then
+            echo "rust-toolchain.toml pins $expected but rustc is $actual" >&2
+            exit 1
+          fi
+          echo "rustc $actual (pinned $expected)"
       - run: pnpm install --frozen-lockfile
+      # First real compile of every `#[cfg(windows)]` line in the tree: no other
+      # job in this workflow type-checks them (see CONTRIBUTING.md). Kept ahead
+      # of the tests and the build so that failure arrives in minutes.
       - run: cargo clippy --all-targets -- -D warnings
         working-directory: src-tauri
       - run: cargo test
