@@ -17,8 +17,9 @@ import type { OmniSpaceBackend } from "./types";
  * Real backend: thin mapping onto typed Tauri command wrappers. Scan lifecycle
  * (`list_scans`, `get_scan`, `start_scans`, `cancel_scan`, `scan://*` events)
  * and the query family exist in Rust (Phases 03–04, mock scanner on every
- * platform until the Windows enumerator lands); location/settings commands
- * still reject with a typed `AppError` from the IPC layer.
+ * platform until the Windows enumerator lands); location and settings
+ * commands are backed by the catalog DB, with volume enumeration returning
+ * an empty list on non-Windows platforms by design (see ADR-005).
  */
 export function createTauriBackend(): OmniSpaceBackend {
   return {

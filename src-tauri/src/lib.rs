@@ -30,6 +30,7 @@ pub mod enrichment;
 pub mod error;
 pub mod fixtures;
 pub mod import_export;
+pub mod locations;
 pub mod operations;
 pub mod query;
 pub mod scan;
