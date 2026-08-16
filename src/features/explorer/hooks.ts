@@ -142,6 +142,13 @@ export function useChildPages(
   });
 }
 
+/**
+ * One page of `search_nodes`. `poll` keeps a still-running scan's results
+ * fresh; pass `false` for a query the user is not looking at — the page-0
+ * request that only exists to carry the totals would otherwise re-run its
+ * `COUNT`/`SUM` over the whole filtered set every few seconds while the user
+ * reads page 7, on the same connection the rest of the workspace shares.
+ */
 export function useSearch(
   scanId: string,
   filter: NodeFilter,
@@ -149,6 +156,7 @@ export function useSearch(
   page: PageRequest,
   includeTotals: boolean,
   enabled = true,
+  poll = true,
 ) {
   const backend = useBackend();
   return useQuery({
@@ -156,7 +164,7 @@ export function useSearch(
     queryFn: () => backend.searchNodes({ scanId, request: { filter, sort, page, includeTotals } }),
     enabled,
     placeholderData: keepPreviousData,
-    refetchInterval: (q) => partialRefetch(q.state.data?.page),
+    refetchInterval: (q) => (poll ? partialRefetch(q.state.data?.page) : false),
   });
 }
 

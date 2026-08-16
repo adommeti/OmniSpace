@@ -64,7 +64,9 @@ export function FilesView() {
   const page: PageRequest = { offset: state.page * pageSize, limit: pageSize };
   const firstPage: PageRequest = { offset: 0, limit: pageSize };
   // Page 0 always carries totals (one COUNT per filter); later pages reuse them.
-  const first = useSearch(scan.scanId, filter, state.sort, firstPage, true);
+  // It only polls while it *is* the visible page: a running scan would
+  // otherwise re-count the whole filtered set every 4 s behind the user's back.
+  const first = useSearch(scan.scanId, filter, state.sort, firstPage, true, true, state.page === 0);
   const rest = useSearch(scan.scanId, filter, state.sort, page, false, state.page > 0);
   const current = state.page === 0 ? first : rest;
   const totals = first.data?.totals;
