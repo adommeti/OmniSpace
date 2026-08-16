@@ -11,8 +11,11 @@
 //! * `db` — SQLite (catalog + one DB per scan), migrations, batch writer.
 //! * `fixtures` — deterministic synthetic trees for tests and benchmarks.
 //! * `query` — sole read path for UI and AI.
-//! * `duplicates`, `operations`, `ai`, `import_export`, `security`,
-//!   `enrichment`, `diagnostics` — service interfaces filled in later phases.
+//! * `duplicates` — staged, explicit duplicate detection: size candidates,
+//!   optional fingerprint, SHA-256, optional byte verification, with its own
+//!   results database per run.
+//! * `operations`, `ai`, `import_export`, `security`, `enrichment`,
+//!   `diagnostics` — service interfaces filled in later phases.
 
 pub mod ai;
 pub mod app_state;
@@ -34,6 +37,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use app_state::AppState;
+use duplicates::{DuplicateEvent, DuplicateEventSink};
 pub use error::{AppError, AppResult, ErrorCategory};
 use scan::{ScanEvent, ScanEventSink};
 use tauri::{Emitter, Manager};
@@ -48,6 +52,15 @@ impl ScanEventSink for TauriScanEvents {
     }
 }
 
+/// Emits duplicate-run events (`duplicates://progress`, `duplicates://state`).
+struct TauriDuplicateEvents(tauri::AppHandle);
+
+impl DuplicateEventSink for TauriDuplicateEvents {
+    fn emit(&self, event: DuplicateEvent) {
+        let _ = self.0.emit(event.channel(), &event);
+    }
+}
+
 /// How long shutdown waits for cancelled scans to persist their partial state.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -58,7 +71,8 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             let events = Arc::new(TauriScanEvents(app.handle().clone()));
-            let state = AppState::with_events(root, events)?;
+            let duplicate_events = Arc::new(TauriDuplicateEvents(app.handle().clone()));
+            let state = AppState::with_events(root, events, duplicate_events)?;
             // Label scans interrupted by a previous crash. Runs off the main
             // thread; large partial databases take seconds to finalize.
             let recovery = state.clone();

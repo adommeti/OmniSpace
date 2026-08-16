@@ -1,11 +1,13 @@
 import type {
   AppError,
   AppSettings,
+  DuplicateRunConfig,
   LocationAccess,
   LocationValidation,
   SavedLocation,
   SavedLocationPatch,
   SaveLocationRequest,
+  StartDuplicateRunRequest,
   StartScansRequest,
   StartScansResponse,
   TargetKind,
@@ -15,6 +17,7 @@ import { AppErrorException, DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "@/l
 import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
+import { MockDuplicateEngine } from "./duplicates";
 import { MockScanEngine, type MockResourceConfig } from "./engine";
 import { MockQueryEngine } from "./query";
 import { MOCK_VOLUMES, createSeedLocations, createSeedScans } from "./seed";
@@ -33,7 +36,10 @@ export interface MockBackendOptions {
 
 export interface MockBackend extends OmniSpaceBackend {
   readonly kind: "mock";
-  /** Advance every active scan by `steps` simulated ticks (tests/dev tooling). */
+  /**
+   * Advance every active scan and duplicate analysis by `steps` simulated
+   * ticks (tests/dev tooling).
+   */
   tick(steps?: number): void;
   /** Pretend the target of `scanId` went offline mid-scan (tests/dev tooling). */
   simulateDisconnect(scanId: string): void;
@@ -46,6 +52,25 @@ const LOCATIONS_KEY = "omnispace.mock.saved-locations.v1";
 
 function validationError(code: string, message: string, path?: string): AppError {
   return { code, category: "validation", message, retryable: false, path };
+}
+
+/** Duplicate-run refusals carry the same codes as the Rust engine. */
+function duplicateError(error: unknown): AppError {
+  const code = error instanceof Error ? error.message : "DUPLICATE_RUN_NOT_FOUND";
+  const messages: Record<string, string> = {
+    DUPLICATE_RUN_NOT_FOUND: "That duplicate analysis does not exist.",
+    DUPLICATE_RUN_IN_PROGRESS:
+      "A duplicate analysis is already running; cancel it before starting another.",
+    DUPLICATE_RUN_ACTIVE: "Cancel the analysis before deleting it.",
+    DUPLICATE_GROUP_NOT_FOUND: "No such duplicate group in this run.",
+    NO_DUPLICATE_SCOPES: "Select at least one scan or folder to analyse.",
+  };
+  return {
+    code,
+    category: "validation",
+    message: messages[code] ?? "The duplicate analysis could not be updated.",
+    retryable: false,
+  };
 }
 
 /** Engine lifecycle refusals carry the same codes as the Rust orchestrator. */
@@ -164,6 +189,14 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
 
   const query = new MockQueryEngine({ getScan: (id) => engine.get(id) }, now);
 
+  const duplicates = new MockDuplicateEngine(
+    {
+      candidates: (scanId, nodeId, minSizeBytes) =>
+        query.duplicateCandidates(scanId, nodeId, minSizeBytes).map((c) => ({ ...c, scanId })),
+    },
+    now,
+  );
+
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
 
@@ -183,11 +216,21 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     }
   };
 
+  /** Duplicate calls: engine refusals become typed `AppError`s, like Rust. */
+  const runDuplicate = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(new AppErrorException(duplicateError(error)));
+    }
+  };
+
   const ensureTimer = () => {
     if (tickMs === null || tickMs <= 0 || timer !== undefined) return;
     timer = setInterval(() => {
       engine.tick();
-      if (!engine.hasActiveScans() && timer !== undefined) {
+      duplicates.tick();
+      if (!engine.hasActiveScans() && !duplicates.hasActiveRuns() && timer !== undefined) {
         clearInterval(timer);
         timer = undefined;
       }
@@ -501,6 +544,26 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
 
     onScanEvent: (listener) => engine.onEvent(listener),
+    onDuplicateEvent: (listener) => duplicates.onEvent(listener),
+
+    startDuplicateRun: (request: StartDuplicateRunRequest) => {
+      try {
+        const started = duplicates.start(request.config as DuplicateRunConfig);
+        ensureTimer();
+        return delay(started);
+      } catch (error) {
+        return Promise.reject(new AppErrorException(duplicateError(error)));
+      }
+    },
+    cancelDuplicateRun: (runId) => runDuplicate(() => duplicates.cancel(runId)),
+    listDuplicateRuns: () => delay(duplicates.list()),
+    getDuplicateRun: (runId) => runDuplicate(() => duplicates.get(runId)),
+    deleteDuplicateRun: (runId) => runDuplicate(() => duplicates.delete(runId)),
+    getDuplicateGroups: ({ runId, page }) => runDuplicate(() => duplicates.groupsPage(runId, page)),
+    getDuplicateGroupFiles: ({ runId, groupId, page }) =>
+      runDuplicate(() => duplicates.groupFilesPage(runId, groupId, page)),
+    getDuplicateFailures: ({ runId, page }) =>
+      runDuplicate(() => duplicates.failuresPage(runId, page)),
 
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
     listChildren: ({ scanId, parentId, sort, page }) =>
@@ -524,7 +587,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
 
     tick(steps = 1) {
-      for (let i = 0; i < steps; i++) engine.tick();
+      for (let i = 0; i < steps; i++) {
+        engine.tick();
+        duplicates.tick();
+      }
     },
 
     simulateDisconnect(scanId) {
@@ -534,6 +600,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     dispose() {
       if (timer !== undefined) clearInterval(timer);
       timer = undefined;
+      duplicates.dispose();
     },
   };
   return backend;

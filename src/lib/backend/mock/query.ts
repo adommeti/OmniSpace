@@ -994,6 +994,34 @@ export class MockQueryEngine {
     return chain.reverse();
   }
 
+  /**
+   * Files a duplicate run would consider (PRD FR-803 stage A). Metadata only:
+   * the mock has no file contents, so the duplicate engine simulates the
+   * hashing stages on top of this list.
+   */
+  duplicateCandidates(
+    scanId: string,
+    scope: number | null | undefined,
+    minSizeBytes: number,
+  ): {
+    nodeId: number;
+    displayPath: string;
+    size: number;
+    modifiedAt: number | null;
+    ownerSid: string | null;
+  }[] {
+    const { tree } = this.open(scanId);
+    return this.filesInScope(tree, scope)
+      .filter((n) => n.record.logicalSize >= Math.max(1, minSizeBytes))
+      .map((n) => ({
+        nodeId: n.record.nodeId,
+        displayPath: n.record.displayPath,
+        size: n.record.logicalSize,
+        modifiedAt: n.record.modifiedAt ?? null,
+        ownerSid: n.record.ownerSid ?? null,
+      }));
+  }
+
   scanErrors(scanId: string, page: PageRequest): Page<ScanErrorEntry> {
     const { tree, ready } = this.open(scanId);
     const p = clampPage(page);

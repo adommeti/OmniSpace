@@ -33,6 +33,15 @@ export const COMMANDS = {
   getOwnerBreakdown: "get_owner_breakdown",
   getScanErrors: "get_scan_errors",
   getNodeAncestry: "get_node_ancestry",
+  // Duplicates (Phase 09)
+  startDuplicateRun: "start_duplicate_run",
+  cancelDuplicateRun: "cancel_duplicate_run",
+  listDuplicateRuns: "list_duplicate_runs",
+  getDuplicateRun: "get_duplicate_run",
+  deleteDuplicateRun: "delete_duplicate_run",
+  getDuplicateGroups: "get_duplicate_groups",
+  getDuplicateGroupFiles: "get_duplicate_group_files",
+  getDuplicateFailures: "get_duplicate_failures",
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",

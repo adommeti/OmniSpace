@@ -8,7 +8,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    ScanId, ScanMetadata, ScanPhase, ScanProfile, ScanSource, ScanState, TargetKind,
+    DuplicateProgress, DuplicateRunId, DuplicateRunState, ScanId, ScanMetadata, ScanPhase,
+    ScanProfile, ScanSource, ScanState, TargetKind,
 };
 use crate::error::{AppError, AppResult};
 
@@ -79,6 +80,40 @@ CREATE TABLE recent_imports (
 ALTER TABLE scans ADD COLUMN phase TEXT;
 ALTER TABLE scans ADD COLUMN heartbeat_at INTEGER;
 ALTER TABLE scans ADD COLUMN paused_ms INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
+    // Duplicate runs are cross-scan, so their index lives here rather than in
+    // any one scan database; the groups themselves live in a per-run database
+    // under `duplicates/` (ADR-009).
+    Migration {
+        version: 3,
+        name: "duplicate_runs",
+        sql: r#"
+CREATE TABLE duplicate_runs (
+    run_id          TEXT PRIMARY KEY NOT NULL,
+    state           TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    completed_at    INTEGER,
+    -- Denormalised scope list so the runs list needs no per-scan lookup, and
+    -- still reads correctly after one of the scans is deleted.
+    scope_summary   TEXT NOT NULL DEFAULT '',
+    scope_count     INTEGER NOT NULL DEFAULT 0,
+    min_size_bytes  INTEGER NOT NULL DEFAULT 0,
+    verify_bytes    INTEGER NOT NULL DEFAULT 0,
+    algorithm       TEXT NOT NULL DEFAULT '',
+    candidate_files INTEGER NOT NULL DEFAULT 0,
+    candidate_bytes INTEGER NOT NULL DEFAULT 0,
+    hashed_files    INTEGER NOT NULL DEFAULT 0,
+    bytes_read      INTEGER NOT NULL DEFAULT 0,
+    failure_count   INTEGER NOT NULL DEFAULT 0,
+    group_count     INTEGER NOT NULL DEFAULT 0,
+    duplicate_files INTEGER NOT NULL DEFAULT 0,
+    redundant_bytes INTEGER NOT NULL DEFAULT 0,
+    -- Path of the run database relative to the app data root.
+    db_file         TEXT NOT NULL,
+    failure_json    TEXT
+);
+CREATE INDEX idx_duplicate_runs_started ON duplicate_runs(started_at DESC);
 "#,
     },
 ];
@@ -159,6 +194,30 @@ pub struct SavedLocationRow {
     /// `available` | `unavailable` | `denied` | `unknown`; matches the TS `LocationAccess`.
     pub access: String,
     pub created_at: i64,
+}
+
+/// A row of `duplicate_runs`: the catalog-level index of one duplicate
+/// analysis. Mirrors the frontend `DuplicateRun`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogDuplicateRun {
+    pub run_id: DuplicateRunId,
+    pub state: DuplicateRunState,
+    /// Unix milliseconds.
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    /// Display paths of the scopes, joined for the runs list.
+    pub scope_summary: String,
+    pub scope_count: u64,
+    pub min_size_bytes: u64,
+    pub verify_bytes: bool,
+    pub algorithm: String,
+    #[serde(flatten)]
+    pub progress: DuplicateProgress,
+    /// Run database path relative to the app data root.
+    pub db_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<AppError>,
 }
 
 pub struct CatalogDb {
@@ -430,6 +489,133 @@ impl CatalogDb {
         Ok(n > 0)
     }
 
+    // ----- duplicate runs --------------------------------------------------
+
+    pub fn upsert_duplicate_run(&self, run: &CatalogDuplicateRun) -> AppResult<()> {
+        let failure_json = run
+            .failure
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| AppError::internal("JSON_ENCODE", e.to_string()))?;
+        let p = &run.progress;
+        self.conn.execute(
+            "INSERT INTO duplicate_runs (
+                run_id, state, started_at, completed_at, scope_summary, scope_count,
+                min_size_bytes, verify_bytes, algorithm, candidate_files, candidate_bytes,
+                hashed_files, bytes_read, failure_count, group_count, duplicate_files,
+                redundant_bytes, db_file, failure_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+                       ?17, ?18, ?19)
+             ON CONFLICT(run_id) DO UPDATE SET
+                state = excluded.state,
+                completed_at = excluded.completed_at,
+                scope_summary = excluded.scope_summary,
+                scope_count = excluded.scope_count,
+                min_size_bytes = excluded.min_size_bytes,
+                verify_bytes = excluded.verify_bytes,
+                algorithm = excluded.algorithm,
+                candidate_files = excluded.candidate_files,
+                candidate_bytes = excluded.candidate_bytes,
+                hashed_files = excluded.hashed_files,
+                bytes_read = excluded.bytes_read,
+                failure_count = excluded.failure_count,
+                group_count = excluded.group_count,
+                duplicate_files = excluded.duplicate_files,
+                redundant_bytes = excluded.redundant_bytes,
+                db_file = excluded.db_file,
+                failure_json = excluded.failure_json",
+            params![
+                run.run_id.as_str(),
+                enum_to_text(&run.state)?,
+                run.started_at,
+                run.completed_at,
+                run.scope_summary,
+                u64_to_db(run.scope_count),
+                u64_to_db(run.min_size_bytes),
+                run.verify_bytes as i64,
+                run.algorithm,
+                u64_to_db(p.candidate_files),
+                u64_to_db(p.candidate_bytes),
+                u64_to_db(p.hashed_files),
+                u64_to_db(p.bytes_read),
+                u64_to_db(p.failure_count),
+                u64_to_db(p.group_count),
+                u64_to_db(p.duplicate_files),
+                u64_to_db(p.redundant_bytes),
+                run.db_file,
+                failure_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Cheap heartbeat for a running analysis: state and counters only. Never
+    /// touches the identity columns, so it cannot resurrect a deleted row.
+    pub fn update_duplicate_run_progress(
+        &self,
+        run_id: &DuplicateRunId,
+        state: DuplicateRunState,
+        progress: &DuplicateProgress,
+    ) -> AppResult<bool> {
+        let updated = self.conn.execute(
+            "UPDATE duplicate_runs SET state = ?2, candidate_files = ?3, candidate_bytes = ?4,
+                hashed_files = ?5, bytes_read = ?6, failure_count = ?7, group_count = ?8,
+                duplicate_files = ?9, redundant_bytes = ?10
+             WHERE run_id = ?1",
+            params![
+                run_id.as_str(),
+                enum_to_text(&state)?,
+                u64_to_db(progress.candidate_files),
+                u64_to_db(progress.candidate_bytes),
+                u64_to_db(progress.hashed_files),
+                u64_to_db(progress.bytes_read),
+                u64_to_db(progress.failure_count),
+                u64_to_db(progress.group_count),
+                u64_to_db(progress.duplicate_files),
+                u64_to_db(progress.redundant_bytes),
+            ],
+        )?;
+        Ok(updated > 0)
+    }
+
+    pub fn get_duplicate_run(
+        &self,
+        run_id: &DuplicateRunId,
+    ) -> AppResult<Option<CatalogDuplicateRun>> {
+        let row = self
+            .conn
+            .query_row(
+                &format!("{DUPLICATE_RUN_SELECT} WHERE run_id = ?1"),
+                params![run_id.as_str()],
+                duplicate_run_from_row,
+            )
+            .optional()?;
+        row.transpose()
+    }
+
+    /// All runs, newest first.
+    pub fn list_duplicate_runs(&self) -> AppResult<Vec<CatalogDuplicateRun>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{DUPLICATE_RUN_SELECT} ORDER BY started_at DESC, run_id"
+        ))?;
+        let rows = stmt.query_map([], duplicate_run_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// Remove the catalog row only; the caller decides about the DB file.
+    pub fn remove_duplicate_run(&self, run_id: &DuplicateRunId) -> AppResult<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM duplicate_runs WHERE run_id = ?1",
+            params![run_id.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
     // ----- settings --------------------------------------------------------
 
     /// Read a JSON-encoded, non-secret setting.
@@ -534,6 +720,47 @@ fn scan_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogScan>> {
         })
     })();
     Ok(scan)
+}
+
+const DUPLICATE_RUN_SELECT: &str =
+    "SELECT run_id, state, started_at, completed_at, scope_summary, scope_count,
+        min_size_bytes, verify_bytes, algorithm, candidate_files, candidate_bytes,
+        hashed_files, bytes_read, failure_count, group_count, duplicate_files,
+        redundant_bytes, db_file, failure_json FROM duplicate_runs";
+
+fn duplicate_run_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<CatalogDuplicateRun>> {
+    let state: String = r.get(1)?;
+    let failure_json: Option<String> = r.get(18)?;
+    let run = (|| -> AppResult<CatalogDuplicateRun> {
+        let failure = failure_json
+            .map(|j| serde_json::from_str::<AppError>(&j))
+            .transpose()
+            .map_err(|e| AppError::database("DUPLICATE_RUN_ROW_DECODE", e.to_string()))?;
+        Ok(CatalogDuplicateRun {
+            run_id: DuplicateRunId::new(r.get::<_, String>(0)?),
+            state: enum_from_text(&state)?,
+            started_at: r.get(2)?,
+            completed_at: r.get(3)?,
+            scope_summary: r.get(4)?,
+            scope_count: u64_from_db(r.get(5)?),
+            min_size_bytes: u64_from_db(r.get(6)?),
+            verify_bytes: r.get::<_, i64>(7)? != 0,
+            algorithm: r.get(8)?,
+            progress: DuplicateProgress {
+                candidate_files: u64_from_db(r.get(9)?),
+                candidate_bytes: u64_from_db(r.get(10)?),
+                hashed_files: u64_from_db(r.get(11)?),
+                bytes_read: u64_from_db(r.get(12)?),
+                failure_count: u64_from_db(r.get(13)?),
+                group_count: u64_from_db(r.get(14)?),
+                duplicate_files: u64_from_db(r.get(15)?),
+                redundant_bytes: u64_from_db(r.get(16)?),
+            },
+            db_file: r.get(17)?,
+            failure,
+        })
+    })();
+    Ok(run)
 }
 
 const LOCATION_SELECT: &str =

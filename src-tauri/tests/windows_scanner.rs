@@ -421,8 +421,11 @@ fn junctions_are_recorded_and_not_followed_by_default() {
             .any(|r| r.display_path.contains("junction-to-dir-000\\")),
         "junction contents must not be enumerated under Never"
     );
-    // The junction target itself is counted exactly once (via dir-000).
-    assert_eq!(outcome.files_seen, sb.manifest.files);
+    // The junction target is enumerated exactly once (via dir-000). The
+    // junction itself is one more non-folder entry: reparse points are their
+    // own object type but they are still entries, which is how the mock
+    // scanner and the database writer count them too.
+    assert_eq!(outcome.files_seen, sb.manifest.files + 1);
 
     // Opt-in: following the junction whose target lies inside the root is
     // refused (double counting) and reported, not silently skipped.
@@ -432,7 +435,7 @@ fn junctions_are_recorded_and_not_followed_by_default() {
     };
     let (result, sink) = scan(&sb, &opts);
     let outcome = result.unwrap();
-    assert_eq!(outcome.files_seen, sb.manifest.files);
+    assert_eq!(outcome.files_seen, sb.manifest.files + 1);
     assert_eq!(outcome.errors, 1);
     assert!(
         sink.errors[0].message.contains("inside the scan root"),
@@ -496,6 +499,7 @@ fn independent_concurrent_scans_through_the_manager() {
             batch_size: 200,
             queue_capacity_batches: 4,
             progress_interval_ms: 50,
+            ..ScanResourceConfig::default()
         },
         dirs.clone(),
         Arc::clone(&catalog),
@@ -595,6 +599,7 @@ fn production_manager() -> (TempDir, Arc<ScanManager>, AppDirs) {
             batch_size: 200,
             queue_capacity_batches: 4,
             progress_interval_ms: 50,
+            ..ScanResourceConfig::default()
         },
         dirs.clone(),
         catalog,
@@ -620,9 +625,13 @@ fn allocated_size_identity_and_link_count_come_from_the_handle() {
         let alloc = r
             .allocated_size
             .unwrap_or_else(|| panic!("{}: allocated size unavailable", r.display_path));
-        // Cluster granularity; MFT-resident data may report a small/zero
-        // allocation, so only non-resident sizes must cover the logical size.
-        assert_eq!(alloc % 512, 0, "{}: {alloc}", r.display_path);
+        // Cluster granularity only describes data that was given clusters. A
+        // small file whose data is resident in its MFT record reports whatever
+        // NTFS considers allocated for it, which is neither cluster-aligned nor
+        // required to relate to the cluster size at all.
+        if alloc >= 4_096 {
+            assert_eq!(alloc % 512, 0, "{}: {alloc}", r.display_path);
+        }
         if r.logical_size >= 4_096 {
             assert!(alloc >= r.logical_size, "{}", r.display_path);
         }
@@ -820,8 +829,9 @@ fn file_and_directory_symlinks_are_reparse_points_and_never_followed_by_default(
         .records
         .iter()
         .any(|r| r.display_path.contains("link-dir\\")));
-    // Only the real files count; the links are not files.
-    assert_eq!(outcome.files_seen, sb.manifest.files);
+    // Both links are entries in their own right; neither is followed, so the
+    // real files are still seen exactly once.
+    assert_eq!(outcome.files_seen, sb.manifest.files + 2);
     let _ = fs::remove_file(&link_file);
     let _ = fs::remove_dir(&link_dir);
 }

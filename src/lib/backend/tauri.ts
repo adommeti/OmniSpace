@@ -1,9 +1,11 @@
 import {
+  duplicateCommands,
   locationCommands,
   queryCommands,
   scanCommands,
   settingsCommands,
   subscribe,
+  type DuplicateEvent,
   type ScanEvent,
 } from "@/lib/tauri";
 
@@ -60,5 +62,29 @@ export function createTauriBackend(): OmniSpaceBackend {
     getOwnerBreakdown: queryCommands.getOwnerBreakdown,
     getScanErrors: queryCommands.getScanErrors,
     getNodeAncestry: queryCommands.getNodeAncestry,
+    startDuplicateRun: duplicateCommands.startDuplicateRun,
+    cancelDuplicateRun: duplicateCommands.cancelDuplicateRun,
+    listDuplicateRuns: duplicateCommands.listDuplicateRuns,
+    getDuplicateRun: duplicateCommands.getDuplicateRun,
+    deleteDuplicateRun: duplicateCommands.deleteDuplicateRun,
+    getDuplicateGroups: duplicateCommands.getDuplicateGroups,
+    getDuplicateGroupFiles: duplicateCommands.getDuplicateGroupFiles,
+    getDuplicateFailures: duplicateCommands.getDuplicateFailures,
+    onDuplicateEvent(listener) {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      const pending = Promise.all([
+        subscribe<DuplicateEvent>("duplicates://progress", listener),
+        subscribe<DuplicateEvent>("duplicates://state", listener),
+      ]);
+      void pending.then((fns) => {
+        unlisten = () => fns.forEach((fn) => fn());
+        if (disposed) unlisten();
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
   };
 }

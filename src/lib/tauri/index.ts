@@ -72,9 +72,31 @@ export type {
   SortSpec,
 } from "./dto/query";
 export { DEFAULT_AGE_THRESHOLDS_DAYS, MAX_BREAKDOWN_LIMIT, MAX_PAGE_SIZE } from "./dto/query";
+export type {
+  DuplicateEvent,
+  DuplicateEventKind,
+  DuplicateFailure,
+  DuplicateFailureKind,
+  DuplicateFile,
+  DuplicateGroup,
+  DuplicatePerformancePreset,
+  DuplicatePhase,
+  DuplicateProgress,
+  DuplicateRun,
+  DuplicateRunConfig,
+  DuplicateRunState,
+  DuplicateScope,
+  StartDuplicateRunRequest,
+} from "./dto/duplicates";
+export {
+  ACTIVE_DUPLICATE_STATES,
+  DEFAULT_DUPLICATE_CONFIG,
+  isActiveDuplicateRun,
+} from "./dto/duplicates";
 export type { AppSettings, PerformanceSettings, ScanDefaultSettings } from "./dto/settings";
 export { DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "./dto/settings";
 export { getAppInfo } from "./commands/app";
+export * as duplicateCommands from "./commands/duplicates";
 export * as locationCommands from "./commands/locations";
 export * as queryCommands from "./commands/query";
 export * as scanCommands from "./commands/scans";

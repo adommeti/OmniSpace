@@ -12,6 +12,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::{AppDirs, CatalogDb};
+use crate::duplicates::{
+    DuplicateEventSink, DuplicateManager, DuplicateResourceConfig, NoopDuplicateEvents,
+    DUPLICATE_RESOURCES_SETTING_KEY,
+};
 use crate::error::AppResult;
 use crate::query::SqliteQueryService;
 #[cfg(not(windows))]
@@ -41,22 +45,34 @@ pub struct AppState {
     pub catalog: Arc<Mutex<CatalogDb>>,
     pub scans: Arc<ScanManager>,
     pub scanners: Arc<dyn ScannerFactory>,
+    /// Staged duplicate detection. Reads file contents, so it exists but does
+    /// nothing until the user explicitly starts a run.
+    pub duplicates: Arc<DuplicateManager>,
 }
 
 impl AppState {
     /// Headless state (events discarded). Used by tests and tools.
     pub fn new(root: PathBuf) -> AppResult<Self> {
-        Self::with_events(root, Arc::new(NoopEvents))
+        Self::with_events(root, Arc::new(NoopEvents), Arc::new(NoopDuplicateEvents))
     }
 
     /// Ensure the storage layout under `root` exists, open the catalog, load
     /// the resource configuration and wire the query service + scan manager.
-    pub fn with_events(root: PathBuf, events: Arc<dyn ScanEventSink>) -> AppResult<Self> {
+    pub fn with_events(
+        root: PathBuf,
+        events: Arc<dyn ScanEventSink>,
+        duplicate_events: Arc<dyn DuplicateEventSink>,
+    ) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
         let catalog = CatalogDb::open(dirs.catalog_db())?;
         let config = catalog
             .get_setting::<ScanResourceConfig>(SCAN_RESOURCES_SETTING_KEY)
+            .unwrap_or(None)
+            .unwrap_or_default()
+            .validated();
+        let duplicate_config = catalog
+            .get_setting::<DuplicateResourceConfig>(DUPLICATE_RESOURCES_SETTING_KEY)
             .unwrap_or(None)
             .unwrap_or_default()
             .validated();
@@ -68,12 +84,19 @@ impl AppState {
             Arc::clone(&catalog),
             events,
         ));
+        let duplicates = Arc::new(DuplicateManager::new(
+            duplicate_config,
+            dirs.clone(),
+            Arc::clone(&catalog),
+            duplicate_events,
+        ));
         Ok(Self {
             dirs,
             query,
             catalog,
             scans,
             scanners: default_scanner_factory(),
+            duplicates,
         })
     }
 

@@ -438,7 +438,8 @@ impl ScanManager {
     }
 
     /// Create the database, register the session and start the runner thread.
-    /// Returns immediately with the `Queued` summary.
+    /// Returns immediately; the summary is `Queued` unless the runner already
+    /// won its resource grant.
     pub fn start_scan(self: &Arc<Self>, req: StartScan) -> AppResult<ScanSummary> {
         let StartScan {
             target,
@@ -587,6 +588,11 @@ impl ScanManager {
         // The scan is fully registered; recovery may run again from here.
         drop(catalog);
 
+        // Emit `Queued` before the runner thread exists. Emitting after the
+        // spawn let the runner reach `Running` first, so a subscriber could see
+        // the state sequence out of order — or never see `Queued` at all.
+        self.emit(ScanEventKind::State, &session);
+
         let spawn = {
             let manager = Arc::clone(self);
             let session = Arc::clone(&session);
@@ -608,7 +614,6 @@ impl ScanManager {
             }
         }
 
-        self.emit(ScanEventKind::State, &session);
         Ok(session.summary())
     }
 

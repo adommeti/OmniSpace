@@ -1,5 +1,10 @@
 import type {
   AgeBreakdown,
+  DuplicateEvent,
+  DuplicateFailure,
+  DuplicateFile,
+  DuplicateGroup,
+  DuplicateRun,
   AgeBreakdownRequest,
   AppSettings,
   Breakdown,
@@ -12,6 +17,7 @@ import type {
   PageRequest,
   ScanErrorEntry,
   ScopeSummary,
+  StartDuplicateRunRequest,
   SearchRequest,
   SearchResult,
   SortSpec,
@@ -93,4 +99,24 @@ export interface OmniSpaceBackend {
   getScanErrors(args: { scanId: string; page: PageRequest }): Promise<Page<ScanErrorEntry>>;
   /** Root-to-node chain for breadcrumbs / route restoration (bounded by depth). */
   getNodeAncestry(args: { scanId: string; nodeId: number }): Promise<NodeEntry[]>;
+
+  // ---- Duplicates (Phase 09) ---------------------------------------------
+  // Staged and explicit: nothing here reads file contents until the user calls
+  // `startDuplicateRun`, and no method suggests which member to remove.
+
+  startDuplicateRun(request: StartDuplicateRunRequest): Promise<DuplicateRun>;
+  cancelDuplicateRun(runId: string): Promise<void>;
+  listDuplicateRuns(): Promise<DuplicateRun[]>;
+  getDuplicateRun(runId: string): Promise<DuplicateRun>;
+  /** Removes the run and its results database; never touches source files. */
+  deleteDuplicateRun(runId: string): Promise<void>;
+  getDuplicateGroups(args: { runId: string; page: PageRequest }): Promise<Page<DuplicateGroup>>;
+  getDuplicateGroupFiles(args: {
+    runId: string;
+    groupId: number;
+    page: PageRequest;
+  }): Promise<Page<DuplicateFile>>;
+  getDuplicateFailures(args: { runId: string; page: PageRequest }): Promise<Page<DuplicateFailure>>;
+  /** Bounded stream of duplicate-run state/progress changes. */
+  onDuplicateEvent(listener: (event: DuplicateEvent) => void): Unsubscribe;
 }
