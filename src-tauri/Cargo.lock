@@ -2279,6 +2279,7 @@ version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
  "keyring-core",
+ "omnispace-helper",
  "reqwest",
  "rusqlite",
  "rust_xlsxwriter",
@@ -2293,6 +2294,15 @@ dependencies = [
  "windows 0.62.2",
  "windows-native-keyring-store",
  "zip 7.2.0",
+]
+
+[[package]]
+name = "omnispace-helper"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]
