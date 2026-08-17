@@ -9,8 +9,6 @@
 //! an API key to a plain file would be a silent downgrade of the guarantee the
 //! Settings UI makes.
 
-use std::sync::OnceLock;
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult, ErrorCategory};
@@ -45,6 +43,10 @@ pub fn secret_storage_kind() -> SecretStorageKind {
 }
 
 /// Secrets stored in the OS credential store under `service`/`key`.
+///
+/// `Debug` prints the service name only — the struct holds no secret, and the
+/// values it reads are never kept in it.
+#[derive(Debug)]
 pub struct OsSecretStore {
     service: String,
 }
@@ -115,7 +117,7 @@ fn store_error(action: &str, err: &keyring_core::Error) -> AppError {
 
 #[cfg(any(windows, target_os = "macos"))]
 fn install_default_store() -> AppResult<()> {
-    static INSTALLED: OnceLock<Result<(), String>> = OnceLock::new();
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
     let outcome = INSTALLED.get_or_init(|| {
         #[cfg(windows)]
         let store = windows_native_keyring_store::Store::new();
