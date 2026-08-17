@@ -1,0 +1,179 @@
+# ADR-012: `.omniscan` packages, hostile-import validation, and report exports
+
+- Status: accepted
+- Date: 2026-08-16
+- Phase: 11 (scan import/export, CSV, XLSX)
+
+## Context
+
+Phase 00 reserved almost everything this phase needs and implemented none of
+it: `src-tauri/src/import_export/mod.rs` held a manifest DTO, a four-name entry
+allowlist and one unit test, and nothing called it. `AppDirs::imports_dir()`,
+the `recent_imports` catalog table, `ScanSource::Imported` and
+`ErrorCategory::Import` were all defined and unused.
+
+The requirements are unusually prescriptive about the container
+(ARCHITECTURE.md §18 fixes the entry names and the manifest fields) and
+unusually vague about the numbers (SECURITY_AND_PRIVACY.md §8 says "cap file
+count", "cap uncompressed size", "defend against compression bombs" without
+giving a single figure). PRD FR-1001…FR-1005, TEST_STRATEGY.md §7 and
+CLAUDE.md invariant 10 all restate the same posture: a `.omniscan` file is
+hostile input.
+
+Six decisions had to be made before writing any of it.
+
+## Decisions
+
+1. **The container is exactly what ARCHITECTURE.md §18 specifies, and the
+   allowlist did not change.** Four entry names, `formatVersion` 1, the
+   manifest field set as documented. `is_allowed_entry` — written in Phase 00
+   and never called — is now the single gate every entry passes through.
+
+   The temptation was to widen the allowlist to carry duplicate-run data,
+   because AT-08 asks the round trip to reproduce "duplicate metadata".
+   Duplicate runs are cross-scan by construction (ADR-009): they live in
+   `catalog.db` plus a per-run database under `duplicates/`, and a package
+   scoped to one scan cannot carry one faithfully. Widening a security-critical
+   allowlist to chase an acceptance-test phrase is the wrong order of
+   operations, so the format is unchanged and the gap is recorded in "Known
+   gaps" below for a product decision rather than closed silently.
+
+2. **Imported scans install into `scans/`, not `imports/`.** ARCHITECTURE.md
+   §18 says "atomically install into imports directory", and that is not
+   implementable as written: the catalog's `db_file` column is _written_ by
+   every producer and _read_ by nobody. `scan/recovery.rs`, `scan/orchestrator.rs`,
+   `operations/plan.rs`, `query/sqlite.rs` and `duplicates/engine.rs` all
+   recompute the location as `dirs.scan_db(&scan_id)` → `scans/<id>.db`. A
+   database installed under `imports/` would import successfully and then be
+   invisible to every reader in the application.
+
+   The alternative — teaching all five call sites to honour `db_file` — is a
+   cross-cutting refactor of shipped, working code, which CLAUDE.md's workflow
+   rules put out of scope for this phase. So `imports/` becomes the staging and
+   provenance area (extraction happens in `imports/.staging/<token>/`, and
+   `recent_imports` records the source package), while the validated database
+   is installed where the application can actually find it. This is a
+   deliberate, documented deviation from §18's wording that preserves §18's
+   intent.
+
+3. **An imported scan gets a freshly minted local id.** `manifest.scanId` is
+   attacker-controlled and may collide with a scan already on this machine.
+   It is retained as provenance only; the installed scan is keyed by a new
+   opaque id. `AppDirs::scan_db` already validates ids, so this is
+   defence in depth rather than the only barrier — but it also removes the
+   "import overwrites an existing scan" failure mode entirely, which
+   validation alone would not.
+
+4. **Ceilings are enforced by counting bytes as they are decompressed, never
+   by trusting the archive.** A ZIP central directory states the uncompressed
+   size of each entry; a hostile archive states whatever it likes. Every entry
+   is streamed through a capped reader that aborts the moment the running total
+   passes its ceiling, which makes the zip-bomb defence and the
+   uncompressed-size cap the same mechanism rather than two.
+
+   The specifications give no figures, so these are chosen here and are the
+   project's numbers, not the documents':
+
+   | Limit                             | Value       | Reason                                                                                                                |
+   | --------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------- |
+   | Entries in the archive            | 16          | The allowlist permits 4; the margin only exists so the failure is "too many entries", not a confusing name rejection. |
+   | Duplicate entry names             | rejected    | TEST_STRATEGY.md §7 "duplicate manifest".                                                                             |
+   | Compressed package                | 4 GiB       | Above any plausible real export, below `u32` cliffs.                                                                  |
+   | Total uncompressed                | 32 GiB      | A multi-million-node scan database is plausibly several GiB.                                                          |
+   | `manifest.json`, `checksums.json` | 64 KiB each | Both are small, fixed-shape documents.                                                                                |
+   | `summary.json`                    | 4 MiB       | Bounded aggregate data.                                                                                               |
+
+5. **Schema validation reuses `ScanDb::open_read_only` rather than
+   reimplementing it.** That function already opens read-only, refuses a
+   database newer than this build, refuses a missing or outdated schema, and
+   — per ADR-003 — verifies the core objects are real tables, so a view named
+   `nodes` is rejected. That last check exists precisely because imports are
+   hostile, and this is the phase that finally exercises it. Validation runs
+   against the staged copy in the private temp directory, before anything is
+   installed.
+
+6. **CSV neutralises formula markers; XLSX does not need to.** In a real
+   `.xlsx`, cell type is explicit in the XML, and `rust_xlsxwriter` models a
+   formula as a distinct opaque `Formula` type reachable only through
+   `write_formula*`. A filename handed to `write_string` is a string cell no
+   matter what character it starts with, so the injection vector is closed
+   structurally and numbers stay numbers (FR-1004).
+
+   CSV has no type metadata, so the same filename is a live formula the moment
+   a spreadsheet opens it. Untrusted string cells — names, paths, owners, error
+   messages — are prefixed with `'` when they begin with `=`, `+`, `-`, `@`,
+   tab or carriage return. SECURITY_AND_PRIVACY.md §9 says "where appropriate"
+   and names no character set; this is the OWASP set, chosen here.
+
+   Filenames and paths are untrusted data in both formats, per CLAUDE.md's AI
+   and import rules — the difference is only in what the format does with them.
+
+7. **Native file dialogs are called from Rust and never exposed to the
+   webview.** `tauri-plugin-dialog` is registered in the builder, and
+   `capabilities/default.json` stays at `core:default` with no `dialog:*` or
+   `fs:*` permission. Tauri 2 capabilities gate the webview→backend IPC
+   boundary; a Rust-side `app.dialog()` call is plain state access that never
+   touches the ACL. So the frontend can ask _us_ to open a picker but cannot
+   reach the plugin's own `open`/`save` commands, and no filesystem path is
+   ever chosen by the webview. The frontend never supplies a destination path
+   at all: it names a scan and a format, and the backend returns where it
+   wrote. The npm guest binding is deliberately not installed, because nothing
+   in the frontend may call the plugin directly.
+
+8. **Exports stream from the query service in bounded pages.** Invariant 4
+   forbids materialising a scan's rows in React, and the same reasoning applies
+   in Rust: a report export pages through the existing query layer and writes
+   each page out before fetching the next. The frontend sends the same
+   `NodeFilter`/`SortSpec` it already sends to `search_nodes`, so an exported
+   "current view" is the current view by construction rather than by a second
+   implementation of the filter semantics.
+
+9. **Every export writes to a temporary file in the destination directory and
+   renames on success** (PRD.md §12: "Import/export is atomic: write temp then
+   rename on success"). A cancelled or failed export leaves no partial
+   `.omniscan`, `.csv` or `.xlsx` at the path the user chose. The same
+   discipline covers install-on-import.
+
+## Consequences
+
+`rust_xlsxwriter` is a new dependency. It was chosen because it is pure Rust in
+its default configuration — its only C path is the non-default `zlib` feature,
+which this project does not enable — so it adds no build-time C toolchain
+requirement to the Windows CI job, and because it can write typed numeric and
+date cells from integer epochs without pulling in `chrono`. Its MSRV is 1.88,
+above this crate's declared `rust-version = "1.85"`, so that floor is raised to
+1.88. The pinned toolchain (1.97.1, ADR-011) already satisfies it, and the
+`rust toolchain pin` vitest guard asserts pin ≥ MSRV, so the two stay
+consistent.
+
+`tauri-plugin-dialog` is a new dependency for the reasons in decision 7.
+
+Exports disclose their own scope (FR-1005) in the only places each format
+allows: a `#`-prefixed preamble in CSV, and a dedicated "Export info" sheet in
+XLSX. Both carry scan root, scan time, completed/partial state, size mode and
+the active filters. The specification requires the content and is silent on the
+placement.
+
+An imported scan is an offline snapshot: `ScanSource::Imported`, badged in the
+UI, and file operations stay disabled on it. The scan is fully queryable —
+imported and live scans go through the same query service, which is what keeps
+analysis reproducible after a round trip.
+
+## Known gaps
+
+- **AT-08's "duplicate metadata" is not carried by the package**, for the
+  reason in decision 1. Reproducing a duplicate run after a round trip needs
+  either a package format that can express a cross-scan run, or a decision that
+  duplicate runs are re-run locally after import. That is a product decision,
+  and PRD.md must not be quietly edited to match whichever is cheaper.
+- **"Explicit live reconciliation" is specified only by its bookends.** The
+  documents say imported scans are offline and that file operations are
+  disabled "until paths are revalidated against the live filesystem", but no
+  document defines what triggers reconciliation or what it checks. This phase
+  implements the offline state and the block; it does not invent the
+  reconciliation flow. FR-904/ADR-010 revalidation is the obvious machinery to
+  build it on when the flow is specified.
+- **Export of an in-progress scan** is permitted and labelled truthfully
+  (`state` in the manifest, and the partial flag in report metadata), because
+  FR-1005 requires disclosing partial state and the documents never make
+  completion an export precondition. AT-08 exercises the completed case only.
