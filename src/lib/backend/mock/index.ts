@@ -20,12 +20,18 @@ import type {
   TargetKind,
   ValidateLocationRequest,
 } from "@/lib/tauri";
-import { AppErrorException, DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "@/lib/tauri";
+import {
+  AppErrorException,
+  DEFAULT_APP_SETTINGS,
+  MAX_DENIED_PATHS,
+  PERFORMANCE_LIMITS,
+} from "@/lib/tauri";
 import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockAiEngine } from "./ai";
 import { MockDuplicateEngine } from "./duplicates";
+import { MockElevationEngine } from "./elevation";
 import { MockImportExportEngine } from "./importExport";
 import { MockOperationEngine } from "./operations";
 import { MockScanEngine, type MockResourceConfig } from "./engine";
@@ -44,6 +50,12 @@ export interface MockBackendOptions {
   seed?: boolean;
   /** Simulate a machine with no OS credential store (AI key cannot be saved). */
   secretStorageAvailable?: boolean;
+  /** Simulate a platform with no elevation path, so the affordance must refuse. */
+  elevationSupported?: boolean;
+  /** How the simulated Windows prompt is answered; `"declined"` is a normal outcome. */
+  elevationOutcome?: "accepted" | "declined";
+  /** Simulate a code-signed helper. Defaults to false, matching every real build today. */
+  elevationSigned?: boolean;
 }
 
 export interface MockBackend extends OmniSpaceBackend {
@@ -105,6 +117,27 @@ function operationError(error: unknown): AppError {
     code,
     category: "validation",
     message: messages[code] ?? "The file operation could not be started.",
+    retryable: false,
+  };
+}
+
+/** Elevation refusals carry the same codes as the Rust elevation service. */
+function elevationError(error: unknown): AppError {
+  const code = error instanceof Error ? error.message : "ELEVATION_NOT_SUPPORTED";
+  const messages: Record<string, string> = {
+    ELEVATION_NOT_SUPPORTED: "This build cannot request administrator rights.",
+    ELEVATION_SCAN_NOT_FOUND: "That scan does not exist.",
+    ELEVATION_ROOT_REQUIRED: "Choose the folder the elevated scan may read.",
+    ELEVATION_ALREADY_ACTIVE:
+      "One elevated task at a time; wait for it to finish or cancel it first.",
+    ELEVATION_TASK_NOT_FOUND: "That elevated task is not in the list.",
+    ELEVATION_TASK_NOT_ACTIVE: "That elevated task has already finished.",
+  };
+  return {
+    code,
+    // Refusing to elevate is a permission answer, not a validation failure.
+    category: code === "ELEVATION_SCAN_NOT_FOUND" ? "validation" : "permission",
+    message: messages[code] ?? "The elevated scan could not be started.",
     retryable: false,
   };
 }
@@ -262,6 +295,27 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     now,
   );
 
+  // Denied paths come straight out of the scan's error table, exactly as the
+  // Rust side reads them: elevation is only ever offered for something the
+  // unelevated scan already recorded as unreadable.
+  const elevation = new MockElevationEngine(
+    {
+      hasScan: (scanId) => engine.get(scanId) !== undefined,
+      deniedPaths: (scanId, limit) =>
+        query
+          .scanErrors(scanId, { offset: 0, limit: MAX_DENIED_PATHS })
+          .items.filter((e) => e.osCode === 5)
+          .slice(0, limit)
+          .map((e) => ({ path: e.path, osCode: e.osCode ?? null, message: e.message })),
+    },
+    now,
+    {
+      supported: options.elevationSupported,
+      outcome: options.elevationOutcome,
+      signed: options.elevationSigned,
+    },
+  );
+
   // Provider configuration lives only in this engine: nothing about the AI key
   // is written through `storage`, which is the mock's `localStorage`.
   const ai = new MockAiEngine({ secretStorageAvailable: options.secretStorageAvailable });
@@ -397,6 +451,15 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     }
   };
 
+  /** Elevation calls: same treatment, with the elevation error codes. */
+  const runElevation = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(new AppErrorException(elevationError(error)));
+    }
+  };
+
   /** Import/export calls: same treatment, with the import/export error codes. */
   const runImportExport = <T>(fn: () => T): Promise<T> => {
     try {
@@ -412,10 +475,12 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       engine.tick();
       duplicates.tick();
       operations.tick();
+      elevation.tick();
       if (
         !engine.hasActiveScans() &&
         !duplicates.hasActiveRuns() &&
         !operations.hasActiveOperations() &&
+        !elevation.hasActiveTasks() &&
         timer !== undefined
       ) {
         clearInterval(timer);
@@ -777,6 +842,19 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       runOperation(() => operations.itemsPage(operationId, page)),
     deleteOperation: (operationId: string) => runOperation(() => operations.delete(operationId)),
 
+    onElevationEvent: (listener) => elevation.onEvent(listener),
+    getElevationCapabilities: () => delay(elevation.capabilities()),
+    getDeniedPaths: ({ scanId, limit }: { scanId: string; limit: number }) =>
+      runElevation(() => elevation.deniedPaths(scanId, limit)),
+    startElevatedScan: ({ scanId, root }: { scanId: string; root: string }) =>
+      runElevation(() => {
+        const task = elevation.start(scanId, root);
+        ensureTimer();
+        return task;
+      }),
+    cancelElevatedTask: ({ taskId }: { taskId: string }) =>
+      runElevation(() => elevation.cancel(taskId)),
+
     onImportExportEvent: (listener) => importExport.onEvent(listener),
     exportScan: (request: ExportScanRequest) =>
       runImportExport(() => importExport.exportScan(request)),
@@ -828,6 +906,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         engine.tick();
         duplicates.tick();
         operations.tick();
+        elevation.tick();
       }
     },
 
@@ -840,6 +919,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       timer = undefined;
       duplicates.dispose();
       operations.dispose();
+      elevation.dispose();
       importExport.dispose();
     },
   };

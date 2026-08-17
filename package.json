@@ -23,8 +23,8 @@
     "test:coverage": "vitest run --coverage",
     "rust:toolchain": "node scripts/check-rust-toolchain.mjs",
     "rust:fmt": "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check",
-    "rust:clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "rust:test": "cargo test --manifest-path src-tauri/Cargo.toml",
+    "rust:clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --manifest-path src-tauri/Cargo.toml --workspace",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm format:check && pnpm rust:toolchain && pnpm rust:fmt && pnpm rust:clippy && pnpm rust:test"
   },
   "dependencies": {

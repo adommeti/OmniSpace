@@ -1,0 +1,64 @@
+[package]
+name = "omnispace-helper"
+version = "0.1.0"
+description = "OmniSpace privileged helper — one root, one operation class, per UAC prompt"
+authors = ["OmniSpace contributors"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.88"
+
+[lib]
+name = "omnispace_helper"
+path = "src/lib.rs"
+
+# The elevated process. Deliberately tiny: everything it can be asked to do is
+# in `protocol::Op`, and in a default build that enum has one variant
+# (ADR-015 decision 5).
+[[bin]]
+name = "omnispace-helper"
+path = "src/main.rs"
+
+[features]
+default = []
+# Privileged write verbs. OFF by default and gated on code signing plus a
+# machine-wide installer existing (ADR-015 decision 5): an unsigned binary in a
+# user-writable directory must never also be the binary that can delete as
+# administrator. With the feature off, `Delete`/`Rename`/`Move`/`Copy` are not
+# permission-checked — they are absent from the compiled enum, so such a request
+# fails to deserialise.
+elevated-writes = []
+
+# Nothing here may reach the provider, the secret store, the database or Tauri.
+# That is the entire point of the crate being separate (ADR-015 decision 2), and
+# `tests/helper_dependencies.rs` in the root crate asserts it.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+# `deny`, not `forbid`, so only src/pipe.rs (named-pipe server, security
+# descriptor and peer authentication) and src/winfs.rs (handle-based path
+# resolution) can opt in with `#![allow(unsafe_code)]` (ADR-015 decision 11).
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    # ProcessIdToSessionId, which is how the helper confirms its caller is in
+    # the same logon session (ADR-015 decision 4).
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }

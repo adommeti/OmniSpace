@@ -74,11 +74,17 @@ jobs:
             exit 1
           fi
           echo "rustc $actual (pinned $expected)"
+      # `src-tauri/Cargo.toml` is both a workspace root and a package, so cargo
+      # defaults to the root package alone and would skip `helper/` entirely
+      # (ADR-015 decision 2 made the helper a separate crate; an unbuilt,
+      # untested crate would make that separation worthless). `cargo fmt` has no
+      # `--workspace` flag -- `--all` is its equivalent and already covers every
+      # member.
       - run: cargo fmt --all --check
         working-directory: src-tauri
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: src-tauri
-      - run: cargo test
+      - run: cargo test --workspace
         working-directory: src-tauri
       - name: cargo audit
         run: |
@@ -93,6 +99,14 @@ jobs:
     # a unix host was evaluated and rejected (ADR-011). Treat this job as the
     # gate for anything Windows-specific -- both that it compiles and that its
     # assertions actually hold.
+    #
+    # As of phase 14 that now includes the privileged helper's Windows half:
+    # `helper/src/pipe.rs` (named-pipe server, security descriptor, peer
+    # authentication) and `helper/src/winfs.rs` (handle-based path resolution)
+    # are `#[cfg(windows)]` and compile nowhere else either. It is also the only
+    # job that compiles the helper with `elevated-writes` on, so the
+    # configuration a future signed build would ship is type-checked here even
+    # though nothing ships it yet (ADR-015 decisions 3, 5 and 11).
     name: Windows build
     runs-on: windows-latest
     steps:
@@ -134,9 +148,19 @@ jobs:
       # First real compile of every `#[cfg(windows)]` line in the tree: no other
       # job in this workflow type-checks them (see CONTRIBUTING.md). Kept ahead
       # of the tests and the build so that failure arrives in minutes.
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: src-tauri
-      - run: cargo test
+      - run: cargo test --workspace
+        working-directory: src-tauri
+      # The write verbs are absent from every build above, by design: the enum
+      # is compiled from a feature that stays off until the binary is signed and
+      # installed machine-wide (ADR-015 decision 5). Absent is not the same as
+      # unmaintained, so the feature-on configuration is compiled and tested
+      # here -- and only here -- to keep it from rotting until that phase lands.
+      - name: Helper with privileged write verbs enabled (compile-check only, never shipped)
+        run: |
+          cargo clippy -p omnispace-helper --features elevated-writes --all-targets -- -D warnings
+          cargo test -p omnispace-helper --features elevated-writes
         working-directory: src-tauri
       - name: Windows scanner integration tests (verbose so SKIP notes are visible)
         run: cargo test --test windows_scanner -- --nocapture
