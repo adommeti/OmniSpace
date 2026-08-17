@@ -1,5 +1,9 @@
 import type {
   AgeBreakdown,
+  AiConnectionTest,
+  AiModel,
+  AiSettingsPatch,
+  AiStatus,
   DuplicateEvent,
   DuplicateFailure,
   DuplicateFile,
@@ -168,4 +172,19 @@ export interface OmniSpaceBackend {
   cancelImportExport(jobId: string): Promise<void>;
   /** Bounded stream of import/export job progress and phase transitions. */
   onImportExportEvent(listener: (event: ImportExportProgress) => void): Unsubscribe;
+
+  // ---- AI provider (Phase 12) ---------------------------------------------
+  // Configuration only: the key goes in via `setAiApiKey` and never comes back
+  // out. No method here returns, stores or logs it, and the frontend keeps no
+  // copy — not in state, not in localStorage (PRD FR-1102).
+
+  getAiStatus(): Promise<AiStatus>;
+  updateAiSettings(patch: AiSettingsPatch): Promise<AiStatus>;
+  /** Hands the key to the backend's OS credential store. Returns status only. */
+  setAiApiKey(key: string): Promise<AiStatus>;
+  clearAiApiKey(): Promise<AiStatus>;
+  /** Provider model discovery; cached backend-side (PRD FR-1103). */
+  listAiModels(refresh?: boolean): Promise<AiModel[]>;
+  testAiConnection(): Promise<AiConnectionTest>;
+  cancelAiRequest(): Promise<void>;
 }

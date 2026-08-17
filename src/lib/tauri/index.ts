@@ -136,7 +136,17 @@ export type {
   ReportSizeMode,
 } from "./dto/importExport";
 export { isActiveImportExportPhase } from "./dto/importExport";
+export type {
+  AiConnectionTest,
+  AiModel,
+  AiSettingsPatch,
+  AiStatus,
+  SecretStorageKind,
+  SuggestedModel,
+} from "./dto/ai";
+export { MASKED_API_KEY, MAX_API_KEY_LENGTH, secretStorageLabel } from "./dto/ai";
 export { getAppInfo } from "./commands/app";
+export * as aiCommands from "./commands/ai";
 export * as duplicateCommands from "./commands/duplicates";
 export * as importExportCommands from "./commands/importExport";
 export * as locationCommands from "./commands/locations";

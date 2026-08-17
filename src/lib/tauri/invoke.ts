@@ -60,6 +60,15 @@ export const COMMANDS = {
   exportCsv: "export_csv",
   exportXlsx: "export_xlsx",
   cancelImportExport: "cancel_import_export",
+  // AI provider (Phase 12). `setAiApiKey` is the only command that carries a
+  // secret, and it only carries it inward.
+  getAiStatus: "get_ai_status",
+  updateAiSettings: "update_ai_settings",
+  setAiApiKey: "set_ai_api_key",
+  clearAiApiKey: "clear_ai_api_key",
+  listAiModels: "list_ai_models",
+  testAiConnection: "test_ai_connection",
+  cancelAiRequest: "cancel_ai_request",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
