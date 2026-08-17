@@ -407,7 +407,8 @@ fn push_dir(
     parent_path: &str,
     ordinal: u32,
 ) {
-    let is_junction = spec.junction_every > 0 && ordinal > 0 && ordinal % spec.junction_every == 0;
+    let is_junction =
+        spec.junction_every > 0 && ordinal > 0 && ordinal.is_multiple_of(spec.junction_every);
     let name = dir_name(rng, ordinal, is_junction);
     let path = format!("{parent_path}\\{name}");
     let modified_at = spec.now - age_days(rng) * DAY_MS;

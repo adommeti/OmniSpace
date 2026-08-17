@@ -187,7 +187,7 @@ fn record(id: i64) -> FileRecord {
 }
 
 fn scan_error(i: usize) -> ScanErrorRecord {
-    let denied = i % 2 == 0;
+    let denied = i.is_multiple_of(2);
     ScanErrorRecord {
         node_id: denied.then_some(NodeId(1)),
         path: format!("D:\\Data\\unreadable-{i}"),
