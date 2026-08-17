@@ -1,9 +1,12 @@
 import type {
   AgeBreakdown,
+  AiChatRequest,
   AiConnectionTest,
+  AiEvent,
   AiModel,
   AiSettingsPatch,
   AiStatus,
+  AnalystAnswer,
   DuplicateEvent,
   DuplicateFailure,
   DuplicateFile,
@@ -187,4 +190,17 @@ export interface OmniSpaceBackend {
   listAiModels(refresh?: boolean): Promise<AiModel[]>;
   testAiConnection(): Promise<AiConnectionTest>;
   cancelAiRequest(): Promise<void>;
+
+  // ---- AI analyst (Phase 13) ----------------------------------------------
+  // Read-only. Every tool the model can call queries the scan index; there is
+  // no method here, and no tool behind it, that changes anything on disk
+  // (PRD FR-1104, ADR-014).
+
+  /**
+   * Ask a question. Resolves with the finished answer; progress arrives on
+   * `onAiEvent` first, so the UI can stream rather than wait.
+   */
+  sendAiChat(request: AiChatRequest): Promise<AnalystAnswer>;
+  /** Answer deltas, tool chips and lifecycle transitions for a question. */
+  onAiEvent(listener: (event: AiEvent) => void): Unsubscribe;
 }

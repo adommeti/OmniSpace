@@ -8,6 +8,7 @@ import {
   scanCommands,
   settingsCommands,
   subscribe,
+  type AiEvent,
   type DuplicateEvent,
   type ImportExportProgress,
   type OperationEvent,
@@ -122,7 +123,24 @@ export function createTauriBackend(): OmniSpaceBackend {
     clearAiApiKey: aiCommands.clearAiApiKey,
     listAiModels: aiCommands.listAiModels,
     testAiConnection: aiCommands.testAiConnection,
+    sendAiChat: aiCommands.sendAiChat,
     cancelAiRequest: aiCommands.cancelAiRequest,
+    onAiEvent(listener) {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      const pending = Promise.all([
+        subscribe<AiEvent>("ai://delta", listener),
+        subscribe<AiEvent>("ai://state", listener),
+      ]);
+      void pending.then((fns) => {
+        unlisten = () => fns.forEach((fn) => fn());
+        if (disposed) unlisten();
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
     exportScan: importExportCommands.exportScan,
     importScan: importExportCommands.importScan,
     exportCsv: importExportCommands.exportCsv,

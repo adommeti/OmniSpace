@@ -137,14 +137,30 @@ export type {
 } from "./dto/importExport";
 export { isActiveImportExportPhase } from "./dto/importExport";
 export type {
+  AiChatRequest,
+  AiChatTurn,
+  AiChatUsage,
   AiConnectionTest,
+  AiEvent,
+  AiEventKind,
   AiModel,
   AiSettingsPatch,
   AiStatus,
+  AnalystAnswer,
+  ChipView,
   SecretStorageKind,
   SuggestedModel,
+  ToolChip,
+  ToolInvocation,
 } from "./dto/ai";
-export { MASKED_API_KEY, MAX_API_KEY_LENGTH, secretStorageLabel } from "./dto/ai";
+export {
+  CHIP_VIEWS,
+  isChipView,
+  MASKED_API_KEY,
+  MAX_API_KEY_LENGTH,
+  MAX_QUESTION_LENGTH,
+  secretStorageLabel,
+} from "./dto/ai";
 export { getAppInfo } from "./commands/app";
 export * as aiCommands from "./commands/ai";
 export * as duplicateCommands from "./commands/duplicates";
