@@ -314,7 +314,8 @@ export class MockAiEngine {
         "Open a scan first — I can only describe scans that have already been indexed, and " +
         "none is selected.";
     } else {
-      const tool = TOOL_ROUTES.find((route) => route.pattern.test(question))?.tool ?? "scope_summary";
+      const tool =
+        TOOL_ROUTES.find((route) => route.pattern.test(question))?.tool ?? "scope_summary";
       const args: Record<string, unknown> = { scanId: request.scanId };
       if (request.scopePath) args.scopePath = request.scopePath;
       const run = this.#runTool?.(tool, args) ?? { result: { error: "UNKNOWN_TOOL" } };

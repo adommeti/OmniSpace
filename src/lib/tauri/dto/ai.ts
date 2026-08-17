@@ -71,13 +71,7 @@ export interface AiConnectionTest {
  * the route is validated before it becomes a link (ADR-014 decision 5).
  */
 export type ChipView =
-  | "overview"
-  | "files"
-  | "treemap"
-  | "extensions"
-  | "age"
-  | "owners"
-  | "errors";
+  "overview" | "files" | "treemap" | "extensions" | "age" | "owners" | "errors";
 
 export const CHIP_VIEWS: readonly ChipView[] = [
   "overview",

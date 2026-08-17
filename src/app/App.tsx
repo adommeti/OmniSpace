@@ -50,7 +50,7 @@ function RouteView({ route, onNavigate }: { route: AppRoute; onNavigate: (r: App
     case "operations":
       return <OperationsPage />;
     case "ai":
-      return <AiPage />;
+      return <AiPage scanId={route.scanId} onNavigate={onNavigate} />;
     case "settings":
       return <SettingsPage />;
     case "design":
@@ -80,7 +80,7 @@ export function App({ backend }: AppProps) {
 
   return (
     <AppProviders backend={backend}>
-      <AppShell active={route.id} onNavigate={navigateId}>
+      <AppShell route={route} onNavigate={navigateId} onNavigateRoute={navigate}>
         <RouteView route={route} onNavigate={navigate} />
       </AppShell>
     </AppProviders>

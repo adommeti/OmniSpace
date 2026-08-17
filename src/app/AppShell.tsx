@@ -5,19 +5,22 @@ import type { ReactNode } from "react";
 import { ResponsiveDrawer } from "@/components/responsive-drawer";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { AiPanel } from "@/features/ai";
+import { ShellAiPanel } from "@/features/ai";
 import { BREAKPOINTS, useMediaQuery } from "@/hooks/use-media-query";
 import { cn } from "@/lib/utils";
 
 import { visibleNavItems, type NavItem, type RouteId } from "./navigation";
+import type { AppRoute } from "./routes";
 import { ShellContext, type ShellContextValue } from "./shell-context";
 import { useTheme } from "./theme";
 
 const NAV_STORAGE_KEY = "omnispace.nav.expanded";
 
 interface AppShellProps {
-  active: RouteId;
+  route: AppRoute;
   onNavigate: (route: RouteId) => void;
+  /** Full-route navigation, for the AI panel's tool chips. */
+  onNavigateRoute: (route: AppRoute) => void;
   children: ReactNode;
 }
 
@@ -37,7 +40,8 @@ function readNavPreference(): boolean | null {
  * - content viewport (only scrolling region);
  * - AI panel docked inline ≥1600px, slide-over sheet below.
  */
-export function AppShell({ active, onNavigate, children }: AppShellProps) {
+export function AppShell({ route, onNavigate, onNavigateRoute, children }: AppShellProps) {
+  const active = route.id;
   const { resolved, toggle } = useTheme();
   const isStandard = useMediaQuery(BREAKPOINTS.standard);
   const isLarge = useMediaQuery(BREAKPOINTS.large);
@@ -72,8 +76,8 @@ export function AppShell({ active, onNavigate, children }: AppShellProps) {
   }, [navExpanded, setNavExpanded]);
 
   const shell = useMemo<ShellContextValue>(
-    () => ({ aiOpen, setAiOpen, navExpanded, setNavExpanded }),
-    [aiOpen, navExpanded, setNavExpanded],
+    () => ({ aiOpen, setAiOpen, navExpanded, setNavExpanded, navigate: onNavigateRoute, route }),
+    [aiOpen, navExpanded, setNavExpanded, onNavigateRoute, route],
   );
 
   const items = visibleNavItems(import.meta.env.DEV);
@@ -138,7 +142,7 @@ export function AppShell({ active, onNavigate, children }: AppShellProps) {
                   description="Read-only, grounded in scan queries"
                   inlineClassName="w-[380px] 2xl:w-[420px]"
                 >
-                  <AiPanel />
+                  <ShellAiPanel />
                 </ResponsiveDrawer>
               </div>
             </div>

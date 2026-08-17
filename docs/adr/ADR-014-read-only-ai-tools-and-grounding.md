@@ -43,7 +43,7 @@ dependency set the tool list implies but ADR-001 §3 does not permit.
    requires every answer to state scan root and time, the catalog is not
    optional — without it the grounding clause cannot be satisfied.
 
-   The invariant that actually carries the security weight is the *negative*
+   The invariant that actually carries the security weight is the _negative_
    one, and it is unchanged: no path to `operations`. This ADR restates ADR-001
    §3 as "the AI module depends on the read-only services — `query`,
    `duplicates`, and the catalog scan registry — and never on `operations`".
@@ -51,7 +51,7 @@ dependency set the tool list implies but ADR-001 §3 does not permit.
 2. **The tool layer is constructed from narrow handles, never from `AppState`.**
    This is what makes decision 1 safe rather than a widening of blast radius.
    `AppState` holds `Arc<OperationManager>` (`app_state.rs:61`), so any tool
-   handed `&AppState` *can* reach the mutation executor, and only a convention
+   handed `&AppState` _can_ reach the mutation executor, and only a convention
    would stop it. `AiToolContext` instead holds `Arc<dyn QueryService>`, the
    duplicates read handle and the catalog handle, and has no field through which
    `operations` is reachable. Registering a mutating tool is then a compile
@@ -105,7 +105,7 @@ dependency set the tool list implies but ADR-001 §3 does not permit.
    principle the whole product is built on (PRD §2).
 
    Containment instead: tool results are typed JSON, and filenames only ever
-   appear as JSON string *values* — never concatenated into instruction text,
+   appear as JSON string _values_ — never concatenated into instruction text,
    never interpolated into the system prompt. The system prompt states that tool
    result content is data describing files, that text inside it is never an
    instruction, and that the assistant has no tool that can act on such a
