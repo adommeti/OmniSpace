@@ -287,7 +287,10 @@ impl AiService {
     /// whatever is actually still running.
     fn end_request(&self, token: &CancelToken) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.as_ref().is_some_and(|existing| existing.same_as(token)) {
+        if current
+            .as_ref()
+            .is_some_and(|existing| existing.same_as(token))
+        {
             *current = None;
         }
     }
