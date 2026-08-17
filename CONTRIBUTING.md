@@ -55,12 +55,19 @@ pnpm test               # vitest
 pnpm format:check       # prettier --check
 
 pnpm rust:toolchain     # verify local rustc matches rust-toolchain.toml
-pnpm rust:fmt           # cargo fmt --check
-pnpm rust:clippy        # cargo clippy -D warnings
-pnpm rust:test          # cargo test
+pnpm rust:fmt           # cargo fmt --all --check
+pnpm rust:clippy        # cargo clippy --workspace -D warnings
+pnpm rust:test          # cargo test --workspace
 
 pnpm check              # all of the above
 ```
+
+`src-tauri/` is a Cargo workspace whose members are the app and the privileged
+helper (`src-tauri/helper/`, ADR-015 decision 2). `src-tauri/Cargo.toml` is both
+the workspace root and a package, so cargo defaults to that one package: without
+`--workspace` the helper crate is neither linted nor tested. `cargo fmt` is the
+exception — it has no `--workspace` flag, and `--all` already covers every
+member.
 
 `pnpm check` runs `pnpm rust:toolchain` before any cargo command, and fails
 outright if rustup is missing or the active `rustc` is not the pinned
@@ -79,13 +86,16 @@ CI runs four jobs, defined in `.github/workflows/ci.yml`:
 
 - **Frontend** — lint, typecheck, format check, vitest, frontend build.
 - **Rust (ubuntu-latest)** and **Rust (macos-latest)** — the same matrix job
-  on two OSes: toolchain pin verification, `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+  on two OSes: toolchain pin verification, `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`.
 - **Windows build** — the authoritative job for anything Windows-specific.
   It resolves and verifies the pinned toolchain the same way the Rust job
-  does, then runs `cargo clippy --all-targets -- -D warnings`, `cargo test`,
-  the Windows scanner integration suite, and a full Tauri build without a
-  bundle.
+  does, then runs `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, a clippy and test pass over the helper with
+  `--features elevated-writes` (the only place that configuration is ever
+  compiled — it is never shipped, ADR-015 decision 5), the Windows scanner
+  integration suite, and a full Tauri build without a bundle.
 
 Neither the Frontend job nor either Rust matrix run compiles Windows-only
 code, so a fully green `pnpm check` on macOS or Linux says nothing about it.
