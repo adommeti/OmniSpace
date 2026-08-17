@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { EmptyState, ErrorState } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ImportScanDialog } from "@/features/import-export";
 import {
   AddLocationDialog,
   SavedLocationsList,
@@ -69,6 +70,7 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
   const [dialog, setDialog] = useState<{ open: boolean; initial?: AddLocationInitial }>({
     open: false,
   });
+  const [importOpen, setImportOpen] = useState(false);
 
   const openAddLocation = () => setDialog({ open: true });
   const scanSavedLocation = (loc: SavedLocation) =>
@@ -109,7 +111,7 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
           <Button onClick={openAddLocation}>
             <FolderPlus aria-hidden="true" /> Add location
           </Button>
-          <Button variant="outline" disabled title="Import arrives with the .omniscan phase">
+          <Button variant="outline" onClick={() => setImportOpen(true)}>
             <Download aria-hidden="true" /> Import scan
           </Button>
         </div>
@@ -206,6 +208,7 @@ export function HomePage({ onOpenScan = () => undefined }: HomePageProps) {
         initial={dialog.initial}
         onOpenChange={(open) => setDialog((prev) => ({ ...prev, open }))}
       />
+      <ImportScanDialog open={importOpen} onOpenChange={setImportOpen} />
     </div>
   );
 }

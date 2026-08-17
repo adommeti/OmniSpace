@@ -5,7 +5,10 @@ description = "OmniSpace AI — Windows storage analysis for power users and inf
 authors = ["OmniSpace contributors"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.85"
+# Floor raised from 1.85 by `rust_xlsxwriter`, whose own MSRV is 1.88. The
+# pinned toolchain (ADR-011) is well above it; the toolchain-pin test asserts
+# pin >= this value.
+rust-version = "1.88"
 
 [lib]
 name = "omnispace_lib"
@@ -22,6 +25,13 @@ thiserror = "2"
 rusqlite = { version = "0.40", features = ["bundled"] }
 sha2 = "0.11.0"
 zip = { version = "7", default-features = false, features = ["deflate"] }
+# XLSX report export (ADR-012). Default features only: the crate's C/zlib path
+# is the opt-in `zlib` feature, which would add a C toolchain requirement to
+# the Windows job and is deliberately not enabled.
+rust_xlsxwriter = "0.98"
+# Native file pickers, called from Rust only. The webview is granted no
+# `dialog:*` permission, so it cannot reach the plugin's own commands (ADR-012).
+tauri-plugin-dialog = "2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -239,6 +239,20 @@ impl CatalogScan {
     }
 }
 
+/// A row of `recent_imports`: provenance for a `.omniscan` package this
+/// machine has imported (ADR-012 decision 2). `scan_id` is the freshly minted
+/// local id the import installed under, never the package's own manifest id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentImport {
+    pub id: i64,
+    pub package_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_id: Option<ScanId>,
+    /// Unix milliseconds.
+    pub imported_at: i64,
+}
+
 /// A row of `saved_locations` (PRD FR-103).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1004,6 +1018,39 @@ impl CatalogDb {
         )?;
         Ok(())
     }
+
+    // ----- recent imports (ADR-012) -----------------------------------------
+
+    /// Record that a `.omniscan` package was imported. Called once installation
+    /// has already succeeded; `scan_id` is the freshly minted local id.
+    pub fn insert_recent_import(
+        &self,
+        package_path: &str,
+        scan_id: Option<&ScanId>,
+        imported_at: i64,
+    ) -> AppResult<()> {
+        self.conn.execute(
+            "INSERT INTO recent_imports (package_path, scan_id, imported_at)
+             VALUES (?1, ?2, ?3)",
+            params![package_path, scan_id.map(ScanId::as_str), imported_at],
+        )?;
+        Ok(())
+    }
+
+    /// Most recent imports first, bounded: this is a UI convenience list, not
+    /// an audit log a page needs to walk in full.
+    pub fn list_recent_imports(&self, limit: u32) -> AppResult<Vec<RecentImport>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, package_path, scan_id, imported_at FROM recent_imports
+             ORDER BY imported_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], recent_import_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 /// `catalog.db` is plain-text and exportable; secrets belong in the OS secret
@@ -1201,6 +1248,16 @@ fn location_from_row(r: &Row<'_>) -> rusqlite::Result<AppResult<SavedLocationRow
     Ok(row)
 }
 
+fn recent_import_from_row(r: &Row<'_>) -> rusqlite::Result<RecentImport> {
+    let scan_id: Option<String> = r.get(2)?;
+    Ok(RecentImport {
+        id: r.get(0)?,
+        package_path: r.get(1)?,
+        scan_id: scan_id.map(ScanId::new),
+        imported_at: r.get(3)?,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1331,6 +1388,30 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn recent_imports_list_newest_first_and_tolerate_a_missing_scan_id() {
+        let cat = CatalogDb::open_in_memory().unwrap();
+        cat.insert_recent_import("C:\\pkgs\\a.omniscan", Some(&ScanId::new("import-1")), 10)
+            .unwrap();
+        // A rejected import (validation failed before installation) still
+        // gets a provenance row, with no scan behind it.
+        cat.insert_recent_import("C:\\pkgs\\bad.omniscan", None, 20)
+            .unwrap();
+        cat.insert_recent_import("C:\\pkgs\\b.omniscan", Some(&ScanId::new("import-2")), 30)
+            .unwrap();
+
+        let list = cat.list_recent_imports(10).unwrap();
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].package_path, "C:\\pkgs\\b.omniscan");
+        assert_eq!(list[0].scan_id, Some(ScanId::new("import-2")));
+        assert_eq!(list[1].scan_id, None);
+        assert_eq!(list[2].scan_id, Some(ScanId::new("import-1")));
+
+        let capped = cat.list_recent_imports(1).unwrap();
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].package_path, "C:\\pkgs\\b.omniscan");
     }
 
     #[test]

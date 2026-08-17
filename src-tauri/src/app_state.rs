@@ -17,8 +17,9 @@ use crate::duplicates::{
     DUPLICATE_RESOURCES_SETTING_KEY,
 };
 use crate::error::AppResult;
+use crate::import_export::{ImportExportEventSink, ImportExportManager, NoopImportExportEvents};
 use crate::operations::{NoopOperationEvents, OperationEventSink, OperationManager};
-use crate::query::SqliteQueryService;
+use crate::query::{QueryService, SqliteQueryService};
 #[cfg(not(windows))]
 use crate::scan::MockScannerFactory;
 use crate::scan::{
@@ -52,6 +53,8 @@ pub struct AppState {
     /// Manual file operations. The only component in the process that mutates
     /// the user's filesystem, and only from a previewed, confirmed plan.
     pub operations: Arc<OperationManager>,
+    /// `.omniscan` package export/import and CSV/XLSX report exports.
+    pub import_export: Arc<ImportExportManager>,
 }
 
 impl AppState {
@@ -62,6 +65,7 @@ impl AppState {
             Arc::new(NoopEvents),
             Arc::new(NoopDuplicateEvents),
             Arc::new(NoopOperationEvents),
+            Arc::new(NoopImportExportEvents),
         )
     }
 
@@ -72,6 +76,7 @@ impl AppState {
         events: Arc<dyn ScanEventSink>,
         duplicate_events: Arc<dyn DuplicateEventSink>,
         operation_events: Arc<dyn OperationEventSink>,
+        import_export_events: Arc<dyn ImportExportEventSink>,
     ) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
@@ -105,6 +110,12 @@ impl AppState {
             Arc::clone(&catalog),
             operation_events,
         ));
+        let import_export = Arc::new(ImportExportManager::new(
+            dirs.clone(),
+            Arc::clone(&catalog),
+            Arc::clone(&query) as Arc<dyn QueryService>,
+            import_export_events,
+        ));
         Ok(Self {
             dirs,
             query,
@@ -113,6 +124,7 @@ impl AppState {
             scanners: default_scanner_factory(),
             duplicates,
             operations,
+            import_export,
         })
     }
 

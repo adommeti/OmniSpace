@@ -91,6 +91,13 @@ impl AppError {
         Self::new(ErrorCategory::Database, code, message)
     }
 
+    /// A `.omniscan` package was rejected. Every refusal to import is this
+    /// category, so the UI can offer one remediation for "that file is not a
+    /// package this build will accept" (ADR-012).
+    pub fn import(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(ErrorCategory::Import, code, message)
+    }
+
     /// Marker for interfaces scaffolded but not yet implemented in this phase.
     pub fn not_implemented(feature: &str) -> Self {
         Self::internal(

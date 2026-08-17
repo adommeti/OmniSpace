@@ -1,0 +1,154 @@
+import { screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+
+import { renderWithProviders } from "@/features/explorer/__tests__/helpers";
+import { DEFAULT_WORKSPACE_STATE, type WorkspaceState } from "@/features/explorer";
+import { ExportScanMenu, ImportScanDialog } from "@/features/import-export";
+import { MOCK_NOW, createMockBackend, createSeedScans } from "@/lib/backend";
+import { memoryStorage } from "@/lib/backend/mock/storage";
+import { AppErrorException } from "@/lib/tauri";
+import type { ExportReportRequest, ImportOutcome } from "@/lib/tauri";
+
+function mock() {
+  return createMockBackend({
+    tickMs: null,
+    latencyMs: 0,
+    now: () => MOCK_NOW,
+    storage: memoryStorage(),
+  });
+}
+
+const SCAN = createSeedScans(MOCK_NOW).find((s) => s.scanId === "scan-completed-01")!;
+
+const OUTCOME: ImportOutcome = {
+  scanId: "scan-new",
+  displayName: "Imported: Finance Q2",
+  sourcePackage: "C:\\Users\\me\\Downloads\\finance.omniscan",
+  originalScanId: "orig-abc",
+  exportedAt: MOCK_NOW.toISOString(),
+  rootDisplayPath: "\\\\fs03.corp.example\\finance",
+  fileCount: 42,
+  logicalBytes: 1_048_576,
+  partial: false,
+};
+
+describe("ImportScanDialog", () => {
+  it("treats a dismissed native dialog as a no-op, not an error", async () => {
+    // The default mock resolves importScan(null) to null, mirroring a
+    // dismissed native picker.
+    const backend = mock();
+    const user = userEvent.setup();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
+    await waitFor(() => expect(screen.queryByText(/validating package/i)).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/^imported:/i)).toBeNull();
+    backend.dispose();
+  });
+
+  it("shows a loading state, then the package version and source metadata on success", async () => {
+    const backend = mock();
+    let resolve!: (value: ImportOutcome | null) => void;
+    backend.importScan = vi.fn(
+      () =>
+        new Promise<ImportOutcome | null>((r) => {
+          resolve = r;
+        }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
+    expect(await screen.findByText(/validating package/i)).toBeVisible();
+
+    resolve(OUTCOME);
+    expect(await screen.findByText("Imported: Finance Q2")).toBeVisible();
+    expect(screen.getByText(OUTCOME.rootDisplayPath)).toBeVisible();
+    expect(screen.getByText(/42 files/)).toBeVisible();
+    backend.dispose();
+  });
+
+  it("renders the backend's typed rejection message for a hostile or corrupt package", async () => {
+    const backend = mock();
+    backend.importScan = vi.fn().mockRejectedValue(
+      new AppErrorException({
+        code: "IMPORT_VALIDATION_FAILED",
+        category: "import",
+        message: "This package failed validation and was rejected.",
+        retryable: false,
+      }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/failed validation/i);
+    backend.dispose();
+  });
+});
+
+describe("ExportScanMenu", () => {
+  it("discloses that snapshots and reports never carry file contents", async () => {
+    const backend = mock();
+    const user = userEvent.setup();
+    renderWithProviders(
+      <ExportScanMenu scan={SCAN} view="files" state={DEFAULT_WORKSPACE_STATE} />,
+      backend,
+    );
+
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+    expect(await screen.findByText(/never file contents/i)).toBeVisible();
+    backend.dispose();
+  });
+
+  it("builds a ReportScope from the live filter, scope and size mode", async () => {
+    const backend = mock();
+    let captured: ExportReportRequest | undefined;
+    backend.exportCsv = vi.fn((request: ExportReportRequest) => {
+      captured = request;
+      return Promise.resolve({ path: "C:\\out\\view.csv", bytes: 512 });
+    });
+    const state: WorkspaceState = {
+      ...DEFAULT_WORKSPACE_STATE,
+      view: "files",
+      scopeId: 42,
+      sizeMode: "allocated",
+      filter: { extensions: ["jpg", "mp4"], minLogicalSize: 1_048_576 },
+    };
+    const user = userEvent.setup();
+    renderWithProviders(<ExportScanMenu scan={SCAN} view={state.view} state={state} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+    await user.click(screen.getByRole("button", { name: /current view \(csv\)/i }));
+
+    await waitFor(() => expect(captured).toBeDefined());
+    expect(captured!.scope.scanId).toBe(SCAN.scanId);
+    expect(captured!.scope.dataset).toBe("files");
+    expect(captured!.scope.sizeMode).toBe("allocated");
+    expect(captured!.scope.filter.scope).toBe(42);
+    expect(captured!.scope.filter.extensions).toEqual(["jpg", "mp4"]);
+    expect(captured!.scope.filter.minLogicalSize).toBe(1_048_576);
+    expect(captured!.scope.filterLabels.some((l) => l.includes("extension"))).toBe(true);
+    expect(await screen.findByText("C:\\out\\view.csv")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("treats a dismissed save dialog as a no-op", async () => {
+    const backend = mock();
+    backend.exportCsv = vi.fn().mockResolvedValue(null);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <ExportScanMenu scan={SCAN} view="files" state={DEFAULT_WORKSPACE_STATE} />,
+      backend,
+    );
+
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+    await user.click(screen.getByRole("button", { name: /current view \(csv\)/i }));
+
+    await waitFor(() => expect(backend.exportCsv).toHaveBeenCalled());
+    expect(screen.queryByText(/export complete/i)).toBeNull();
+    backend.dispose();
+  });
+});

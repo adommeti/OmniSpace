@@ -42,6 +42,7 @@ use std::time::Duration;
 pub use app_state::AppState;
 use duplicates::{DuplicateEvent, DuplicateEventSink};
 pub use error::{AppError, AppResult, ErrorCategory};
+use import_export::{ImportExportEvent, ImportExportEventSink};
 use operations::{OperationEvent, OperationEventSink};
 use scan::{ScanEvent, ScanEventSink};
 use tauri::{Emitter, Manager};
@@ -74,6 +75,19 @@ impl OperationEventSink for TauriOperationEvents {
     }
 }
 
+/// Emits import/export job events (`importExport://progress`,
+/// `importExport://state`). The wire payload is the bare
+/// `ImportExportProgress` -- `channel()` carries the progress/state split,
+/// not an envelope field -- so this unwraps the event before emitting.
+struct TauriImportExportEvents(tauri::AppHandle);
+
+impl ImportExportEventSink for TauriImportExportEvents {
+    fn emit(&self, event: ImportExportEvent) {
+        let channel = event.channel();
+        let _ = self.0.emit(channel, event.progress());
+    }
+}
+
 /// How long shutdown waits for cancelled scans to persist their partial state.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -81,12 +95,20 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// integration harnesses can construct the builder without starting the loop.
 pub fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             let events = Arc::new(TauriScanEvents(app.handle().clone()));
             let duplicate_events = Arc::new(TauriDuplicateEvents(app.handle().clone()));
             let operation_events = Arc::new(TauriOperationEvents(app.handle().clone()));
-            let state = AppState::with_events(root, events, duplicate_events, operation_events)?;
+            let import_export_events = Arc::new(TauriImportExportEvents(app.handle().clone()));
+            let state = AppState::with_events(
+                root,
+                events,
+                duplicate_events,
+                operation_events,
+                import_export_events,
+            )?;
             // Label scans interrupted by a previous crash. Runs off the main
             // thread; large partial databases take seconds to finalize.
             let recovery = state.clone();

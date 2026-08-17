@@ -281,6 +281,11 @@ function FilesSection({
             initiatedBy="Scan workspace selection"
             contextPath={selectedRows[0]?.node.displayPath}
             onCompleted={() => setSelection({})}
+            disabledReason={
+              scan.source === "imported"
+                ? "it's an offline snapshot — its paths must be revalidated against this machine's live filesystem before anything can be moved, copied or deleted. Rescan this location to do that."
+                : undefined
+            }
           />
         </div>
       )}

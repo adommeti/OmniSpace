@@ -1,5 +1,6 @@
 import {
   duplicateCommands,
+  importExportCommands,
   locationCommands,
   operationCommands,
   queryCommands,
@@ -7,6 +8,7 @@ import {
   settingsCommands,
   subscribe,
   type DuplicateEvent,
+  type ImportExportProgress,
   type OperationEvent,
   type ScanEvent,
 } from "@/lib/tauri";
@@ -103,6 +105,27 @@ export function createTauriBackend(): OmniSpaceBackend {
       const pending = Promise.all([
         subscribe<OperationEvent>("operations://progress", listener),
         subscribe<OperationEvent>("operations://state", listener),
+      ]);
+      void pending.then((fns) => {
+        unlisten = () => fns.forEach((fn) => fn());
+        if (disposed) unlisten();
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
+    exportScan: importExportCommands.exportScan,
+    importScan: importExportCommands.importScan,
+    exportCsv: importExportCommands.exportCsv,
+    exportXlsx: importExportCommands.exportXlsx,
+    cancelImportExport: importExportCommands.cancelImportExport,
+    onImportExportEvent(listener) {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      const pending = Promise.all([
+        subscribe<ImportExportProgress>("importExport://progress", listener),
+        subscribe<ImportExportProgress>("importExport://state", listener),
       ]);
       void pending.then((fns) => {
         unlisten = () => fns.forEach((fn) => fn());

@@ -8,7 +8,12 @@ import type {
   AgeBreakdownRequest,
   AppSettings,
   Breakdown,
+  ExportOutcome,
+  ExportReportRequest,
+  ExportScanRequest,
   ExtensionStat,
+  ImportExportProgress,
+  ImportOutcome,
   LocationValidation,
   NodeEntry,
   OwnerBreakdownRequest,
@@ -145,4 +150,22 @@ export interface OmniSpaceBackend {
   deleteOperation(operationId: string): Promise<void>;
   /** Bounded stream of operation state/progress changes. */
   onOperationEvent(listener: (event: OperationEvent) => void): Unsubscribe;
+
+  // ---- Import/export (Phase 11) -------------------------------------------
+  // The webview never supplies a filesystem destination: every export names a
+  // scan/report and the backend reports where it wrote. `null` back from any
+  // of the four means the user dismissed the native dialog -- a normal
+  // outcome, not an error.
+
+  /** Full `.omniscan` snapshot of one scan. */
+  exportScan(request: ExportScanRequest): Promise<ExportOutcome | null>;
+  /** `sourcePath === null` opens a native picker (browse); a path is drag-and-drop. */
+  importScan(sourcePath: string | null): Promise<ImportOutcome | null>;
+  /** Current view (filter/sort/scope) as CSV. */
+  exportCsv(request: ExportReportRequest): Promise<ExportOutcome | null>;
+  /** Current view as an XLSX analysis workbook. */
+  exportXlsx(request: ExportReportRequest): Promise<ExportOutcome | null>;
+  cancelImportExport(jobId: string): Promise<void>;
+  /** Bounded stream of import/export job progress and phase transitions. */
+  onImportExportEvent(listener: (event: ImportExportProgress) => void): Unsubscribe;
 }

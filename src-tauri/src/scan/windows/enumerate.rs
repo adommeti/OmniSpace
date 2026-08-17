@@ -337,7 +337,7 @@ impl<L: DirectoryLister> Worker<'_, L> {
         let mut seen_in_dir = 0usize;
         loop {
             seen_in_dir += 1;
-            if seen_in_dir % shared.config.cancel_check_interval == 0 {
+            if seen_in_dir.is_multiple_of(shared.config.cancel_check_interval) {
                 self.check_cancelled()?;
             }
             let entry = match iter.next_entry() {

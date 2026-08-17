@@ -47,6 +47,14 @@ impl AppDirs {
         self.root.join("imports")
     }
 
+    /// Private scratch area a `.omniscan` import extracts into before its
+    /// contents are validated. Never the final home of an installed scan
+    /// (ADR-012 decision 2: that is `scans/`); callers create a uniquely
+    /// named subdirectory here per import attempt and remove it when done.
+    pub fn imports_staging_dir(&self) -> PathBuf {
+        self.imports_dir().join(".staging")
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         self.root.join("cache")
     }
@@ -147,6 +155,14 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn imports_staging_dir_is_private_and_nested_under_imports() {
+        let dirs = AppDirs::new("/tmp/omnispace-test-root");
+        let staging = dirs.imports_staging_dir();
+        assert!(staging.ends_with("imports/.staging"));
+        assert!(staging.starts_with(dirs.imports_dir()));
     }
 
     #[test]
