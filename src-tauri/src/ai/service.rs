@@ -217,7 +217,7 @@ impl AiService {
         }
         let cancel = self.begin_request();
         let result = self.provider.list_models(&credentials, &cancel);
-        self.end_request();
+        self.end_request(&cancel);
         let mut models = result?;
         models.truncate(MAX_MODELS);
         self.cache_models(&credentials.base_url, &models);
@@ -258,7 +258,7 @@ impl AiService {
         let request = ChatRequest::new(config.model, messages).streaming();
         let cancel = self.begin_request();
         let result = self.provider.chat(&credentials, &request, sink, &cancel);
-        self.end_request();
+        self.end_request(&cancel);
         result
     }
 
@@ -280,8 +280,16 @@ impl AiService {
         token
     }
 
-    fn end_request(&self) {
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    /// Clears the in-flight slot only if it still holds `token` — i.e. only if
+    /// no later call has since overwritten it. Without this check, a request
+    /// that finishes after a newer one has started would wipe the newer
+    /// request's cancel token, leaving `cancel_current` a silent no-op for
+    /// whatever is actually still running.
+    fn end_request(&self, token: &CancelToken) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref().is_some_and(|existing| existing.same_as(token)) {
+            *current = None;
+        }
     }
 
     fn cached(&self, base_url: &str) -> Option<Vec<ModelInfo>> {
@@ -536,6 +544,32 @@ mod tests {
         // Nothing in flight: cancelling is a no-op, not a panic.
         h.service.cancel_current();
         assert!(h.service.list_models(true).is_ok());
+    }
+
+    #[test]
+    fn a_finishing_request_does_not_clear_a_still_running_ones_cancel_slot() {
+        let h = harness();
+        // Simulates request A starting, request B starting before A returns,
+        // then A finishing. Without the same_as() guard, A's end_request()
+        // used to unconditionally null the slot B is still relying on.
+        let token_a = h.service.begin_request();
+        let token_b = h.service.begin_request();
+        h.service.end_request(&token_a);
+
+        h.service.cancel_current();
+        assert!(
+            token_b.is_cancelled(),
+            "cancel must still reach the request actually in flight"
+        );
+    }
+
+    #[test]
+    fn ending_the_request_that_owns_the_slot_clears_it() {
+        let h = harness();
+        let token = h.service.begin_request();
+        h.service.end_request(&token);
+        h.service.cancel_current();
+        assert!(!token.is_cancelled(), "slot was empty, cancel is a no-op");
     }
 
     #[test]

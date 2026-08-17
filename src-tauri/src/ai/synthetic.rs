@@ -33,6 +33,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 /// Cap on bytes read from an error body before it is parsed for a message.
 const MAX_ERROR_BODY: u64 = 64 * 1024;
+/// Cap on discovery/non-streamed-chat response bodies. `base_url` is a
+/// user-editable setting, so a hostile or misbehaving host answering these
+/// requests must not be able to grow the process without bound the way
+/// `reqwest::blocking::Response::json()` would allow (it buffers the whole
+/// body regardless of size).
+const MAX_RESPONSE_BODY: u64 = 8 * 1024 * 1024;
 /// Cap on assembled answer text. A hostile or malfunctioning provider must not
 /// be able to grow this process without bound.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
@@ -79,13 +85,13 @@ impl AiProvider for SyntheticProvider {
             .send()
             .map_err(transport_error)?;
         let response = check_status(response)?;
-        let body: ModelsResponse = response.json().map_err(|err| {
-            ai_error(
-                "AI_BAD_RESPONSE",
-                "The provider's model list could not be read.",
-            )
-            .with_details(transport_detail(err))
-        })?;
+        let body: ModelsResponse = read_json_body(
+            response,
+            "AI_RESPONSE_TOO_LARGE",
+            "The provider's model list exceeded the size this build accepts.",
+            "AI_BAD_RESPONSE",
+            "The provider's model list could not be read.",
+        )?;
         let mut models: Vec<ModelInfo> = body
             .data
             .into_iter()
@@ -143,13 +149,13 @@ impl AiProvider for SyntheticProvider {
         if request.stream {
             read_stream(response, sink, cancel)
         } else {
-            let body: ChatResponse = response.json().map_err(|err| {
-                ai_error(
-                    "AI_BAD_RESPONSE",
-                    "The provider's answer could not be read.",
-                )
-                .with_details(transport_detail(err))
-            })?;
+            let body: ChatResponse = read_json_body(
+                response,
+                "AI_RESPONSE_TOO_LARGE",
+                "The provider's answer exceeded the size this build accepts.",
+                "AI_BAD_RESPONSE",
+                "The provider's answer could not be read.",
+            )?;
             let choice =
                 body.choices.into_iter().next().ok_or_else(|| {
                     ai_error("AI_BAD_RESPONSE", "The provider returned no answer.")
@@ -237,6 +243,32 @@ fn read_stream(
         finish_reason,
         model,
         usage,
+    })
+}
+
+/// Reads a JSON body bounded by [`MAX_RESPONSE_BODY`], instead of
+/// `Response::json()`, which buffers the whole body regardless of size.
+fn read_json_body<T: serde::de::DeserializeOwned>(
+    response: reqwest::blocking::Response,
+    too_large_code: &str,
+    too_large_message: &str,
+    bad_code: &str,
+    bad_message: &str,
+) -> AppResult<T> {
+    let mut body = Vec::new();
+    let read = response
+        .take(MAX_RESPONSE_BODY + 1)
+        .read_to_end(&mut body)
+        .map_err(|err| {
+            ai_error(bad_code, bad_message)
+                .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
+        })?;
+    if read as u64 > MAX_RESPONSE_BODY {
+        return Err(ai_error(too_large_code, too_large_message));
+    }
+    serde_json::from_slice(&body).map_err(|err| {
+        ai_error(bad_code, bad_message)
+            .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
     })
 }
 

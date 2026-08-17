@@ -69,6 +69,12 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// Whether `other` is a clone of this exact token (same flag), not just an
+    /// unrelated token that happens to share cancelled state.
+    pub fn same_as(&self, other: &CancelToken) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// One model from the provider's discovery endpoint. Extra provider fields are
@@ -316,6 +322,15 @@ mod tests {
         assert!(!clone.is_cancelled());
         token.cancel();
         assert!(clone.is_cancelled());
+    }
+
+    #[test]
+    fn same_as_distinguishes_clones_from_unrelated_tokens() {
+        let token = CancelToken::new();
+        let clone = token.clone();
+        let other = CancelToken::new();
+        assert!(token.same_as(&clone));
+        assert!(!token.same_as(&other));
     }
 
     #[test]

@@ -143,7 +143,16 @@ fn copy_file(src: &Path, dst: &Path, cancel: &CancellationToken) -> Result<u64, 
         return Err(cancelled());
     }
     let mut input = fs::File::open(src).map_err(|e| Rejection::io(&e))?;
-    let mut output = fs::File::create(dst).map_err(|e| Rejection::io(&e))?;
+    // `create_new` (O_CREAT|O_EXCL), not `create`: the caller has already
+    // decided this destination should not exist (a fresh path, or one it just
+    // removed for Overwrite). If something exists there anyway -- including a
+    // symlink planted in the gap between that decision and this open -- the
+    // open fails instead of writing through it.
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| Rejection::io(&e))?;
     let mut buf = vec![0u8; COPY_BUFFER];
     let mut written = 0u64;
     loop {
@@ -338,6 +347,29 @@ mod tests {
         assert_eq!(rejection.issue, ItemIssue::Cancelled);
         assert!(!dst.exists());
         assert!(src.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copying_refuses_to_write_through_a_symlink_planted_at_the_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.bin");
+        fs::write(&src, b"payload").unwrap();
+        let real_target = tmp.path().join("secret.txt");
+        fs::write(&real_target, b"do not overwrite me").unwrap();
+        let dst = tmp.path().join("a-copy.bin");
+        std::os::unix::fs::symlink(&real_target, &dst).unwrap();
+
+        let result = StdMutator.copy(&src, &dst, &token());
+        assert!(
+            result.is_err(),
+            "a destination occupied by a symlink must be refused, not followed"
+        );
+        assert_eq!(
+            fs::read(&real_target).unwrap(),
+            b"do not overwrite me",
+            "the symlink's target must be untouched"
+        );
     }
 
     #[test]

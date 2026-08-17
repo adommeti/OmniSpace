@@ -586,6 +586,7 @@ impl OperationManager {
                     os_code: None,
                     message: "The archive was not created".into(),
                 })?;
+                validate::still_matches(&item.source, &facts)?;
                 let bytes = builder.add(item, cancel)?;
                 Ok((None, bytes))
             }
@@ -609,6 +610,7 @@ impl OperationManager {
             OperationKind::Copy { .. } => {
                 let destination = item.destination.clone().ok_or_else(missing_destination)?;
                 let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                validate::still_matches(&item.source, &facts)?;
                 let bytes = self.mutator.copy(&item.source, &destination, cancel)?;
                 Ok((Some(display_of(&destination)), bytes))
             }
