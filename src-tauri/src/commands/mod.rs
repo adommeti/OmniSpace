@@ -33,6 +33,14 @@
 //!   read-only analyst (`send_ai_chat`); events `ai://delta` and `ai://state`.
 //!   The API key travels inward only; no command can return it, and no command
 //!   here gives the model a path to `operations` (ADR-014).
+//! * `elevation` — the administrator path (`get_elevation_capabilities`,
+//!   `get_denied_paths`, `start_elevated_scan`, `cancel_elevated_task`); event
+//!   `elevation://state`. `get_denied_paths` is a pure query over the
+//!   `scan_errors` rows the scanner already writes. There is no command here
+//!   that names a verb, a command line or a destination: what an elevated
+//!   OmniSpace process can be asked to do is exactly
+//!   `omnispace_helper::protocol::Op`, which in a default build has one variant
+//!   (ADR-015 decisions 5 and 10).
 //! * `import_export` — `.omniscan` package export/import and CSV/XLSX report
 //!   exports (`export_scan`, `import_scan`, `export_csv`, `export_xlsx`,
 //!   `cancel_import_export`); events `importExport://progress` and
@@ -44,6 +52,7 @@
 pub mod ai;
 mod app;
 pub mod duplicates;
+pub mod elevation;
 pub mod import_export;
 pub mod locations;
 pub mod operations;
@@ -97,6 +106,10 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         operations::get_operation,
         operations::get_operation_items,
         operations::delete_operation,
+        elevation::get_elevation_capabilities,
+        elevation::get_denied_paths,
+        elevation::start_elevated_scan,
+        elevation::cancel_elevated_task,
         import_export::export_scan,
         import_export::import_scan,
         import_export::export_csv,

@@ -25,6 +25,7 @@ use crate::duplicates::{
     DuplicateResourceConfig, DuplicateRunSummary, NoopDuplicateEvents,
     DUPLICATE_RESOURCES_SETTING_KEY,
 };
+use crate::elevation::{default_client, ElevationEventSink, ElevationService, NoopElevationEvents};
 use crate::error::AppResult;
 use crate::import_export::{ImportExportEventSink, ImportExportManager, NoopImportExportEvents};
 use crate::operations::{NoopOperationEvents, OperationEventSink, OperationManager};
@@ -67,6 +68,11 @@ pub struct AppState {
     pub operations: Arc<OperationManager>,
     /// `.omniscan` package export/import and CSV/XLSX report exports.
     pub import_export: Arc<ImportExportManager>,
+    /// The administrator path. Holds an elevation client and an event sink and
+    /// nothing else — in particular no route back to `operations`, so an
+    /// elevated task cannot become a privileged entry into the mutation
+    /// executor (ADR-015, mirroring ADR-014 decision 2).
+    pub elevation: Arc<ElevationService>,
     /// Synthetic provider configuration and discovery. Holds the only path to
     /// the stored API key, and has no reference to `operations` (ADR-013).
     pub ai: Arc<AiService>,
@@ -146,6 +152,7 @@ impl AppState {
             Arc::new(NoopOperationEvents),
             Arc::new(NoopImportExportEvents),
             Arc::new(NoopAiEvents),
+            Arc::new(NoopElevationEvents),
         )?;
         state.ai = Arc::new(AiService::new(
             Arc::clone(&state.catalog),
@@ -164,6 +171,7 @@ impl AppState {
         operation_events: Arc<dyn OperationEventSink>,
         import_export_events: Arc<dyn ImportExportEventSink>,
         ai_events: Arc<dyn AiEventSink>,
+        elevation_events: Arc<dyn ElevationEventSink>,
     ) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
@@ -208,6 +216,10 @@ impl AppState {
             production_secret_store(),
             Arc::new(SyntheticProvider::new()?) as Arc<dyn AiProvider>,
         ));
+        // Two handles, and nothing that reaches `operations`, the catalog or
+        // the secret store: the elevated path is narrow by type, not by
+        // convention (ADR-015; ADR-014 decision 2).
+        let elevation = Arc::new(ElevationService::new(default_client(), elevation_events));
         Ok(Self {
             dirs,
             query,
@@ -217,6 +229,7 @@ impl AppState {
             duplicates,
             operations,
             import_export,
+            elevation,
             ai,
             ai_events,
         })

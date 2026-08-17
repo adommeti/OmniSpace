@@ -16,6 +16,9 @@
 //!   results database per run.
 //! * `operations` — manual copy/move/rename/archive/recycle/quarantine/delete:
 //!   typed plans, preview, revalidation before every mutation, and a journal.
+//! * `elevation` — the administrator path: one UAC prompt bounded to one root
+//!   and one operation class, served by the separate `omnispace-helper` crate.
+//!   Holds no route to `operations` and none to `ai` (ADR-015).
 //! * `ai`, `import_export`, `security`, `enrichment`, `diagnostics` — service
 //!   interfaces filled in later phases.
 
@@ -26,6 +29,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod domain;
 pub mod duplicates;
+pub mod elevation;
 pub mod enrichment;
 pub mod error;
 pub mod fixtures;
@@ -42,6 +46,7 @@ use std::time::Duration;
 use ai::{AiEvent, AiEventSink};
 pub use app_state::AppState;
 use duplicates::{DuplicateEvent, DuplicateEventSink};
+use elevation::{ElevationEvent, ElevationEventSink};
 pub use error::{AppError, AppResult, ErrorCategory};
 use import_export::{ImportExportEvent, ImportExportEventSink};
 use operations::{OperationEvent, OperationEventSink};
@@ -72,6 +77,17 @@ struct TauriOperationEvents(tauri::AppHandle);
 
 impl OperationEventSink for TauriOperationEvents {
     fn emit(&self, event: OperationEvent) {
+        let _ = self.0.emit(event.channel(), &event);
+    }
+}
+
+/// Emits elevated-task lifecycle events (`elevation://state`). One channel, not
+/// the progress/state pair: a build whose only privileged verb is `EnumerateDir`
+/// has no per-item progress to throttle (ADR-015 decision 5).
+struct TauriElevationEvents(tauri::AppHandle);
+
+impl ElevationEventSink for TauriElevationEvents {
+    fn emit(&self, event: ElevationEvent) {
         let _ = self.0.emit(event.channel(), &event);
     }
 }
@@ -114,6 +130,7 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
             let operation_events = Arc::new(TauriOperationEvents(app.handle().clone()));
             let import_export_events = Arc::new(TauriImportExportEvents(app.handle().clone()));
             let ai_events = Arc::new(TauriAiEvents(app.handle().clone()));
+            let elevation_events = Arc::new(TauriElevationEvents(app.handle().clone()));
             let state = AppState::with_events(
                 root,
                 events,
@@ -121,6 +138,7 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
                 operation_events,
                 import_export_events,
                 ai_events,
+                elevation_events,
             )?;
             // Label scans interrupted by a previous crash. Runs off the main
             // thread; large partial databases take seconds to finalize.
