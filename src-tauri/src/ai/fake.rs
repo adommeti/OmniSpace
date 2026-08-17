@@ -5,13 +5,14 @@
 //! it was handed, so tests can assert the credential actually flows from the
 //! secret store to the request — and can be told to fail.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use crate::error::{AppError, AppResult};
 
 use super::provider::{
-    cancelled_error, AiProvider, CancelToken, ChatCompletion, ChatRequest, ChatSink, ModelInfo,
-    ProviderCredentials,
+    cancelled_error, AiProvider, CancelToken, ChatCompletion, ChatMessage, ChatRequest, ChatSink,
+    ModelInfo, ProviderCredentials, ToolCall,
 };
 
 /// One recorded call.
@@ -23,6 +24,11 @@ pub struct RecordedCall {
     /// `None` for discovery, the requested model for a chat.
     pub model: Option<String>,
     pub streamed: bool,
+    /// Everything the request carried, so a test can assert what the grounding
+    /// layer actually sent — including that no secret rode along in a message.
+    pub messages: Vec<ChatMessage>,
+    /// Names of the tools declared to the model on this call.
+    pub declared_tools: Vec<String>,
 }
 
 #[derive(Default)]
@@ -30,6 +36,10 @@ struct FakeState {
     models: Vec<ModelInfo>,
     /// Chunks a chat call streams, joined to form the answer.
     answer_chunks: Vec<String>,
+    /// Tool calls to emit, one entry per chat round. When this empties, the
+    /// next round answers with `answer_chunks` — the same shape a real agent
+    /// loop sees, so a scripted conversation terminates.
+    scripted_tool_rounds: VecDeque<Vec<ToolCall>>,
     failure: Option<AppError>,
     calls: Vec<RecordedCall>,
 }
@@ -82,6 +92,26 @@ impl FakeProvider {
         self.lock().answer_chunks = chunks.into_iter().map(Into::into).collect();
     }
 
+    /// Script one round in which the model asks for `tools` instead of
+    /// answering. Call once per round; rounds are consumed in order.
+    pub fn script_tool_round(&self, tools: Vec<(&str, serde_json::Value)>) {
+        let round = tools
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| ToolCall {
+                id: format!("call_{name}_{index}"),
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            })
+            .collect();
+        self.lock().scripted_tool_rounds.push_back(round);
+    }
+
+    /// Script a single tool call the model makes before answering.
+    pub fn script_tool_call(&self, name: &str, arguments: serde_json::Value) {
+        self.script_tool_round(vec![(name, arguments)]);
+    }
+
     /// Make every subsequent call fail with `error`.
     pub fn fail_with(&self, error: AppError) {
         self.lock().failure = Some(error);
@@ -123,6 +153,8 @@ impl AiProvider for FakeProvider {
             api_key: credentials.api_key.expose().to_string(),
             model: None,
             streamed: false,
+            messages: Vec::new(),
+            declared_tools: Vec::new(),
         })?;
         Ok(self.lock().models.clone())
     }
@@ -142,7 +174,29 @@ impl AiProvider for FakeProvider {
             api_key: credentials.api_key.expose().to_string(),
             model: Some(request.model.clone()),
             streamed: request.stream,
+            messages: request.messages.clone(),
+            declared_tools: request
+                .tools
+                .iter()
+                .filter_map(|spec| {
+                    spec.get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|n| n.as_str())
+                        .map(str::to_string)
+                })
+                .collect(),
         })?;
+
+        if let Some(tool_calls) = self.lock().scripted_tool_rounds.pop_front() {
+            return Ok(ChatCompletion {
+                content: String::new(),
+                finish_reason: Some("tool_calls".into()),
+                model: Some(request.model.clone()),
+                usage: None,
+                tool_calls,
+            });
+        }
+
         let chunks = self.lock().answer_chunks.clone();
         let mut content = String::new();
         for chunk in chunks {
@@ -157,6 +211,7 @@ impl AiProvider for FakeProvider {
             finish_reason: Some("stop".into()),
             model: Some(request.model.clone()),
             usage: None,
+            tool_calls: Vec::new(),
         })
     }
 }

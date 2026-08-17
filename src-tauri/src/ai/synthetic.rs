@@ -21,7 +21,7 @@ use crate::error::{AppError, AppResult, ErrorCategory};
 
 use super::provider::{
     ai_error, cancelled_error, error_for_status, AiProvider, CancelToken, ChatCompletion,
-    ChatRequest, ChatSink, ChatUsage, ModelInfo, ProviderCredentials,
+    ChatRequest, ChatSink, ChatUsage, ModelInfo, ProviderCredentials, ToolCall,
 };
 
 /// Connect phase only. A wrong/blackholed base URL should fail fast.
@@ -42,6 +42,11 @@ const MAX_RESPONSE_BODY: u64 = 8 * 1024 * 1024;
 /// Cap on assembled answer text. A hostile or malfunctioning provider must not
 /// be able to grow this process without bound.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+/// Highest `index` a streamed tool-call fragment can claim. The index comes
+/// from the provider and sizes a `Vec`, so it is clamped rather than trusted.
+const MAX_STREAMED_TOOL_CALLS: usize = 32;
+/// Cap on one tool call's accumulated argument text.
+const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
 
 pub struct SyntheticProvider {
     client: reqwest::blocking::Client,
@@ -122,10 +127,16 @@ impl AiProvider for SyntheticProvider {
             "messages": request
                 .messages
                 .iter()
-                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .map(wire_message)
                 .collect::<Vec<_>>(),
             "stream": request.stream,
         });
+        if !request.tools.is_empty() {
+            body["tools"] = json!(request.tools);
+            // "auto" rather than "required": some questions are answered from
+            // the conversation alone, and forcing a call would invent one.
+            body["tool_choice"] = json!("auto");
+        }
         if let Some(temperature) = request.temperature {
             body["temperature"] = json!(temperature);
         }
@@ -160,16 +171,43 @@ impl AiProvider for SyntheticProvider {
                 body.choices.into_iter().next().ok_or_else(|| {
                     ai_error("AI_BAD_RESPONSE", "The provider returned no answer.")
                 })?;
-            let content = choice.message.map(|m| m.content).unwrap_or_default();
+            let message = choice.message.unwrap_or_default();
+            let content = message.content;
             sink.delta(&content);
             Ok(ChatCompletion {
                 content,
                 finish_reason: choice.finish_reason,
                 model: body.model,
                 usage: body.usage.map(Into::into),
+                tool_calls: message
+                    .tool_calls
+                    .into_iter()
+                    .filter_map(WireToolCall::into_tool_call)
+                    .collect(),
             })
         }
     }
+}
+
+/// One message in the shape the provider expects. Assistant tool requests and
+/// tool results have their own wire forms; everything else is role + content.
+fn wire_message(message: &super::provider::ChatMessage) -> serde_json::Value {
+    let mut wire = json!({ "role": message.role, "content": message.content });
+    if !message.tool_calls.is_empty() {
+        wire["tool_calls"] = json!(message
+            .tool_calls
+            .iter()
+            .map(|call| json!({
+                "id": call.id,
+                "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments },
+            }))
+            .collect::<Vec<_>>());
+    }
+    if let Some(id) = &message.tool_call_id {
+        wire["tool_call_id"] = json!(id);
+    }
+    wire
 }
 
 /// Read `data:`-framed SSE chunks, forwarding each delta and assembling the
@@ -186,6 +224,9 @@ fn read_stream(
     let mut finish_reason = None;
     let mut model = None;
     let mut usage = None;
+    // Tool calls arrive spread across frames: an `index` identifies which call
+    // a fragment belongs to, and `function.arguments` is concatenated.
+    let mut pending: Vec<PartialToolCall> = Vec::new();
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
@@ -222,20 +263,47 @@ fn read_stream(
             if let Some(reason) = choice.finish_reason {
                 finish_reason = Some(reason);
             }
-            let Some(delta) = choice.delta.and_then(|d| d.content) else {
+            let Some(delta) = choice.delta else {
                 continue;
             };
-            if delta.is_empty() {
+            for fragment in delta.tool_calls {
+                let slot = fragment.index.unwrap_or(0).min(MAX_STREAMED_TOOL_CALLS);
+                while pending.len() <= slot {
+                    pending.push(PartialToolCall::default());
+                }
+                let target = &mut pending[slot];
+                if let Some(id) = fragment.id {
+                    target.id = id;
+                }
+                if let Some(function) = fragment.function {
+                    if let Some(name) = function.name {
+                        target.name.push_str(&name);
+                    }
+                    if let Some(arguments) = function.arguments {
+                        if target.arguments.len() + arguments.len() > MAX_TOOL_ARGUMENT_BYTES {
+                            return Err(ai_error(
+                                "AI_RESPONSE_TOO_LARGE",
+                                "The provider's tool call exceeded the size this build accepts.",
+                            ));
+                        }
+                        target.arguments.push_str(&arguments);
+                    }
+                }
+            }
+            let Some(text) = delta.content else {
+                continue;
+            };
+            if text.is_empty() {
                 continue;
             }
-            if content.len() + delta.len() > MAX_ANSWER_BYTES {
+            if content.len() + text.len() > MAX_ANSWER_BYTES {
                 return Err(ai_error(
                     "AI_RESPONSE_TOO_LARGE",
                     "The provider's answer exceeded the size this build accepts.",
                 ));
             }
-            content.push_str(&delta);
-            sink.delta(&delta);
+            content.push_str(&text);
+            sink.delta(&text);
         }
     }
     Ok(ChatCompletion {
@@ -243,7 +311,23 @@ fn read_stream(
         finish_reason,
         model,
         usage,
+        tool_calls: pending
+            .into_iter()
+            .filter(|call| !call.name.is_empty())
+            .map(|call| ToolCall {
+                id: call.id,
+                name: call.name,
+                arguments: call.arguments,
+            })
+            .collect(),
     })
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 /// Reads a JSON body bounded by [`MAX_RESPONSE_BODY`], instead of
@@ -355,10 +439,51 @@ struct WireChoice {
     finish_reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct WireMessage {
     #[serde(default)]
     content: String,
+    #[serde(default)]
+    tool_calls: Vec<WireToolCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireToolCall {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    function: Option<WireFunction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+impl WireToolCall {
+    /// A fragment with no function name is not a call this build can service.
+    fn into_tool_call(self) -> Option<ToolCall> {
+        let function = self.function?;
+        let name = function.name.filter(|n| !n.is_empty())?;
+        Some(ToolCall {
+            id: self.id,
+            name,
+            arguments: function.arguments.unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamToolCall {
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<WireFunction>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,6 +508,8 @@ struct StreamChoice {
 struct StreamDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<StreamToolCall>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,6 +738,136 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code, "AI_CANCELLED");
+    }
+
+    #[test]
+    fn declared_tools_are_sent_and_tool_calls_come_back_parsed() {
+        let server = serve(vec![http(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"",
+                "tool_calls":[{"id":"call_1","type":"function","function":
+                {"name":"owner_breakdown","arguments":"{\"scanId\":\"s1\"}"}}]},
+                "finish_reason":"tool_calls"}]}"#,
+        )]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("syn:large:text", vec![ChatMessage::user("who?")])
+            .with_tools(vec![json!({
+                "type": "function",
+                "function": { "name": "owner_breakdown", "description": "d", "parameters": {} },
+            })]);
+        let completion = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].name, "owner_breakdown");
+        assert_eq!(completion.tool_calls[0].id, "call_1");
+        assert_eq!(completion.tool_calls[0].arguments, r#"{"scanId":"s1"}"#);
+
+        let sent = server.requests.recv().unwrap();
+        assert!(sent.contains(r#""tools":["#));
+        assert!(sent.contains(r#""tool_choice":"auto""#));
+    }
+
+    #[test]
+    fn a_request_without_tools_sends_no_tools_field_at_all() {
+        let server = serve(vec![http(
+            "200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"hi"}}]}"#,
+        )]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]);
+        provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        let sent = server.requests.recv().unwrap();
+        assert!(!sent.contains("\"tools\""));
+        assert!(!sent.contains("tool_choice"));
+    }
+
+    #[test]
+    fn streamed_tool_calls_are_reassembled_across_frames() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",",
+            "\"function\":{\"name\":\"largest_\",\"arguments\":\"{\\\"scanId\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,",
+            "\"function\":{\"name\":\"files\",\"arguments\":\":\\\"s1\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let server = serve(vec![http("200 OK", "text/event-stream", body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let completion = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].name, "largest_files");
+        assert_eq!(completion.tool_calls[0].id, "call_9");
+        assert_eq!(completion.tool_calls[0].arguments, r#"{"scanId":"s1"}"#);
+        assert_eq!(completion.finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn a_wild_tool_call_index_cannot_size_an_allocation() {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{},\
+             \"function\":{{\"name\":\"scan_summary\"}}}}]}}}}]}}\n\ndata: [DONE]\n\n",
+            u32::MAX
+        );
+        let server = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let completion = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        // Clamped to the ceiling, not honoured as a length.
+        assert_eq!(completion.tool_calls.len(), 1);
+        assert_eq!(completion.tool_calls[0].name, "scan_summary");
+    }
+
+    #[test]
+    fn tool_results_and_requests_serialise_in_the_shape_the_provider_expects() {
+        let assistant = ChatMessage::tool_requests(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "scan_summary".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let wire = wire_message(&assistant);
+        assert_eq!(wire["role"], "assistant");
+        assert_eq!(wire["tool_calls"][0]["type"], "function");
+        assert_eq!(wire["tool_calls"][0]["function"]["name"], "scan_summary");
+
+        let result = ChatMessage::tool_result("call_1", r#"{"ok":true}"#);
+        let wire = wire_message(&result);
+        assert_eq!(wire["role"], "tool");
+        assert_eq!(wire["tool_call_id"], "call_1");
+        assert_eq!(wire["content"], r#"{"ok":true}"#);
+        assert!(wire.get("tool_calls").is_none());
     }
 
     #[test]

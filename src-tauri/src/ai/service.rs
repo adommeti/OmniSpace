@@ -190,7 +190,7 @@ impl AiService {
         self.status()
     }
 
-    fn credentials(&self) -> AppResult<ProviderCredentials> {
+    pub(super) fn credentials(&self) -> AppResult<ProviderCredentials> {
         let config = self.config()?;
         let key = self.secrets.get(API_KEY_SECRET)?.ok_or_else(|| {
             ai_error(
@@ -274,7 +274,13 @@ impl AiService {
         }
     }
 
-    fn begin_request(&self) -> CancelToken {
+    /// The provider handle, for the analyst loop in `super::analyst`. Kept
+    /// crate-private: nothing outside `ai` gets to talk to a provider directly.
+    pub(super) fn provider_ref(&self) -> &dyn AiProvider {
+        self.provider.as_ref()
+    }
+
+    pub(super) fn begin_request(&self) -> CancelToken {
         let token = CancelToken::new();
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(token.clone());
         token
@@ -285,7 +291,7 @@ impl AiService {
     /// that finishes after a newer one has started would wipe the newer
     /// request's cancel token, leaving `cancel_current` a silent no-op for
     /// whatever is actually still running.
-    fn end_request(&self, token: &CancelToken) {
+    pub(super) fn end_request(&self, token: &CancelToken) {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if current
             .as_ref()

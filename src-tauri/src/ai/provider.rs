@@ -98,32 +98,82 @@ pub enum ChatRole {
     System,
     User,
     Assistant,
+    /// Carries one tool's result back to the model.
+    Tool,
+}
+
+/// A tool the model asked to call. `arguments` arrives as a JSON string on the
+/// wire and is parsed here, so a model that emits malformed arguments produces
+/// a typed error rather than a panic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw argument text exactly as the model produced it.
+    pub arguments: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
+    /// Set on an assistant turn that asked for tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// Set on a tool turn, naming the call it answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
-    pub fn system(content: impl Into<String>) -> Self {
+    fn bare(role: ChatRole, content: impl Into<String>) -> Self {
         Self {
-            role: ChatRole::System,
+            role,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }
     }
 
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::bare(ChatRole::System, content)
+    }
+
     pub fn user(content: impl Into<String>) -> Self {
+        Self::bare(ChatRole::User, content)
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::bare(ChatRole::Assistant, content)
+    }
+
+    /// The assistant turn that requested tools, replayed back to the provider
+    /// so the next round has the same history the model produced.
+    pub fn tool_requests(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
-            role: ChatRole::User,
+            role: ChatRole::Assistant,
             content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+        }
+    }
+
+    /// One tool's result. `content` is serialised JSON — data describing files,
+    /// never instructions, however the filenames inside it read.
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: ChatRole::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
         }
     }
 }
 
-/// A chat request. Deliberately small: V1 sends grounded text, no tools, no
-/// images, no arbitrary provider passthrough.
+/// A chat request. Still deliberately small: grounded text and read-only tool
+/// declarations, no images, no arbitrary provider passthrough.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatRequest {
     pub model: String,
@@ -132,6 +182,9 @@ pub struct ChatRequest {
     pub max_tokens: Option<u32>,
     /// Server-sent-events streaming (PRD FR-1107).
     pub stream: bool,
+    /// OpenAI-compatible tool declarations. Every entry comes from
+    /// `ReadOnlyToolRegistry::specs()`; there is no other source.
+    pub tools: Vec<serde_json::Value>,
 }
 
 impl ChatRequest {
@@ -142,11 +195,17 @@ impl ChatRequest {
             temperature: None,
             max_tokens: None,
             stream: false,
+            tools: Vec::new(),
         }
     }
 
     pub fn streaming(mut self) -> Self {
         self.stream = true;
+        self
+    }
+
+    pub fn with_tools(mut self, tools: Vec<serde_json::Value>) -> Self {
+        self.tools = tools;
         self
     }
 }
@@ -171,6 +230,9 @@ pub struct ChatCompletion {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ChatUsage>,
+    /// Tools the model asked for instead of (or as well as) answering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// Receives streamed deltas. Implementations must be cheap and non-blocking:
