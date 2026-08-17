@@ -7,6 +7,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useBackend } from "@/lib/backend";
 import { getAppInfo, isBackendAvailable, toAppError } from "@/lib/tauri";
 
+import { AiProviderCard } from "./components/AiProviderCard";
 import { PerformanceCard } from "./components/PerformanceCard";
 import { ScanDefaultsCard } from "./components/ScanDefaultsCard";
 
@@ -78,17 +79,7 @@ export function SettingsPage() {
           )}
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>AI provider</CardTitle>
-          <CardDescription>
-            Configured in a later phase. Keys are stored backend-only.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="text-muted-foreground text-sm">
-          <StatusBadge>Not configured</StatusBadge>
-        </CardContent>
-      </Card>
+      <AiProviderCard />
     </div>
   );
 }

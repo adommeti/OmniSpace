@@ -21,6 +21,7 @@ import { AppErrorException, DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "@/l
 import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
+import { MockAiEngine } from "./ai";
 import { MockDuplicateEngine } from "./duplicates";
 import { MockImportExportEngine } from "./importExport";
 import { MockOperationEngine } from "./operations";
@@ -38,10 +39,14 @@ export interface MockBackendOptions {
   storage?: KeyValueStorage;
   /** Start with the demo scans/locations. */
   seed?: boolean;
+  /** Simulate a machine with no OS credential store (AI key cannot be saved). */
+  secretStorageAvailable?: boolean;
 }
 
 export interface MockBackend extends OmniSpaceBackend {
   readonly kind: "mock";
+  /** The simulated AI provider (tests script failures through it). */
+  readonly ai: MockAiEngine;
   /**
    * Advance every active scan and duplicate analysis by `steps` simulated
    * ticks (tests/dev tooling).
@@ -254,6 +259,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     now,
   );
 
+  // Provider configuration lives only in this engine: nothing about the AI key
+  // is written through `storage`, which is the mock's `localStorage`.
+  const ai = new MockAiEngine({ secretStorageAvailable: options.secretStorageAvailable });
+
   const importExport = new MockImportExportEngine(
     {
       getScan: (scanId) => engine.get(scanId),
@@ -447,8 +456,18 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     return { ...next };
   }
 
+  /** AI calls: engine refusals are already typed `AppError`s. */
+  const runAi = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+
   const backend: MockBackend = {
     kind: "mock",
+    ai,
 
     listVolumes: () => delay(MOCK_VOLUMES.map((v) => ({ ...v }))),
 
@@ -701,6 +720,14 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       writeJson(storage, SETTINGS_KEY, settings);
       return delay(structuredClone(settings));
     },
+
+    getAiStatus: () => runAi(() => ai.status()),
+    updateAiSettings: (patch) => runAi(() => ai.updateSettings(patch)),
+    setAiApiKey: (key) => runAi(() => ai.setApiKey(key)),
+    clearAiApiKey: () => runAi(() => ai.clearApiKey()),
+    listAiModels: () => runAi(() => ai.listModels()),
+    testAiConnection: () => runAi(() => ai.testConnection()),
+    cancelAiRequest: () => delay(undefined),
 
     tick(steps = 1) {
       for (let i = 0; i < steps; i++) {

@@ -11,6 +11,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::ai::config::SECRET_SERVICE;
+use crate::ai::fake::FakeProvider;
+use crate::ai::provider::AiProvider;
+use crate::ai::service::AiService;
+use crate::ai::synthetic::SyntheticProvider;
 use crate::db::{AppDirs, CatalogDb};
 use crate::duplicates::{
     DuplicateEventSink, DuplicateManager, DuplicateResourceConfig, NoopDuplicateEvents,
@@ -26,6 +31,7 @@ use crate::scan::{
     recover_incomplete_scans, NoopEvents, RecoveredScan, ScanEventSink, ScanManager,
     ScanResourceConfig, ScannerFactory, SCAN_RESOURCES_SETTING_KEY,
 };
+use crate::security::{InMemorySecretStore, OsSecretStore, SecretStore, UnavailableSecretStore};
 
 /// Production scanner on Windows; the deterministic mock everywhere else
 /// (there is no non-Windows enumerator by design — see ADR-005).
@@ -55,18 +61,44 @@ pub struct AppState {
     pub operations: Arc<OperationManager>,
     /// `.omniscan` package export/import and CSV/XLSX report exports.
     pub import_export: Arc<ImportExportManager>,
+    /// Synthetic provider configuration and discovery. Holds the only path to
+    /// the stored API key, and has no reference to `operations` (ADR-013).
+    pub ai: Arc<AiService>,
+}
+
+/// Windows Credential Manager / macOS Keychain, or a store that refuses to
+/// pretend. A missing credential store must not stop the app from starting:
+/// everything except AI configuration still works.
+fn production_secret_store() -> Arc<dyn SecretStore> {
+    match OsSecretStore::new(SECRET_SERVICE) {
+        Ok(store) => Arc::new(store),
+        Err(err) => {
+            eprintln!("secret store unavailable: {err}");
+            Arc::new(UnavailableSecretStore)
+        }
+    }
 }
 
 impl AppState {
     /// Headless state (events discarded). Used by tests and tools.
+    ///
+    /// The AI service is deliberately *not* the production one here: tests get
+    /// the scripted provider and a process-local secret store, so `cargo test`
+    /// never opens a socket and never prompts for the developer's keychain.
     pub fn new(root: PathBuf) -> AppResult<Self> {
-        Self::with_events(
+        let mut state = Self::with_events(
             root,
             Arc::new(NoopEvents),
             Arc::new(NoopDuplicateEvents),
             Arc::new(NoopOperationEvents),
             Arc::new(NoopImportExportEvents),
-        )
+        )?;
+        state.ai = Arc::new(AiService::new(
+            Arc::clone(&state.catalog),
+            InMemorySecretStore::shared() as Arc<dyn SecretStore>,
+            Arc::new(FakeProvider::with_defaults()) as Arc<dyn AiProvider>,
+        ));
+        Ok(state)
     }
 
     /// Ensure the storage layout under `root` exists, open the catalog, load
@@ -116,6 +148,11 @@ impl AppState {
             Arc::clone(&query) as Arc<dyn QueryService>,
             import_export_events,
         ));
+        let ai = Arc::new(AiService::new(
+            Arc::clone(&catalog),
+            production_secret_store(),
+            Arc::new(SyntheticProvider::new()?) as Arc<dyn AiProvider>,
+        ));
         Ok(Self {
             dirs,
             query,
@@ -125,6 +162,7 @@ impl AppState {
             duplicates,
             operations,
             import_export,
+            ai,
         })
     }
 

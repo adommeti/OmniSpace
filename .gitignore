@@ -28,7 +28,10 @@ coverage
 *.tsbuildinfo
 
 # Claude Code
+.claude
 .claude/*
-.claude/
 CLAUDE.md
 PRD.md
+
+# Synthetic Documentation
+Synthetic_Documentation

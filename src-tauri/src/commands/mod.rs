@@ -27,6 +27,10 @@
 //!   (`get_scope_summary`, `list_children`, `get_largest_files`, `search_nodes`,
 //!   `get_extension_breakdown`, `get_age_breakdown`, `get_owner_breakdown`,
 //!   `get_scan_errors`, `get_node_ancestry`).
+//! * `ai` — Synthetic provider configuration and discovery (`get_ai_status`,
+//!   `update_ai_settings`, `set_ai_api_key`, `clear_ai_api_key`,
+//!   `list_ai_models`, `test_ai_connection`, `cancel_ai_request`). The API key
+//!   travels inward only; no command can return it.
 //! * `import_export` — `.omniscan` package export/import and CSV/XLSX report
 //!   exports (`export_scan`, `import_scan`, `export_csv`, `export_xlsx`,
 //!   `cancel_import_export`); events `importExport://progress` and
@@ -35,6 +39,7 @@
 //! Adding a command: implement it in a submodule, list it in `handler()`, and
 //! add its name to `COMMANDS` in `src/lib/tauri/invoke.ts`.
 
+pub mod ai;
 mod app;
 pub mod duplicates;
 pub mod import_export;
@@ -95,5 +100,12 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         import_export::export_csv,
         import_export::export_xlsx,
         import_export::cancel_import_export,
+        ai::get_ai_status,
+        ai::update_ai_settings,
+        ai::set_ai_api_key,
+        ai::clear_ai_api_key,
+        ai::list_ai_models,
+        ai::test_ai_connection,
+        ai::cancel_ai_request,
     ]
 }

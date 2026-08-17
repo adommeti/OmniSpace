@@ -32,6 +32,16 @@ rust_xlsxwriter = "0.98"
 # Native file pickers, called from Rust only. The webview is granted no
 # `dialog:*` permission, so it cannot reach the plugin's own commands (ADR-012).
 tauri-plugin-dialog = "2"
+# Synthetic provider HTTP (ADR-013). `native-tls` rather than the rustls
+# default: on Windows that is schannel and on macOS Security.framework, so the
+# Windows job needs no NASM/cmake for a crypto backend; Linux CI already
+# installs libssl-dev. `blocking` because the provider runs on the same
+# `spawn_blocking` pool as every other service here.
+reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "native-tls"] }
+# OS credential store for the Synthetic API key (ADR-013). `keyring-core` is
+# the storage-agnostic half; the platform store crates are pulled in per target
+# below, so no Linux build needs D-Bus/secret-service.
+keyring-core = "1"
 
 [dev-dependencies]
 tempfile = "3"
@@ -50,4 +60,10 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [target."cfg(windows)".dependencies]
+# Windows Credential Manager backing for `keyring-core` (ADR-013).
+windows-native-keyring-store = "1.1"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_WindowsProgramming", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Keychain backing for `keyring-core` on developer machines (ADR-013).
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }

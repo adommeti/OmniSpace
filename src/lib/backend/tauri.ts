@@ -1,4 +1,5 @@
 import {
+  aiCommands,
   duplicateCommands,
   importExportCommands,
   locationCommands,
@@ -115,6 +116,13 @@ export function createTauriBackend(): OmniSpaceBackend {
         unlisten?.();
       };
     },
+    getAiStatus: aiCommands.getAiStatus,
+    updateAiSettings: aiCommands.updateAiSettings,
+    setAiApiKey: aiCommands.setAiApiKey,
+    clearAiApiKey: aiCommands.clearAiApiKey,
+    listAiModels: aiCommands.listAiModels,
+    testAiConnection: aiCommands.testAiConnection,
+    cancelAiRequest: aiCommands.cancelAiRequest,
     exportScan: importExportCommands.exportScan,
     importScan: importExportCommands.importScan,
     exportCsv: importExportCommands.exportCsv,

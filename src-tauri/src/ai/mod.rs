@@ -1,10 +1,29 @@
-//! AI analyst service (ARCHITECTURE.md §19). Read-only by construction:
-//! this module depends on `query` and never on `operations`. Interface only in
-//! Phase 00; the Synthetic client and tool registry land in the AI phase.
-
-use serde::{Deserialize, Serialize};
+//! AI analyst service (ARCHITECTURE.md §19). Read-only by construction: this
+//! module depends on `query` and never on `operations`.
+//!
+//! * `config` — non-secret provider settings and the credential-store keys.
+//! * `provider` — the provider-agnostic discovery/chat abstraction.
+//! * `synthetic` — the Synthetic (OpenAI-compatible) HTTP client.
+//! * `fake` — scripted provider for tests; no socket is ever opened.
+//! * `service` — configuration + secret handling, the only holder of the key.
+//!
+//! The tool registry below stays empty until the analyst phase; when it fills,
+//! it can only ever hold read-only query tools.
 
 use crate::error::AppResult;
+
+pub mod config;
+pub mod fake;
+pub mod provider;
+pub mod service;
+pub mod synthetic;
+
+pub use config::{AiProviderConfig, SuggestedModel, API_KEY_SECRET, SECRET_SERVICE};
+pub use provider::{
+    AiProvider, CancelToken, ChatCompletion, ChatMessage, ChatRequest, ChatSink, DiscardSink,
+    ModelInfo, ProviderCredentials, SecretString,
+};
+pub use service::{AiConnectionTest, AiService, AiSettingsPatch, AiStatus};
 
 /// A deterministic, read-only tool the model may call. Tools receive typed,
 /// validated arguments (never raw SQL) and return bounded JSON.
@@ -36,17 +55,6 @@ impl ReadOnlyToolRegistry {
             .find(|t| t.name() == name)
             .map(|t| t.as_ref())
     }
-}
-
-/// Non-secret provider status exposed to the frontend.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiConfigurationStatus {
-    pub configured: bool,
-    pub base_url: Option<String>,
-    pub selected_model: Option<String>,
-    /// True when `base_url` is not HTTPS (development override).
-    pub insecure_transport: bool,
 }
 
 #[cfg(test)]
