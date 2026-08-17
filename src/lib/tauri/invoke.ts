@@ -54,6 +54,12 @@ export const COMMANDS = {
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",
+  // Import/export (Phase 11)
+  exportScan: "export_scan",
+  importScan: "import_scan",
+  exportCsv: "export_csv",
+  exportXlsx: "export_xlsx",
+  cancelImportExport: "cancel_import_export",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];

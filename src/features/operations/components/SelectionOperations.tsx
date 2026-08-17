@@ -43,6 +43,13 @@ interface SelectionOperationsProps {
   /** A path from the selection, used to suggest a quarantine root. */
   contextPath?: string;
   onCompleted?: (operationId: string) => void;
+  /**
+   * When set, every action is disabled and this explanation is shown instead
+   * (e.g. an imported scan: its paths have not been revalidated against this
+   * machine's filesystem — see ADR-012 "Known gaps"). No reconciliation flow
+   * is invented here; the selection is simply blocked.
+   */
+  disabledReason?: string;
 }
 
 /**
@@ -58,6 +65,7 @@ export function SelectionOperations({
   initiatedBy,
   contextPath,
   onCompleted,
+  disabledReason,
 }: SelectionOperationsProps) {
   const capabilities = useOperationCapabilities(contextPath ?? null);
   const preview = usePreviewOperation();
@@ -66,8 +74,17 @@ export function SelectionOperations({
   const [pending, setPending] = useState<OperationPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const blocked = disabledReason !== undefined;
   const single = items.length === 1;
-  const disabled = items.length === 0 || preview.isPending || execute.isPending;
+  const disabled = blocked || items.length === 0 || preview.isPending || execute.isPending;
+
+  if (blocked) {
+    return (
+      <p role="status" className="text-muted-foreground text-xs">
+        File operations are disabled for this scan: {disabledReason}
+      </p>
+    );
+  }
 
   const start = (kind: OperationKind) => {
     setError(null);

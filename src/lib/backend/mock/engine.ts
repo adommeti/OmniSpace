@@ -247,6 +247,34 @@ export class MockScanEngine {
     return best;
   }
 
+  /**
+   * Register an already-finished scan directly, bypassing the running-scan
+   * simulator. Used by the mock import/export engine: an imported `.omniscan`
+   * installs as a complete offline snapshot, it never "runs".
+   */
+  installImported(summary: ScanSummary): ScanSummary {
+    const tree: SimulatedTree = {
+      totalObjects: summary.fileCount + summary.folderCount,
+      avgFileBytes: 0,
+      folderRatio: 0,
+      errorsPerTick: 0,
+      allocatedAvailable: summary.allocatedBytes !== null,
+    };
+    this.scans.set(summary.scanId, {
+      summary: { ...summary },
+      tree,
+      rate: 0,
+      collectOwner: false,
+      phaseTicks: 0,
+      cancelTicks: 0,
+      ticks: 0,
+      pathSeed: 0,
+      ...runtimeDefaults(summary, this.now().getTime()),
+    });
+    this.emit("state", summary);
+    return cloneSummary(summary);
+  }
+
   start(spec: StartSpec): ScanSummary {
     const tree = simulateTree(spec.displayPath, spec.targetKind, spec.options);
     if (spec.estimatedObjects) tree.totalObjects = spec.estimatedObjects;

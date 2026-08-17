@@ -9,6 +9,7 @@ import { ScanSourceBadge, ScanStateBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ScanWorkspace, workspaceStateFromRoute, type WorkspaceState } from "@/features/explorer";
+import { ExportScanMenu } from "@/features/import-export";
 import { StaleScanNotice } from "@/features/operations";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime, formatDuration } from "@/lib/formatting/date";
@@ -115,6 +116,7 @@ export function ScanDetailPage({
             {formatDuration(s.startedAt, s.completedAt, now)}
           </span>
         </div>
+        {hasData && <ExportScanMenu scan={s} view={workspaceState.view} state={workspaceState} />}
         {active && (
           <div className="flex shrink-0 items-center gap-2">
             {paused ? (

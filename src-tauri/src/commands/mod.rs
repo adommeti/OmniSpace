@@ -27,12 +27,17 @@
 //!   (`get_scope_summary`, `list_children`, `get_largest_files`, `search_nodes`,
 //!   `get_extension_breakdown`, `get_age_breakdown`, `get_owner_breakdown`,
 //!   `get_scan_errors`, `get_node_ancestry`).
+//! * `import_export` — `.omniscan` package export/import and CSV/XLSX report
+//!   exports (`export_scan`, `import_scan`, `export_csv`, `export_xlsx`,
+//!   `cancel_import_export`); events `importExport://progress` and
+//!   `importExport://state`.
 //!
 //! Adding a command: implement it in a submodule, list it in `handler()`, and
 //! add its name to `COMMANDS` in `src/lib/tauri/invoke.ts`.
 
 mod app;
 pub mod duplicates;
+pub mod import_export;
 pub mod locations;
 pub mod operations;
 pub mod query;
@@ -85,5 +90,10 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         operations::get_operation,
         operations::get_operation_items,
         operations::delete_operation,
+        import_export::export_scan,
+        import_export::import_scan,
+        import_export::export_csv,
+        import_export::export_xlsx,
+        import_export::cancel_import_export,
     ]
 }

@@ -2,6 +2,8 @@ import type {
   AppError,
   AppSettings,
   DuplicateRunConfig,
+  ExportReportRequest,
+  ExportScanRequest,
   LocationAccess,
   LocationValidation,
   SavedLocation,
@@ -20,6 +22,7 @@ import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockDuplicateEngine } from "./duplicates";
+import { MockImportExportEngine } from "./importExport";
 import { MockOperationEngine } from "./operations";
 import { MockScanEngine, type MockResourceConfig } from "./engine";
 import { MockQueryEngine } from "./query";
@@ -94,6 +97,24 @@ function operationError(error: unknown): AppError {
     code,
     category: "validation",
     message: messages[code] ?? "The file operation could not be started.",
+    retryable: false,
+  };
+}
+
+/** Import/export refusals carry the same codes as the Rust service. */
+function importExportError(error: unknown): AppError {
+  const code = error instanceof Error ? error.message : "EXPORT_SCAN_NOT_FOUND";
+  const messages: Record<string, string> = {
+    EXPORT_SCAN_NOT_FOUND: "That scan does not exist.",
+    IMPORT_INVALID_EXTENSION: "OmniSpace can only import a .omniscan file.",
+    IMPORT_VALIDATION_FAILED:
+      "This package failed validation and was rejected. It may be corrupted or was not produced by OmniSpace.",
+  };
+  const category = code.startsWith("IMPORT_") ? ("import" as const) : ("validation" as const);
+  return {
+    code,
+    category,
+    message: messages[code] ?? "That import/export request could not be completed.",
     retryable: false,
   };
 }
@@ -233,6 +254,14 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     now,
   );
 
+  const importExport = new MockImportExportEngine(
+    {
+      getScan: (scanId) => engine.get(scanId),
+      installImportedScan: (summary) => engine.installImported(summary),
+    },
+    now,
+  );
+
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
 
@@ -267,6 +296,15 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       return delay(fn());
     } catch (error) {
       return Promise.reject(new AppErrorException(operationError(error)));
+    }
+  };
+
+  /** Import/export calls: same treatment, with the import/export error codes. */
+  const runImportExport = <T>(fn: () => T): Promise<T> => {
+    try {
+      return delay(fn());
+    } catch (error) {
+      return Promise.reject(new AppErrorException(importExportError(error)));
     }
   };
 
@@ -631,6 +669,18 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       runOperation(() => operations.itemsPage(operationId, page)),
     deleteOperation: (operationId: string) => runOperation(() => operations.delete(operationId)),
 
+    onImportExportEvent: (listener) => importExport.onEvent(listener),
+    exportScan: (request: ExportScanRequest) =>
+      runImportExport(() => importExport.exportScan(request)),
+    importScan: (sourcePath: string | null) =>
+      runImportExport(() => importExport.importScan(sourcePath)),
+    exportCsv: (request: ExportReportRequest) =>
+      runImportExport(() => importExport.exportCsv(request)),
+    exportXlsx: (request: ExportReportRequest) =>
+      runImportExport(() => importExport.exportXlsx(request)),
+    cancelImportExport: (jobId: string) =>
+      runImportExport(() => importExport.cancelImportExport(jobId)),
+
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
     listChildren: ({ scanId, parentId, sort, page }) =>
       run(() => query.listChildren(scanId, parentId, sort, page)),
@@ -669,6 +719,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       timer = undefined;
       duplicates.dispose();
       operations.dispose();
+      importExport.dispose();
     },
   };
   return backend;

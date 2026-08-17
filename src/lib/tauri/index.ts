@@ -123,8 +123,22 @@ export {
 } from "./dto/operations";
 export type { AppSettings, PerformanceSettings, ScanDefaultSettings } from "./dto/settings";
 export { DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "./dto/settings";
+export type {
+  ExportOutcome,
+  ExportReportRequest,
+  ExportScanRequest,
+  ImportExportProgress,
+  ImportOutcome,
+  JobKind,
+  JobPhase,
+  ReportDataset,
+  ReportScope,
+  ReportSizeMode,
+} from "./dto/importExport";
+export { isActiveImportExportPhase } from "./dto/importExport";
 export { getAppInfo } from "./commands/app";
 export * as duplicateCommands from "./commands/duplicates";
+export * as importExportCommands from "./commands/importExport";
 export * as locationCommands from "./commands/locations";
 export * as operationCommands from "./commands/operations";
 export * as queryCommands from "./commands/query";
