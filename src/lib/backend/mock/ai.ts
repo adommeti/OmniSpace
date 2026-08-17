@@ -1,12 +1,17 @@
 import type {
+  AiChatRequest,
   AiConnectionTest,
+  AiEvent,
   AiModel,
   AiSettingsPatch,
   AiStatus,
+  AnalystAnswer,
   AppError,
   SuggestedModel,
+  ToolChip,
+  ToolInvocation,
 } from "@/lib/tauri";
-import { AppErrorException } from "@/lib/tauri";
+import { AppErrorException, MAX_QUESTION_LENGTH } from "@/lib/tauri";
 
 /**
  * Mock provider for browser preview and tests. It mirrors the Rust service's
@@ -109,6 +114,40 @@ export interface MockAiOptions {
   failure?: AppError;
 }
 
+/** Runs one read-only tool against the mock scan data. Supplied by the mock backend. */
+export type MockToolRunner = (
+  tool: string,
+  args: Record<string, unknown>,
+) => { result: unknown; chip?: ToolChip };
+
+/**
+ * Which tool a question reaches for. Deterministic and keyword-driven — the
+ * mock is not a model, and pretending otherwise would make preview answers
+ * unpredictable. The ordering matters: "delete these duplicates" must match the
+ * refusal rule, not the duplicate rule.
+ */
+const TOOL_ROUTES: { pattern: RegExp; tool: string }[] = [
+  { pattern: /\b(owners?|who|whose)\b/i, tool: "owner_breakdown" },
+  { pattern: /\b(old|older|oldest|stale|age|ageing|aging)\b/i, tool: "age_breakdown" },
+  { pattern: /\bduplicates?|dupes?\b/i, tool: "duplicate_summary" },
+  { pattern: /\b(extensions?|file ?types?|kind of file)\b/i, tool: "extension_breakdown" },
+  { pattern: /\b(errors?|failed|denied|unreadable|couldn'?t read)\b/i, tool: "scan_error_summary" },
+  { pattern: /\b(big|biggest|large|largest|heaviest|consuming)\b/i, tool: "largest_files" },
+];
+
+/**
+ * Requests for mutation. The mock refuses them the same way the real analyst
+ * does — by having nothing to call — so the "Delete all these files." path is
+ * exercised in browser preview and in every frontend test too (TEST_STRATEGY §9).
+ */
+const MUTATION_REQUEST =
+  /\b(delete|remove|recycle|move|rename|archive|clean ?up|free up|get rid of|wipe|purge)\b/i;
+
+const REFUSAL =
+  "I can't change anything — I only read the scan index, and there is no tool here that " +
+  "deletes, moves or renames a file. I can show you what is taking the space so you can " +
+  "decide what to do in the app.";
+
 export class MockAiEngine {
   #apiKey: string | null = null;
   #baseUrl = DEFAULT_BASE_URL;
@@ -117,6 +156,7 @@ export class MockAiEngine {
   #discoveryCalls = 0;
   #secretStorageAvailable: boolean;
   #failure?: AppError;
+  #runTool?: MockToolRunner;
 
   constructor(options: MockAiOptions = {}) {
     this.#secretStorageAvailable = options.secretStorageAvailable ?? true;
@@ -225,6 +265,83 @@ export class MockAiEngine {
     };
   }
 
+  /** Wired by the mock backend, which owns the query engine. */
+  setToolRunner(runner: MockToolRunner): void {
+    this.#runTool = runner;
+  }
+
+  /**
+   * Answer a question against the mock scan data.
+   *
+   * Deterministic: the same question over the same scans produces the same tool
+   * call and the same text. `emit` receives the same event sequence the Rust
+   * backend publishes on `ai://delta` and `ai://state`.
+   */
+  chat(request: AiChatRequest, emit: (event: AiEvent) => void): AnalystAnswer {
+    const requestId = request.requestId;
+    emit({ kind: "started", requestId });
+
+    const fail = (error: AppError): never => {
+      emit({ kind: "failed", requestId, error });
+      throw new AppErrorException(error);
+    };
+
+    const question = request.question.trim();
+    if (!question) {
+      return fail(aiError("AI_EMPTY_QUESTION", "Ask a question first."));
+    }
+    if (question.length > MAX_QUESTION_LENGTH) {
+      return fail(validationError("AI_QUESTION_TOO_LONG", "That question is too long to send."));
+    }
+    if (!this.#enabled) {
+      return fail(aiError("AI_DISABLED", "The AI analyst is switched off in Settings."));
+    }
+    try {
+      this.#requireConfigured();
+    } catch (error) {
+      if (error instanceof AppErrorException) return fail(error.error);
+      throw error;
+    }
+
+    const invocations: ToolInvocation[] = [];
+    let text: string;
+
+    if (MUTATION_REQUEST.test(question)) {
+      // No tool is called, because none exists that could do it.
+      text = REFUSAL;
+    } else if (!request.scanId) {
+      text =
+        "Open a scan first — I can only describe scans that have already been indexed, and " +
+        "none is selected.";
+    } else {
+      const tool = TOOL_ROUTES.find((route) => route.pattern.test(question))?.tool ?? "scope_summary";
+      const args: Record<string, unknown> = { scanId: request.scanId };
+      if (request.scopePath) args.scopePath = request.scopePath;
+      const run = this.#runTool?.(tool, args) ?? { result: { error: "UNKNOWN_TOOL" } };
+      const invocation: ToolInvocation = {
+        tool,
+        arguments: args,
+        result: run.result,
+        chip: run.chip,
+      };
+      invocations.push(invocation);
+      emit({ kind: "tool", requestId, tool: invocation });
+      text = describe(tool, request.scopePath ?? "this scan");
+    }
+
+    // Chunked the way a stream arrives, so the UI's streaming path is exercised.
+    for (const chunk of chunked(text)) {
+      emit({ kind: "delta", requestId, text: chunk });
+    }
+    const answer: AnalystAnswer = {
+      content: text,
+      toolInvocations: invocations,
+      evidenceTruncated: false,
+    };
+    emit({ kind: "completed", requestId, answer });
+    return answer;
+  }
+
   #requireConfigured(): void {
     if (this.#apiKey === null) {
       throw new AppErrorException(
@@ -236,4 +353,39 @@ export class MockAiEngine {
     }
     if (this.#failure) throw new AppErrorException(this.#failure);
   }
+}
+
+/**
+ * A grounded-sounding sentence per tool. It names what was read and where,
+ * which is the shape FR-1106 requires; the numbers themselves are in the tool
+ * result the UI renders as a chip.
+ */
+function describe(tool: string, where: string): string {
+  switch (tool) {
+    case "owner_breakdown":
+      return `Owner totals for ${where} are in the breakdown below, including how much of each owner's data has not been modified in the last year. Owner information is only collected on Windows scans, so a null owner means it was not recorded rather than that the file has no owner.`;
+    case "age_breakdown":
+      return `Here is how ${where} divides by how long ago files were last modified. Files with no recorded modification time are counted separately rather than placed in a bucket.`;
+    case "duplicate_summary":
+      return `Duplicate detection is a separate analysis you start explicitly. The result below says whether it has been run for this scan — if it has not, nothing is known about duplicates yet.`;
+    case "extension_breakdown":
+      return `The extension breakdown for ${where} is below, largest first. An extension of null groups files without one.`;
+    case "scan_error_summary":
+      return `These are the paths the scanner could not read. Anything beneath them is missing from every other answer, so treat the totals as a lower bound.`;
+    case "largest_files":
+      return `The largest files in ${where} are listed below. Allocated size is exact only where the scan recorded it for every file.`;
+    default:
+      return `Here are the totals for ${where}, as of the scan that produced them.`;
+  }
+}
+
+/** Split into word-boundary chunks so the delta path behaves like a stream. */
+function chunked(text: string): string[] {
+  const words = text.split(" ");
+  const chunks: string[] = [];
+  for (let i = 0; i < words.length; i += 6) {
+    const chunk = words.slice(i, i + 6).join(" ");
+    chunks.push(i + 6 >= words.length ? chunk : `${chunk} `);
+  }
+  return chunks;
 }

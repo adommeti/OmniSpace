@@ -1,4 +1,11 @@
-import type { AiConnectionTest, AiModel, AiSettingsPatch, AiStatus } from "../dto/ai";
+import type {
+  AiChatRequest,
+  AiConnectionTest,
+  AiModel,
+  AiSettingsPatch,
+  AiStatus,
+  AnalystAnswer,
+} from "../dto/ai";
 import { COMMANDS, invokeCommand } from "../invoke";
 
 export function getAiStatus(): Promise<AiStatus> {
@@ -30,7 +37,18 @@ export function testAiConnection(): Promise<AiConnectionTest> {
   return invokeCommand<AiConnectionTest, undefined>(COMMANDS.testAiConnection);
 }
 
-/** Stop the in-flight provider call (a slow connection test, say). */
+/**
+ * Ask the analyst a question. Answer text and tool chips arrive over
+ * `ai://delta` / `ai://state` while this promise is still pending; the
+ * resolved value is the same answer assembled.
+ */
+export function sendAiChat(request: AiChatRequest): Promise<AnalystAnswer> {
+  return invokeCommand<AnalystAnswer, { request: AiChatRequest }>(COMMANDS.sendAiChat, {
+    request,
+  });
+}
+
+/** Stop the in-flight provider call (a slow connection test or a long answer). */
 export function cancelAiRequest(): Promise<void> {
   return invokeCommand<void, undefined>(COMMANDS.cancelAiRequest);
 }

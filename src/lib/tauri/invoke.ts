@@ -68,6 +68,9 @@ export const COMMANDS = {
   clearAiApiKey: "clear_ai_api_key",
   listAiModels: "list_ai_models",
   testAiConnection: "test_ai_connection",
+  // AI analyst (Phase 13). Read-only: every tool the model can reach queries
+  // the scan index, and none of them mutates anything (ADR-014).
+  sendAiChat: "send_ai_chat",
   cancelAiRequest: "cancel_ai_request",
 } as const;
 

@@ -39,6 +39,7 @@ pub mod security;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ai::{AiEvent, AiEventSink};
 pub use app_state::AppState;
 use duplicates::{DuplicateEvent, DuplicateEventSink};
 pub use error::{AppError, AppResult, ErrorCategory};
@@ -88,6 +89,16 @@ impl ImportExportEventSink for TauriImportExportEvents {
     }
 }
 
+/// Emits analyst events (`ai://delta` for answer text, `ai://state` for
+/// lifecycle transitions and finished tool calls).
+struct TauriAiEvents(tauri::AppHandle);
+
+impl AiEventSink for TauriAiEvents {
+    fn emit(&self, event: AiEvent) {
+        let _ = self.0.emit(event.channel(), &event);
+    }
+}
+
 /// How long shutdown waits for cancelled scans to persist their partial state.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
@@ -102,12 +113,14 @@ pub fn build_app() -> tauri::Builder<tauri::Wry> {
             let duplicate_events = Arc::new(TauriDuplicateEvents(app.handle().clone()));
             let operation_events = Arc::new(TauriOperationEvents(app.handle().clone()));
             let import_export_events = Arc::new(TauriImportExportEvents(app.handle().clone()));
+            let ai_events = Arc::new(TauriAiEvents(app.handle().clone()));
             let state = AppState::with_events(
                 root,
                 events,
                 duplicate_events,
                 operation_events,
                 import_export_events,
+                ai_events,
             )?;
             // Label scans interrupted by a previous crash. Runs off the main
             // thread; large partial databases take seconds to finalize.

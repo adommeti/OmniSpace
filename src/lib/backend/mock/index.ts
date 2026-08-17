@@ -1,6 +1,9 @@
 import type {
+  AiEvent,
   AppError,
   AppSettings,
+  ChipView,
+  ToolChip,
   DuplicateRunConfig,
   ExportReportRequest,
   ExportScanRequest,
@@ -262,6 +265,92 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
   // Provider configuration lives only in this engine: nothing about the AI key
   // is written through `storage`, which is the mock's `localStorage`.
   const ai = new MockAiEngine({ secretStorageAvailable: options.secretStorageAvailable });
+
+  // The read-only tool surface the mock analyst can reach. Note what is not
+  // here: nothing from the operation engine. The mock enforces the same
+  // boundary as the Rust registry, so a frontend test cannot accidentally
+  // prove the AI can mutate something (ADR-014).
+  const aiListeners = new Set<(event: AiEvent) => void>();
+  const emitAiEvent = (event: AiEvent) => {
+    aiListeners.forEach((listener) => listener(event));
+  };
+  ai.setToolRunner((tool, args) => {
+    const scanId = String(args.scanId ?? "");
+    const scan = engine.get(scanId);
+    const scopePath = typeof args.scopePath === "string" ? args.scopePath : undefined;
+    const chipFor = (view: ChipView, label: string, params: [string, string][] = []): ToolChip => ({
+      label,
+      scanId,
+      view,
+      params,
+    });
+    switch (tool) {
+      case "owner_breakdown":
+        return {
+          result: query.ownerBreakdown(scanId, {
+            scope: null,
+            staleAfterDays: 365,
+            now: now().getTime(),
+            limit: 20,
+          }),
+          chip: chipFor("owners", "Owner analysis · 365d", [["stale", "365"]]),
+        };
+      case "age_breakdown":
+        return {
+          result: query.ageBreakdown(scanId, {
+            scope: null,
+            thresholdsDays: [],
+            now: now().getTime(),
+          }),
+          chip: chipFor("age", "Age analysis · 730d", [["olderThan", "730"]]),
+        };
+      case "extension_breakdown":
+        return {
+          result: query.extensionBreakdown(scanId, null, 20),
+          chip: chipFor("extensions", "Extension breakdown"),
+        };
+      case "largest_files":
+        return {
+          result: query.largestFiles(scanId, null, 20),
+          chip: chipFor("files", "Largest files · top 20", [
+            ["sort", "logicalSize"],
+            ["dir", "desc"],
+          ]),
+        };
+      case "scan_error_summary":
+        return {
+          result: query.scanErrors(scanId, { offset: 0, limit: 20 }),
+          chip: chipFor("errors", "Scan errors"),
+        };
+      case "duplicate_summary": {
+        const runs = duplicates.list();
+        return {
+          result: runs.length
+            ? { available: true, runs, totalRuns: runs.length }
+            : {
+                available: false,
+                reason:
+                  "Duplicate detection has not been run. It is a separate operation the user " +
+                  "starts explicitly, so nothing is known about duplicates yet.",
+                runs: [],
+              },
+        };
+      }
+      default:
+        return {
+          result: {
+            scan: {
+              rootPath: scan?.displayPath ?? null,
+              state: scan?.state ?? null,
+              startedAt: scan?.startedAt ?? null,
+            },
+            scopePath: scopePath ?? scan?.displayPath ?? null,
+            ...query.scopeSummary(scanId, null),
+          },
+          chip: chipFor("overview", `Overview · ${scan?.displayName ?? "scan"}`),
+        };
+    }
+  });
 
   const importExport = new MockImportExportEngine(
     {
@@ -727,6 +816,11 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     clearAiApiKey: () => runAi(() => ai.clearApiKey()),
     listAiModels: () => runAi(() => ai.listModels()),
     testAiConnection: () => runAi(() => ai.testConnection()),
+    sendAiChat: (request) => runAi(() => ai.chat(request, emitAiEvent)),
+    onAiEvent(listener) {
+      aiListeners.add(listener);
+      return () => aiListeners.delete(listener);
+    },
     cancelAiRequest: () => delay(undefined),
 
     tick(steps = 1) {

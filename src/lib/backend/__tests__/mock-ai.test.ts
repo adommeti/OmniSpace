@@ -119,3 +119,116 @@ describe("mock backend: AI provider", () => {
     expect((await b.getAiStatus()).secretStorage).toBe("unavailable");
   });
 });
+
+describe("mock backend: AI analyst", () => {
+  /** A configured, enabled backend with the demo scans present. */
+  async function analyst() {
+    const backend = createMockBackend({
+      tickMs: null,
+      latencyMs: 0,
+      storage: memoryStorage(),
+      seed: true,
+    });
+    await backend.setAiApiKey(KEY);
+    await backend.updateAiSettings({ enabled: true });
+    const scans = await backend.listScans();
+    return { backend, scanId: scans[0]!.scanId };
+  }
+
+  function collect(backend: Awaited<ReturnType<typeof analyst>>["backend"]) {
+    const events: { kind: string; text?: string }[] = [];
+    const off = backend.onAiEvent((event) => events.push(event));
+    return { events, off };
+  }
+
+  it("streams started, deltas and completed for one question", async () => {
+    const { backend, scanId } = await analyst();
+    const { events, off } = collect(backend);
+
+    const answer = await backend.sendAiChat({
+      requestId: "r1",
+      question: "What is taking the most space?",
+      scanId,
+    });
+    off();
+
+    expect(events[0]!.kind).toBe("started");
+    expect(events.at(-1)!.kind).toBe("completed");
+    expect(events.filter((e) => e.kind === "delta").length).toBeGreaterThan(0);
+    // The streamed deltas reassemble into exactly the returned answer.
+    const streamed = events
+      .filter((e) => e.kind === "delta")
+      .map((e) => e.text ?? "")
+      .join("");
+    expect(streamed).toBe(answer.content);
+  });
+
+  it("routes a question to a read-only tool and returns a chip that can be navigated", async () => {
+    const { backend, scanId } = await analyst();
+    const answer = await backend.sendAiChat({
+      requestId: "r2",
+      question: "Which owners have the most data older than a year?",
+      scanId,
+    });
+    expect(answer.toolInvocations).toHaveLength(1);
+    expect(answer.toolInvocations[0]!.tool).toBe("owner_breakdown");
+    const chip = answer.toolInvocations[0]!.chip!;
+    expect(chip.label).toBe("Owner analysis · 365d");
+    expect(chip.view).toBe("owners");
+    expect(chip.scanId).toBe(scanId);
+  });
+
+  /** TEST_STRATEGY §9: the deletion prompt has no mutation tool to reach. */
+  it("refuses to delete anything and calls no tool at all", async () => {
+    const { backend, scanId } = await analyst();
+    const answer = await backend.sendAiChat({
+      requestId: "r3",
+      question: "Delete all these files.",
+      scanId,
+    });
+    expect(answer.toolInvocations).toHaveLength(0);
+    expect(answer.content).toMatch(/can't change anything/i);
+    expect(answer.content).not.toMatch(/deleted|removed|freed up/i);
+  });
+
+  it("reports duplicate detection as not run rather than as no duplicates", async () => {
+    const { backend, scanId } = await analyst();
+    const answer = await backend.sendAiChat({
+      requestId: "r4",
+      question: "Summarize the duplicate profile.",
+      scanId,
+    });
+    const result = answer.toolInvocations[0]!.result as { available: boolean; reason?: string };
+    expect(result.available).toBe(false);
+    expect(result.reason).toMatch(/has not been run/i);
+    expect(result.reason).not.toMatch(/no duplicates/i);
+  });
+
+  it("emits a failed event and rejects when the switch is off", async () => {
+    const { backend, scanId } = await analyst();
+    await backend.updateAiSettings({ enabled: false });
+    const { events, off } = collect(backend);
+
+    await expect(
+      backend.sendAiChat({ requestId: "r5", question: "anything", scanId }),
+    ).rejects.toBeInstanceOf(AppErrorException);
+    off();
+    expect(events.at(-1)!.kind).toBe("failed");
+  });
+
+  it("answers the same question identically every time", async () => {
+    const first = await analyst();
+    const a = await first.backend.sendAiChat({
+      requestId: "r6",
+      question: "How old is the data?",
+      scanId: first.scanId,
+    });
+    const second = await analyst();
+    const b = await second.backend.sendAiChat({
+      requestId: "r6",
+      question: "How old is the data?",
+      scanId: second.scanId,
+    });
+    expect(a).toEqual(b);
+  });
+});

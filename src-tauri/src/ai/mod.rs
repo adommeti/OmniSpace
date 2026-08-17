@@ -17,6 +17,7 @@ use crate::error::AppResult;
 
 pub mod analyst;
 pub mod config;
+pub mod events;
 pub mod fake;
 pub mod prompt;
 pub mod provider;
@@ -26,10 +27,11 @@ pub mod tools;
 
 pub use analyst::{AnalystAnswer, AnalystSink, DiscardAnalystSink};
 pub use config::{AiProviderConfig, SuggestedModel, API_KEY_SECRET, SECRET_SERVICE};
+pub use events::{AiEvent, AiEventKind, AiEventSink, EmittingSink, NoopAiEvents};
 pub use prompt::ChatContext;
 pub use provider::{
-    ai_error, AiProvider, CancelToken, ChatCompletion, ChatMessage, ChatRequest, ChatSink,
-    DiscardSink, ModelInfo, ProviderCredentials, SecretString, ToolCall,
+    ai_error, AiProvider, CancelToken, ChatCompletion, ChatMessage, ChatRequest, ChatRole,
+    ChatSink, DiscardSink, ModelInfo, ProviderCredentials, SecretString, ToolCall,
 };
 pub use service::{AiConnectionTest, AiService, AiSettingsPatch, AiStatus};
 pub use tools::{AiToolContext, ChipView, ToolChip, ToolInvocation, ToolOutcome};

@@ -12,21 +12,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ai::config::SECRET_SERVICE;
+use crate::ai::events::{AiEventSink, NoopAiEvents};
 use crate::ai::fake::FakeProvider;
 use crate::ai::provider::AiProvider;
 use crate::ai::service::AiService;
 use crate::ai::synthetic::SyntheticProvider;
+use crate::ai::tools::{AiToolContext, DuplicateReadApi, ScanRegistry};
 use crate::db::{AppDirs, CatalogDb};
+use crate::domain::{DuplicateRunId, ScanId};
 use crate::duplicates::{
-    DuplicateEventSink, DuplicateManager, DuplicateResourceConfig, NoopDuplicateEvents,
+    DuplicateEventSink, DuplicateFileEntry, DuplicateGroupEntry, DuplicateManager,
+    DuplicateResourceConfig, DuplicateRunSummary, NoopDuplicateEvents,
     DUPLICATE_RESOURCES_SETTING_KEY,
 };
 use crate::error::AppResult;
 use crate::import_export::{ImportExportEventSink, ImportExportManager, NoopImportExportEvents};
 use crate::operations::{NoopOperationEvents, OperationEventSink, OperationManager};
+use crate::query::{Page, PageRequest};
 use crate::query::{QueryService, SqliteQueryService};
 #[cfg(not(windows))]
 use crate::scan::MockScannerFactory;
+use crate::scan::ScanSummary;
 use crate::scan::{
     recover_incomplete_scans, NoopEvents, RecoveredScan, ScanEventSink, ScanManager,
     ScanResourceConfig, ScannerFactory, SCAN_RESOURCES_SETTING_KEY,
@@ -64,6 +70,53 @@ pub struct AppState {
     /// Synthetic provider configuration and discovery. Holds the only path to
     /// the stored API key, and has no reference to `operations` (ADR-013).
     pub ai: Arc<AiService>,
+    pub ai_events: Arc<dyn AiEventSink>,
+}
+
+// ---------------------------------------------------------------------------
+// The read seams the AI tool layer is built from (ADR-014 decision 2)
+// ---------------------------------------------------------------------------
+//
+// These exist so the tool layer never receives `AppState`. It holds
+// `Arc<OperationManager>`; a tool given the whole state could reach the
+// mutation executor, and only a review comment would stop it. Narrowing to
+// these two traits plus `QueryService` makes the boundary a type error.
+
+impl ScanRegistry for ScanManager {
+    fn list_scans(&self) -> AppResult<Vec<ScanSummary>> {
+        self.list_summaries()
+    }
+
+    fn scan(&self, scan_id: &ScanId) -> AppResult<ScanSummary> {
+        self.summary(scan_id)
+    }
+}
+
+impl DuplicateReadApi for DuplicateManager {
+    fn list_runs(&self) -> AppResult<Vec<DuplicateRunSummary>> {
+        self.list()
+    }
+
+    fn run_summary(&self, run_id: &DuplicateRunId) -> AppResult<DuplicateRunSummary> {
+        self.summary(run_id)
+    }
+
+    fn groups(
+        &self,
+        run_id: &DuplicateRunId,
+        page: PageRequest,
+    ) -> AppResult<Page<DuplicateGroupEntry>> {
+        self.open_results(run_id)?.list_groups(page)
+    }
+
+    fn group_files(
+        &self,
+        run_id: &DuplicateRunId,
+        group_id: i64,
+        page: PageRequest,
+    ) -> AppResult<Page<DuplicateFileEntry>> {
+        self.open_results(run_id)?.list_group_files(group_id, page)
+    }
 }
 
 /// Windows Credential Manager / macOS Keychain, or a store that refuses to
@@ -92,6 +145,7 @@ impl AppState {
             Arc::new(NoopDuplicateEvents),
             Arc::new(NoopOperationEvents),
             Arc::new(NoopImportExportEvents),
+            Arc::new(NoopAiEvents),
         )?;
         state.ai = Arc::new(AiService::new(
             Arc::clone(&state.catalog),
@@ -109,6 +163,7 @@ impl AppState {
         duplicate_events: Arc<dyn DuplicateEventSink>,
         operation_events: Arc<dyn OperationEventSink>,
         import_export_events: Arc<dyn ImportExportEventSink>,
+        ai_events: Arc<dyn AiEventSink>,
     ) -> AppResult<Self> {
         let dirs = AppDirs::new(root);
         dirs.ensure()?;
@@ -163,7 +218,22 @@ impl AppState {
             operations,
             import_export,
             ai,
+            ai_events,
         })
+    }
+
+    /// The context the read-only AI tools are built from, for one request.
+    ///
+    /// `now_ms` is threaded in rather than read inside a tool so age and
+    /// staleness answers are reproducible (ADR-003 decision 5). Note what is
+    /// *not* passed: `self.operations` has no route into this value.
+    pub fn ai_tool_context(&self, now_ms: i64) -> AiToolContext {
+        AiToolContext::new(
+            Arc::clone(&self.query) as Arc<dyn QueryService>,
+            Arc::clone(&self.scans) as Arc<dyn ScanRegistry>,
+            Arc::clone(&self.duplicates) as Arc<dyn DuplicateReadApi>,
+            now_ms,
+        )
     }
 
     /// Discover scans left incomplete by a previous process and label them.
