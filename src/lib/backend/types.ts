@@ -12,6 +12,9 @@ import type {
   DuplicateFile,
   DuplicateGroup,
   DuplicateRun,
+  ElevationCapabilities,
+  ElevationDeniedPath,
+  ElevationTask,
   AgeBreakdownRequest,
   AppSettings,
   Breakdown,
@@ -203,4 +206,24 @@ export interface OmniSpaceBackend {
   sendAiChat(request: AiChatRequest): Promise<AnalystAnswer>;
   /** Answer deltas, tool chips and lifecycle transitions for a question. */
   onAiEvent(listener: (event: AiEvent) => void): Unsubscribe;
+
+  // ---- Elevation (Phase 14) -----------------------------------------------
+  // Four methods, and none of them is a privileged command runner. The only
+  // thing the frontend can request is "read this one folder again, with
+  // administrator rights"; the root and the verb set are fixed by the backend
+  // when it launches the helper, before any byte of this contract is read, so
+  // nothing here can widen what an elevation authorises (ADR-015 decision 6).
+  //
+  // A declined prompt is a normal outcome. `startElevatedScan` resolves with a
+  // task in state `declined` rather than rejecting, because the user answering
+  // "No" is a decision, not a failure.
+
+  getElevationCapabilities(): Promise<ElevationCapabilities>;
+  /** Paths this scan could not read, so the UI can say what elevation would recover. */
+  getDeniedPaths(args: { scanId: string; limit: number }): Promise<ElevationDeniedPath[]>;
+  /** One prompt, one folder. A second root needs a second call and a second prompt. */
+  startElevatedScan(args: { scanId: string; root: string }): Promise<ElevationTask>;
+  cancelElevatedTask(args: { taskId: string }): Promise<ElevationTask>;
+  /** Bounded stream of elevated-task state changes (`elevation://state`). */
+  onElevationEvent(listener: (task: ElevationTask) => void): Unsubscribe;
 }

@@ -161,8 +161,25 @@ export {
   MAX_QUESTION_LENGTH,
   secretStorageLabel,
 } from "./dto/ai";
+export type {
+  ElevationCapabilities,
+  ElevationDeniedPath,
+  ElevationTask,
+  ElevationTaskState,
+  ElevationTone,
+} from "./dto/elevation";
+export {
+  ACTIVE_ELEVATION_STATES,
+  ELEVATED_BADGE_LABEL,
+  ELEVATION_STATE_LABELS,
+  ELEVATION_STATE_TONE,
+  MAX_DENIED_PATHS,
+  UNSIGNED_PUBLISHER_WARNING,
+  isActiveElevationTask,
+} from "./dto/elevation";
 export { getAppInfo } from "./commands/app";
 export * as aiCommands from "./commands/ai";
+export * as elevationCommands from "./commands/elevation";
 export * as duplicateCommands from "./commands/duplicates";
 export * as importExportCommands from "./commands/importExport";
 export * as locationCommands from "./commands/locations";

@@ -72,6 +72,14 @@ export const COMMANDS = {
   // the scan index, and none of them mutates anything (ADR-014).
   sendAiChat: "send_ai_chat",
   cancelAiRequest: "cancel_ai_request",
+  // Elevation (Phase 14). Exactly four verbs, and none of them runs anything:
+  // the frontend asks about capability, asks what was denied, requests one
+  // scoped elevated scan, and cancels it. There is deliberately no generic
+  // privileged command here (ARCHITECTURE.md §11, ADR-015).
+  getElevationCapabilities: "get_elevation_capabilities",
+  getDeniedPaths: "get_denied_paths",
+  startElevatedScan: "start_elevated_scan",
+  cancelElevatedTask: "cancel_elevated_task",
 } as const;
 
 export type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];

@@ -1,0 +1,191 @@
+import type { ElevationCapabilities, ElevationDeniedPath, ElevationTask } from "@/lib/tauri";
+
+/** What the mock needs from the scan side to answer "what was denied here?". */
+export interface MockElevationSource {
+  /** Scan errors that a re-read with administrator rights could plausibly fix. */
+  deniedPaths(scanId: string, limit: number): ElevationDeniedPath[];
+  hasScan(scanId: string): boolean;
+}
+
+export interface MockElevationOptions {
+  /** Simulate a platform that has no elevation path at all (macOS, Linux). */
+  supported?: boolean;
+  /** How the simulated Windows prompt is answered. */
+  outcome?: "accepted" | "declined";
+  /** Whether the simulated helper is code-signed. False everywhere today (ADR-015 decision 5). */
+  signed?: boolean;
+}
+
+/** Entries the simulated helper reports per tick while it walks the root. */
+const ENTRIES_PER_TICK = 400;
+/** Ticks a simulated elevated read takes before it completes. */
+const TICKS_TO_COMPLETE = 3;
+
+const UNSUPPORTED_REASON =
+  "Elevated scanning is a Windows feature. This platform has no per-task elevation prompt, " +
+  "so denied folders stay denied.";
+
+const MOCK_HELPER_PATH = "C:\\Users\\me\\AppData\\Local\\OmniSpace\\omnispace-helper.exe";
+
+/**
+ * In-memory stand-in for the Rust elevation service. It models the *shape* of
+ * the flow — capability check, denied-path list, one prompt per root, a task
+ * that runs and finishes — so the UI can be built and tested on a Mac.
+ *
+ * It never claims to have really elevated anything. No process is launched, no
+ * pipe is opened, and no path is re-read: `entriesSeen` counts numbers this
+ * file made up. A green "Elevated scan complete" here proves the UI reacted to
+ * the state machine, and nothing whatsoever about Windows.
+ */
+export class MockElevationEngine {
+  private readonly tasks = new Map<string, ElevationTask>();
+  private readonly listeners = new Set<(task: ElevationTask) => void>();
+  /** Ticks each running task has left before it completes. */
+  private readonly remaining = new Map<string, number>();
+  private counter = 0;
+
+  constructor(
+    private readonly source: MockElevationSource,
+    private readonly now: () => Date,
+    private readonly options: MockElevationOptions = {},
+  ) {}
+
+  private get supported(): boolean {
+    return this.options.supported ?? true;
+  }
+
+  capabilities(): ElevationCapabilities {
+    if (!this.supported) {
+      return {
+        supported: false,
+        reason: UNSUPPORTED_REASON,
+        signed: false,
+        writeVerbsEnabled: false,
+        helperPath: null,
+      };
+    }
+    return {
+      supported: true,
+      reason: null,
+      // Both false on purpose: the write verbs are compiled out of an unsigned
+      // build, so the mock must not let the UI be developed against a build
+      // that has them (ADR-015 decision 5).
+      signed: this.options.signed ?? false,
+      writeVerbsEnabled: false,
+      helperPath: MOCK_HELPER_PATH,
+    };
+  }
+
+  deniedPaths(scanId: string, limit: number): ElevationDeniedPath[] {
+    if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    return this.source.deniedPaths(scanId, Math.max(0, limit));
+  }
+
+  /**
+   * Answers the simulated prompt before resolving, because the real launch
+   * blocks until the user decides. A declined prompt returns a task in state
+   * `declined` — it does not throw.
+   */
+  start(scanId: string, root: string): ElevationTask {
+    if (!this.supported) throw new Error("ELEVATION_NOT_SUPPORTED");
+    if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    if (root.trim().length === 0) throw new Error("ELEVATION_ROOT_REQUIRED");
+    if (this.activeTask()) throw new Error("ELEVATION_ALREADY_ACTIVE");
+
+    this.counter += 1;
+    const startedAt = this.now().getTime();
+    const task: ElevationTask = {
+      taskId: `elev-${startedAt.toString(36)}-${this.counter}`,
+      scanId,
+      root,
+      state: "requesting",
+      startedAt,
+      completedAt: null,
+      entriesSeen: 0,
+      failure: null,
+    };
+    this.tasks.set(task.taskId, task);
+    this.emit(task);
+
+    const declined = (this.options.outcome ?? "accepted") === "declined";
+    const answered: ElevationTask = declined
+      ? { ...task, state: "declined", completedAt: startedAt }
+      : { ...task, state: "running" };
+    this.tasks.set(task.taskId, answered);
+    if (!declined) this.remaining.set(task.taskId, TICKS_TO_COMPLETE);
+    this.emit(answered);
+    return { ...answered };
+  }
+
+  cancel(taskId: string): ElevationTask {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error("ELEVATION_TASK_NOT_FOUND");
+    if (task.state !== "requesting" && task.state !== "running") {
+      throw new Error("ELEVATION_TASK_NOT_ACTIVE");
+    }
+    // Cancelling is the same outcome as answering "No": the user withdrew
+    // consent, and nothing about that is an error.
+    const cancelled: ElevationTask = {
+      ...task,
+      state: "declined",
+      completedAt: this.now().getTime(),
+    };
+    this.tasks.set(taskId, cancelled);
+    this.remaining.delete(taskId);
+    this.emit(cancelled);
+    return { ...cancelled };
+  }
+
+  tick(): void {
+    for (const [taskId, left] of [...this.remaining]) {
+      const task = this.tasks.get(taskId);
+      if (!task) {
+        this.remaining.delete(taskId);
+        continue;
+      }
+      const entriesSeen = task.entriesSeen + ENTRIES_PER_TICK;
+      if (left <= 1) {
+        const done: ElevationTask = {
+          ...task,
+          state: "completed",
+          entriesSeen,
+          completedAt: this.now().getTime(),
+        };
+        this.remaining.delete(taskId);
+        this.tasks.set(taskId, done);
+        this.emit(done);
+        continue;
+      }
+      const next: ElevationTask = { ...task, entriesSeen };
+      this.remaining.set(taskId, left - 1);
+      this.tasks.set(taskId, next);
+      this.emit(next);
+    }
+  }
+
+  hasActiveTasks(): boolean {
+    return this.remaining.size > 0;
+  }
+
+  onEvent(listener: (task: ElevationTask) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  dispose(): void {
+    this.listeners.clear();
+    this.remaining.clear();
+  }
+
+  private activeTask(): ElevationTask | undefined {
+    for (const task of this.tasks.values()) {
+      if (task.state === "requesting" || task.state === "running") return task;
+    }
+    return undefined;
+  }
+
+  private emit(task: ElevationTask): void {
+    const payload = { ...task };
+    this.listeners.forEach((listener) => listener(payload));
+  }
+}

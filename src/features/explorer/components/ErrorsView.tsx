@@ -4,6 +4,7 @@ import { useState } from "react";
 import { EmptyState, ErrorState } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { ElevationPanel } from "@/features/elevation";
 import { formatCount } from "@/lib/formatting/number";
 import { toAppError } from "@/lib/tauri";
 
@@ -51,6 +52,14 @@ export function ErrorsView() {
 
   return (
     <div className="flex flex-col gap-2">
+      {/*
+        Elevation is offered where the denial is visible, and nowhere else: the
+        errors list is the one place the user already knows a folder could not
+        be read (ADR-015 decision 6 — one prompt, one root, one thing to
+        authorise). It renders after the empty-state return above, so a scan
+        with nothing denied is never invited to elevate.
+      */}
+      <ElevationPanel scanId={scan.scanId} root={scan.displayPath} />
       <p className="text-muted-foreground text-xs" aria-live="polite">
         {total === null ? formatCount(data.items.length) : formatCount(total)} errors
         {data.partial && " so far (scan still running)"}. Errors are preserved with the scan; a node

@@ -1,6 +1,7 @@
 import {
   aiCommands,
   duplicateCommands,
+  elevationCommands,
   importExportCommands,
   locationCommands,
   operationCommands,
@@ -10,6 +11,7 @@ import {
   subscribe,
   type AiEvent,
   type DuplicateEvent,
+  type ElevationTask,
   type ImportExportProgress,
   type OperationEvent,
   type ScanEvent,
@@ -134,6 +136,30 @@ export function createTauriBackend(): OmniSpaceBackend {
       ]);
       void pending.then((fns) => {
         unlisten = () => fns.forEach((fn) => fn());
+        if (disposed) unlisten();
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
+    getElevationCapabilities: elevationCommands.getElevationCapabilities,
+    getDeniedPaths: elevationCommands.getDeniedPaths,
+    startElevatedScan: elevationCommands.startElevatedScan,
+    cancelElevatedTask: elevationCommands.cancelElevatedTask,
+    onElevationEvent(listener) {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      // One channel only: elevated tasks report state transitions, not
+      // progress. Rust wraps the task in an `ElevationEvent { task }`
+      // envelope; it is unwrapped here so the backend contract stays "a task
+      // arrived" and no feature has to know about the envelope.
+      const pending = subscribe<ElevationTask | { task: ElevationTask }>(
+        "elevation://state",
+        (payload) => listener("task" in payload ? payload.task : payload),
+      );
+      void pending.then((fn) => {
+        unlisten = fn;
         if (disposed) unlisten();
       });
       return () => {
