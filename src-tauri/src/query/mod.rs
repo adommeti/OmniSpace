@@ -16,6 +16,19 @@ pub use sqlite::{ScanDbLocator, SqliteQueryService};
 
 /// Hard ceiling on rows returned by any single query call.
 pub const MAX_PAGE_SIZE: u32 = 1_000;
+/// Hard ceiling on how far a caller may page into a result set.
+///
+/// `offset` was the one caller-controlled value the query layer passed to
+/// SQLite unbounded, and offset paging makes the engine produce and discard
+/// every skipped row. The cost is bounded by the table rather than by the
+/// number asked for, but it is not free: on the 2M-row fixture `OFFSET
+/// 1_000_000_000` walked the whole size index for nothing (0.0 ms -> 22.6 ms)
+/// and turned a filtered search page into a full pass (180 ms -> 270 ms).
+///
+/// 1,000,000 rows is far past any reachable UI page (a grid pages 1,000 at a
+/// time) while still refusing to walk an arbitrary distance. The AI tool layer
+/// clamps itself to a much tighter `MAX_TOOL_OFFSET`.
+pub const MAX_PAGE_OFFSET: u64 = 1_000_000;
 /// Hard ceiling on breakdown rows (extensions, owners, largest files).
 pub const MAX_BREAKDOWN_LIMIT: u32 = 500;
 /// Default modification-age thresholds in days (PRD FR-500).
@@ -68,7 +81,7 @@ pub struct PageRequest {
 impl PageRequest {
     pub fn clamped(self) -> Self {
         Self {
-            offset: self.offset,
+            offset: self.offset.min(MAX_PAGE_OFFSET),
             limit: self.limit.clamp(1, MAX_PAGE_SIZE),
         }
     }

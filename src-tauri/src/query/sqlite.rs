@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 
 use crate::db::{hard_link_stats, AppDirs, ScanDb};
 use crate::domain::{
@@ -323,6 +323,60 @@ fn files_index_hint(scope: Option<NodeId>, aggregates_ready: bool, index: &str) 
     }
 }
 
+/// Subtree size at which driving a scoped top-N from `idx_nodes_file_size`
+/// starts to beat fanning the subtree out through `idx_nodes_parent`.
+///
+/// The two costs move in opposite directions. Fanning out visits every file in
+/// the subtree (cost ∝ subtree size); driving from the global size index walks
+/// it until `limit` rows fall inside the subtree (cost ∝ total files ÷ subtree
+/// size). Measured on the 2M-row fixture, top 100 files by size (ADR-003):
+///
+/// | subtree files | fan-out  | `INDEXED BY` |
+/// | ------------: | -------: | -----------: |
+/// |            16 |   0.0 ms |    2814.2 ms |
+/// |           302 |   0.2 ms |     855.6 ms |
+/// |         2 857 |   2.2 ms |     138.2 ms |
+/// |        10 002 |   8.5 ms |      13.8 ms |
+/// |        21 441 |  36.6 ms |       6.1 ms |
+/// |       145 897 | 251.2 ms |       5.8 ms |
+/// |     1 920 039 | 2878.3 ms |     71.6 ms |
+///
+/// `INDEXED BY` is a hard directive with no fallback, so the threshold sits
+/// just above the ~12k crossover: both plans are single-digit milliseconds
+/// there, which makes a misjudgement cheap in either direction.
+const SCOPED_TOP_N_INDEX_THRESHOLD: u64 = 20_000;
+
+/// `INDEXED BY idx_nodes_file_size` for a top-N-by-size over `scope`, but only
+/// when the subtree is big enough for it to pay (see
+/// [`SCOPED_TOP_N_INDEX_THRESHOLD`]). The whole-scan case always qualifies:
+/// the planner picks that index unaided there.
+fn top_n_size_index_hint(
+    conn: &Connection,
+    scope: Option<NodeId>,
+    meta: &ScanMetadata,
+) -> AppResult<&'static str> {
+    if !meta.aggregates_ready {
+        return Ok("");
+    }
+    let files = match scope {
+        // Unhinted the planner already scans `idx_nodes_file_size` here.
+        None => return Ok(""),
+        Some(id) => conn
+            .query_row(
+                "SELECT file_count FROM directory_stats WHERE node_id = ?1",
+                params![id.0],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map_or(0, to_u64),
+    };
+    if files >= SCOPED_TOP_N_INDEX_THRESHOLD {
+        Ok("INDEXED BY idx_nodes_file_size")
+    } else {
+        Ok("")
+    }
+}
+
 /// Build the scope prefix (CTE) and the scope predicate for descendants of
 /// `scope`. Returns `(cte_sql, cte_params)`; the predicate goes into `w`.
 fn apply_scope(
@@ -342,7 +396,42 @@ fn apply_scope(
     }
 }
 
+/// True when the filter cannot possibly match a directory row.
+///
+/// Two independent proofs:
+///
+/// * an `object_types` list that does not name `Directory`;
+/// * a non-empty `extensions` list — [`crate::db::extension_of`] returns `None`
+///   for every directory, so `extension IN (...)` never matches one.
+///
+/// Both let the caller state `n.object_type <> 1` as a *redundant* conjunct,
+/// which is what actually unlocks the partial secondary indexes (see
+/// [`apply_filter`]), and let the page be sorted on the row's own size columns
+/// instead of `COALESCE(rollup, own)`.
+fn filter_is_files_only(filter: &NodeFilter) -> bool {
+    if !filter.extensions.is_empty() {
+        return true;
+    }
+    !filter.object_types.is_empty() && !filter.object_types.contains(&ObjectType::Directory)
+}
+
 fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
+    // Every secondary index is partial on `WHERE object_type <> 1`. SQLite will
+    // only use one if it can *prove* the query implies that predicate, and it
+    // cannot prove it from `+n.object_type IN (?)` — the unary `+` below is
+    // opaque to the proof, and an `IN` list would not establish it anyway. So
+    // when the filter is provably files-only, say `object_type <> 1` outright.
+    // The term is redundant for correctness and decisive for the planner
+    // (2M-row fixture, ADR-003):
+    //
+    //   extension = 'pdf', sort size desc, page 1   180.5 ms -> 0.1 ms
+    //   owner + modified_before, sort mtime desc    195.9 ms -> 0.1 ms
+    //
+    // It costs one extra predicate per row on shapes that gain no index
+    // (whole-table sorts: 213.8 ms -> 222.8 ms, ~4%).
+    if filter_is_files_only(filter) {
+        w.push("n.object_type <> 1", []);
+    }
     if let Some(text) = non_empty(&filter.path_contains) {
         w.push(
             "n.display_path LIKE ? ESCAPE '!'",
@@ -714,8 +803,16 @@ impl QueryService for SqliteQueryService {
             w.push("n.object_type <> 1", []);
             params.append(&mut w.params);
             params.push(Value::Integer(i64::from(limit)));
+            // Pick the ids from `nodes` alone: `object_type <> 1` above means
+            // the LEFT JOIN to `directory_stats` can never match, so carrying
+            // it into the ordering phase only buys a wasted rowid probe per
+            // candidate row. Hydrate the winning rows afterwards.
+            let hint = top_n_size_index_hint(conn, scope, meta)?;
             let sql = format!(
-                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM} {} ORDER BY n.logical_size DESC, n.id ASC LIMIT ?",
+                "{cte} SELECT {NODE_COLUMNS} {NODE_FROM}
+                 WHERE n.id IN (SELECT n.id FROM nodes n {hint} {}
+                                ORDER BY n.logical_size DESC, n.id ASC LIMIT ?)
+                 ORDER BY n.logical_size DESC, n.id ASC",
                 w.sql()
             );
             Ok(Breakdown {
@@ -760,11 +857,7 @@ impl QueryService for SqliteQueryService {
             // (files-only sorts touch `nodes` alone), then hydrate just those
             // rows with their rollups. Ordering is repeated outside so the
             // page comes back in sort order.
-            let files_only = !request.filter.object_types.is_empty()
-                && !request
-                    .filter
-                    .object_types
-                    .contains(&ObjectType::Directory);
+            let files_only = filter_is_files_only(&request.filter);
             let order = order_clause_for(request.sort, files_only);
             let pick_from = if files_only {
                 "FROM nodes n"
@@ -854,18 +947,33 @@ impl QueryService for SqliteQueryService {
         }
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
-            let (cte, mut params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
+            let (cte, cte_params) = apply_scope(request.scope, meta.aggregates_ready, &mut w);
             w.push("n.object_type <> 1", []);
-            params.append(&mut w.params);
             // Bucket expression: -1 unknown, 0 newest ... k oldest.
+            //
+            // The cutoffs are *bound*, not interpolated. They are derived from
+            // `request.now`, so interpolating them made the SQL text different
+            // on every call and `prepare_cached` below missed every time —
+            // and, worse, each miss inserted another one-shot statement into a
+            // fixed-size cache shared with every other query on the connection.
+            // The bucket count still shapes the text, and there are at most 12.
             let mut case = String::from("CASE WHEN n.modified_at IS NULL THEN -1");
-            for (i, days) in thresholds.iter().enumerate() {
-                let cutoff = request
-                    .now
-                    .saturating_sub(i64::from(*days).saturating_mul(DAY_MS));
-                case.push_str(&format!(" WHEN n.modified_at >= {cutoff} THEN {i}"));
+            for i in 0..thresholds.len() {
+                case.push_str(&format!(" WHEN n.modified_at >= ? THEN {i}"));
             }
             case.push_str(&format!(" ELSE {} END", thresholds.len()));
+            // Positional binding follows the SQL *text*: the CTE's placeholder
+            // (WITH ...) precedes the CASE arms in the SELECT list, which in
+            // turn precede anything the WHERE clause contributes.
+            let mut params = cte_params;
+            params.extend(thresholds.iter().map(|days| {
+                Value::Integer(
+                    request
+                        .now
+                        .saturating_sub(i64::from(*days).saturating_mul(DAY_MS)),
+                )
+            }));
+            params.append(&mut w.params);
             let hint = files_index_hint(request.scope, meta.aggregates_ready, "idx_nodes_modified");
             let sql = format!(
                 "{cte} SELECT {case} AS bucket, COUNT(*), COALESCE(SUM(n.logical_size), 0),
