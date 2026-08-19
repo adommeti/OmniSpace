@@ -31,6 +31,7 @@ export function ScanErrorsCard() {
   });
 
   const scanId = selected ?? scans.data?.[0]?.scanId ?? null;
+  const scanName = scans.data?.find((s) => s.scanId === scanId)?.displayName ?? "this scan";
 
   const errors = useQuery({
     queryKey: ["diagnostics", "errors", scanId],
@@ -93,7 +94,21 @@ export function ScanErrorsCard() {
               />
             )}
             {errors.isSuccess && (
-              <div aria-live="polite" className="flex flex-col gap-2">
+              <div className="flex flex-col gap-2">
+                {/*
+                  A one-line summary, not the table: the table can be up to
+                  ERROR_LIMIT rows x 4 columns, and wrapping all of it in the
+                  live region meant switching scans re-read the entire grid
+                  aloud on every selection change (UX_SPEC §16 — status must
+                  announce "without excessive screen-reader chatter").
+                */}
+                <p aria-live="polite" className="text-muted-foreground text-xs">
+                  {errors.data.items.length === 0
+                    ? `No errors shown for ${scanName}`
+                    : typeof errors.data.total === "number" && errors.data.total > ERROR_LIMIT
+                      ? `Showing ${formatCount(ERROR_LIMIT)} of ${formatCount(errors.data.total)} errors for ${scanName}`
+                      : `Showing ${formatCount(errors.data.items.length)} error${errors.data.items.length === 1 ? "" : "s"} for ${scanName}`}
+                </p>
                 <div className="overflow-x-auto">
                   <table className="w-full min-w-[36rem] text-left text-xs">
                     <caption className="sr-only">
@@ -129,14 +144,6 @@ export function ScanErrorsCard() {
                     </tbody>
                   </table>
                 </div>
-                {errors.data.items.length === 0 && (
-                  <p className="text-muted-foreground">This scan recorded no error rows.</p>
-                )}
-                {typeof errors.data.total === "number" && errors.data.total > ERROR_LIMIT && (
-                  <p className="text-muted-foreground text-xs">
-                    Showing the first {ERROR_LIMIT} of {formatCount(errors.data.total)}.
-                  </p>
-                )}
               </div>
             )}
           </>
