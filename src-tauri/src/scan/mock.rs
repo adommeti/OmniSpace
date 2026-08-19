@@ -7,6 +7,22 @@
 //!   simulated with flat memory.
 //! * [`MockScanner::with_batch_delay`] paces emission so tests can observe a
 //!   scan while it is running (partial queries, cancellation mid-flight).
+//! * [`MockScanner::with_faults`] injects errors *between* record batches.
+//!
+//! ## Why the fault seam exists
+//!
+//! Both sources emit every record first and every error afterwards. That makes
+//! the disconnect watchdog (`pipeline::NetworkWatch`) untestable where it
+//! matters: a burst of `ERROR_NETNAME_DELETED` appended after enumeration has
+//! already finished trips the watchdog when there is nothing left to stop, so
+//! "the share went away *mid-scan* and the pipeline truncated a live producer"
+//! was never exercised. [`RecordFault`] closes that: a fault fires once a given
+//! number of records has been handed to the sink, so the error stream and the
+//! record stream interleave the way a real failing share does.
+//!
+//! This is a test seam living in production code. It changes nothing for
+//! callers that do not configure faults, and `MockScanner` itself is only ever
+//! constructed by tests, benchmarks and the non-Windows dev factory.
 
 use std::time::Duration;
 
@@ -27,11 +43,37 @@ enum Source {
     Generated(FixtureSpec),
 }
 
+/// An error to emit once `after_records` records have been handed to the sink,
+/// i.e. *inside* the record stream rather than after it. See the module docs
+/// for why this exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordFault {
+    /// Fires at the first batch boundary at or after this many records.
+    /// `0` fires before the first batch is emitted.
+    pub after_records: u64,
+    /// Copies of `error` to emit back to back — a share that goes away
+    /// produces the same error against every remaining path, and the watchdog
+    /// only reacts to a streak.
+    pub repeat: u64,
+    pub error: ScanErrorRecord,
+}
+
+impl RecordFault {
+    pub fn new(after_records: u64, repeat: u64, error: ScanErrorRecord) -> Self {
+        Self {
+            after_records,
+            repeat,
+            error,
+        }
+    }
+}
+
 /// Emits records and errors in batches of `options.batch_size`.
 #[derive(Debug, Clone)]
 pub struct MockScanner {
     source: Source,
     batch_delay: Duration,
+    faults: Vec<RecordFault>,
 }
 
 impl Default for MockScanner {
@@ -45,6 +87,7 @@ impl MockScanner {
         Self {
             source: Source::Prebuilt { records, errors },
             batch_delay: Duration::ZERO,
+            faults: Vec::new(),
         }
     }
 
@@ -53,12 +96,26 @@ impl MockScanner {
         Self {
             source: Source::Generated(spec),
             batch_delay: Duration::ZERO,
+            faults: Vec::new(),
         }
     }
 
     /// Sleep this long before each batch (tests only; keeps a scan observable).
     pub fn with_batch_delay(mut self, delay: Duration) -> Self {
         self.batch_delay = delay;
+        self
+    }
+
+    /// Interleave errors into the record stream (tests only).
+    ///
+    /// Faults are fired in `after_records` order regardless of the order given.
+    /// They are *not* counted in the returned [`ScanOutcome::errors`] — that
+    /// field reports what the source itself produced; injected faults show up
+    /// in `PipelineMetrics::errors_written` and in the `scan_errors` table,
+    /// which is what the disconnect verdict is built from.
+    pub fn with_faults(mut self, mut faults: Vec<RecordFault>) -> Self {
+        faults.sort_by_key(|f| f.after_records);
+        self.faults = faults;
         self
     }
 
@@ -75,17 +132,48 @@ impl MockScanner {
     }
 }
 
-/// Wraps a sink to insert the configured pacing before each batch.
+/// Wraps a sink to insert the configured pacing before each batch and to fire
+/// any [`RecordFault`] whose threshold the record count has reached. Both
+/// sources go through it, so faults interleave the same way for a prebuilt list
+/// and for the generator.
 struct PacedSink<'a> {
     inner: &'a mut dyn ScanSink,
     delay: Duration,
+    /// Ordered by `after_records`; drained as each fires.
+    faults: Vec<RecordFault>,
+    emitted: u64,
+}
+
+impl PacedSink<'_> {
+    fn fire_due(&mut self) -> Result<(), crate::error::AppError> {
+        while self
+            .faults
+            .first()
+            .is_some_and(|f| f.after_records <= self.emitted)
+        {
+            let fault = self.faults.remove(0);
+            for _ in 0..fault.repeat {
+                self.inner.error(fault.error.clone())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fire whatever is left once the record stream ends, so a threshold set
+    /// beyond the record count is a tail fault rather than a silent no-op.
+    fn fire_remaining(&mut self) -> Result<(), crate::error::AppError> {
+        self.emitted = u64::MAX;
+        self.fire_due()
+    }
 }
 
 impl ScanSink for PacedSink<'_> {
     fn records(&mut self, batch: Vec<FileRecord>) -> Result<(), crate::error::AppError> {
+        self.fire_due()?;
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
         }
+        self.emitted += batch.len() as u64;
         self.inner.records(batch)
     }
     fn error(&mut self, error: ScanErrorRecord) -> Result<(), crate::error::AppError> {
@@ -108,10 +196,13 @@ impl Scanner for MockScanner {
         let mut paced = PacedSink {
             inner: sink,
             delay: self.batch_delay,
+            faults: self.faults.clone(),
+            emitted: 0,
         };
         match &self.source {
             Source::Generated(spec) => {
                 let manifest = generate(spec, &mut paced, batch_size, control)?;
+                paced.fire_remaining().map_err(ScanFailure::Sink)?;
                 Ok(ScanOutcome {
                     files_seen: manifest.file_count,
                     folders_seen: manifest.folder_count,
@@ -149,6 +240,7 @@ impl Scanner for MockScanner {
                         })
                         .map_err(ScanFailure::Sink)?;
                 }
+                paced.fire_remaining().map_err(ScanFailure::Sink)?;
                 for error in errors {
                     if !control.wait_while_paused() {
                         return Err(ScanFailure::Cancelled);
@@ -289,6 +381,138 @@ mod tests {
             out_a.files_seen + out_a.folders_seen,
             a.records.len() as u64
         );
+    }
+
+    /// Records what arrived and in what order, which is the whole point of the
+    /// seam: the old sink could only say "records, then errors".
+    #[derive(Default)]
+    struct Ordered(Vec<&'static str>);
+
+    impl ScanSink for Ordered {
+        fn records(&mut self, _batch: Vec<FileRecord>) -> Result<(), AppError> {
+            self.0.push("records");
+            Ok(())
+        }
+        fn error(&mut self, _error: ScanErrorRecord) -> Result<(), AppError> {
+            self.0.push("error");
+            Ok(())
+        }
+        fn progress(&mut self, _progress: ScanProgress) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn net_error(i: usize) -> ScanErrorRecord {
+        ScanErrorRecord {
+            node_id: None,
+            path: format!("\\\\fs01\\share\\d{i}"),
+            phase: "enumerate".into(),
+            // ERROR_NETNAME_DELETED.
+            os_code: Some(64),
+            message: "The specified network name is no longer available".into(),
+        }
+    }
+
+    #[test]
+    fn faults_land_between_batches_not_after_the_whole_stream() {
+        let records: Vec<FileRecord> = (1..=6).map(|id| record(id, ObjectType::File, 1)).collect();
+        let scanner = MockScanner::new(records, vec![]).with_faults(vec![
+            RecordFault::new(2, 2, net_error(0)),
+            RecordFault::new(4, 1, net_error(1)),
+        ]);
+        let options = ScanOptions {
+            batch_size: 2,
+            ..ScanOptions::default()
+        };
+        let mut sink = Ordered::default();
+        scanner
+            .scan(&target(), &options, &mut sink, &ScanControl::new())
+            .unwrap();
+        assert_eq!(
+            sink.0,
+            vec![
+                "records", // 0..2
+                "error", "error",   // fault at 2
+                "records", // 2..4
+                "error",   // fault at 4
+                "records", // 4..6
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fault_at_zero_precedes_every_record() {
+        let scanner = MockScanner::new(vec![record(1, ObjectType::File, 1)], vec![])
+            .with_faults(vec![RecordFault::new(0, 1, net_error(0))]);
+        let mut sink = Ordered::default();
+        scanner
+            .scan(
+                &target(),
+                &ScanOptions::default(),
+                &mut sink,
+                &ScanControl::new(),
+            )
+            .unwrap();
+        assert_eq!(sink.0, vec!["error", "records"]);
+    }
+
+    /// A threshold past the end of the stream must still fire, or a test that
+    /// mis-sizes it would silently assert nothing.
+    #[test]
+    fn a_fault_beyond_the_record_count_fires_at_the_end() {
+        let scanner = MockScanner::new(vec![record(1, ObjectType::File, 1)], vec![])
+            .with_faults(vec![RecordFault::new(9_999, 1, net_error(0))]);
+        let mut sink = Ordered::default();
+        scanner
+            .scan(
+                &target(),
+                &ScanOptions::default(),
+                &mut sink,
+                &ScanControl::new(),
+            )
+            .unwrap();
+        assert_eq!(sink.0, vec!["records", "error"]);
+    }
+
+    #[test]
+    fn faults_also_interleave_into_the_generated_tree() {
+        let scanner = MockScanner::generated(FixtureSpec::tiny(3))
+            .with_faults(vec![RecordFault::new(50, 3, net_error(0))]);
+        let options = ScanOptions {
+            batch_size: 25,
+            ..ScanOptions::default()
+        };
+        let mut sink = Ordered::default();
+        scanner
+            .scan(&target(), &options, &mut sink, &ScanControl::new())
+            .unwrap();
+        let first_fault = sink.0.iter().position(|e| *e == "error").unwrap();
+        let last_records = sink.0.iter().rposition(|e| *e == "records").unwrap();
+        assert!(
+            first_fault < last_records,
+            "the fault must land while the producer is still emitting: {:?}",
+            sink.0
+        );
+    }
+
+    /// The seam must be inert for every caller that does not use it.
+    #[test]
+    fn without_faults_nothing_changes() {
+        let records = vec![
+            record(1, ObjectType::Directory, 0),
+            record(2, ObjectType::File, 10),
+        ];
+        let errors = vec![net_error(0)];
+        let mut sink = Ordered::default();
+        MockScanner::new(records, errors)
+            .scan(
+                &target(),
+                &ScanOptions::default(),
+                &mut sink,
+                &ScanControl::new(),
+            )
+            .unwrap();
+        assert_eq!(sink.0, vec!["records", "error"]);
     }
 
     #[test]
