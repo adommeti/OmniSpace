@@ -717,3 +717,78 @@ fn walk_files(root: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+// ---------------------------------------------------------------------------
+// Hostile scan databases
+// ---------------------------------------------------------------------------
+
+/// Overwrite one node's `name` column, simulating a scan database this build
+/// did not produce -- which is exactly what an imported `.omniscan` package is.
+fn tamper_name(fx: &Fixture, relative: &str, name: &str) {
+    let mut path = fx.root.clone();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    let display = path.to_string_lossy().into_owned();
+    let db = ScanDb::open(fx.state.dirs.scan_db(&fx.scan_id).unwrap()).expect("open scan db");
+    let changed = db
+        .connection()
+        .execute(
+            "UPDATE nodes SET name = ?1 WHERE display_path = ?2",
+            [name, display.as_str()],
+        )
+        .expect("tamper");
+    assert_eq!(changed, 1, "tampered exactly one row");
+}
+
+#[test]
+fn a_crafted_node_name_cannot_copy_outside_the_chosen_destination() {
+    let fx = fixture();
+    let outside = fx.out.parent().expect("tmp root").join("escaped.txt");
+    tamper_name(&fx, "alpha.txt", "../escaped.txt");
+
+    let plan = fx.plan(
+        OperationKind::Copy {
+            destination: fx.out.to_string_lossy().into_owned(),
+        },
+        &["alpha.txt"],
+    );
+    if let Ok(preview) = fx.state.operations.preview(plan) {
+        let id = preview.operation_id.clone();
+        if fx.state.operations.execute(&id).is_ok() {
+            fx.wait(&id);
+        }
+    }
+
+    assert!(
+        !outside.exists(),
+        "a name from the scan database escaped the destination folder: {}",
+        outside.display()
+    );
+}
+
+#[test]
+fn a_crafted_absolute_node_name_cannot_replace_the_chosen_destination() {
+    let fx = fixture();
+    let outside = fx.out.parent().expect("tmp root").join("absolute.txt");
+    tamper_name(&fx, "beta.txt", &outside.to_string_lossy());
+
+    let plan = fx.plan(
+        OperationKind::Copy {
+            destination: fx.out.to_string_lossy().into_owned(),
+        },
+        &["beta.txt"],
+    );
+    if let Ok(preview) = fx.state.operations.preview(plan) {
+        let id = preview.operation_id.clone();
+        if fx.state.operations.execute(&id).is_ok() {
+            fx.wait(&id);
+        }
+    }
+
+    assert!(
+        !outside.exists(),
+        "an absolute name from the scan database replaced the destination entirely: {}",
+        outside.display()
+    );
+}
