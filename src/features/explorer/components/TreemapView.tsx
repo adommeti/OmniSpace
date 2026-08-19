@@ -243,8 +243,14 @@ export function TreemapView() {
           />
         )}
         {!loading && !empty && (
+          // role="img" would make every child presentational per ARIA - the
+          // ~40 role="button" tiles inside are real, individually focusable
+          // controls, so the container needs a role that doesn't strip them
+          // out of the accessibility tree. role="group" keeps the same
+          // aria-label as the container's accessible name without claiming
+          // the tiles are just decorative pixels.
           <svg
-            role="img"
+            role="group"
             aria-label={`Treemap of ${state.scopeId === null ? scan.displayName : "current scope"}`}
             width={size.width}
             height={size.height}
