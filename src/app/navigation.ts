@@ -1,4 +1,5 @@
 import {
+  Activity,
   BarChart3,
   Bot,
   Copy,
@@ -19,6 +20,7 @@ export const ROUTES = [
   "operations",
   "ai",
   "settings",
+  "diagnostics",
   "design",
 ] as const;
 
@@ -41,6 +43,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { id: "operations", label: "Operations", icon: Wrench },
   { id: "ai", label: "AI Analyst", icon: Bot },
   { id: "settings", label: "Settings", icon: Settings, secondary: true },
+  { id: "diagnostics", label: "Diagnostics", icon: Activity, secondary: true },
   { id: "design", label: "Design system", icon: Palette, secondary: true, devOnly: true },
 ];
 

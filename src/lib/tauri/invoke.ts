@@ -23,6 +23,9 @@ export const COMMANDS = {
   pauseScan: "pause_scan",
   resumeScan: "resume_scan",
   getScanDiagnostics: "get_scan_diagnostics",
+  // Diagnostics export (Phase 15). Redacted unless `includePaths` is set:
+  // paths become per-export tokens, never partially masked text.
+  exportDiagnostics: "export_diagnostics",
   // Query service (Phase 03)
   getScopeSummary: "get_scope_summary",
   listChildren: "list_children",

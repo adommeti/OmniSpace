@@ -5,6 +5,7 @@ import type {
   ChipView,
   ToolChip,
   DuplicateRunConfig,
+  ExportDiagnosticsRequest,
   ExportReportRequest,
   ExportScanRequest,
   LocationAccess,
@@ -802,6 +803,21 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         bytesPerSecond: running.reduce((total, s) => total + s.bytesPerSecond, 0),
         peakQueueDepth: sessions.reduce((peak, s) => Math.max(peak, s.metrics.peakQueueDepth), 0),
         backpressureWaits: sessions.reduce((total, s) => total + s.metrics.backpressureWaits, 0),
+      });
+    },
+
+    /**
+     * Simulated diagnostics export. There is no native save dialog in browser
+     * preview, so this reports where a real build would have written -- the
+     * name it reports still shows the mode, because "was that bundle redacted"
+     * is the question a user asks after the fact.
+     */
+    exportDiagnostics: (request: ExportDiagnosticsRequest) => {
+      const stamp = now().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
+      const suffix = request.includePaths ? "-with-paths" : "";
+      return delay({
+        path: `C:\\Users\\mock\\Downloads\\omnispace-diagnostics-${stamp}${suffix}.json`,
+        bytes: request.includePaths ? 48_210 : 41_884,
       });
     },
 

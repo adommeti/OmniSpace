@@ -1,10 +1,25 @@
 //! Non-secret runtime information for the UI and diagnostics export
 //! (PRD FR-1400). Nothing here reads file contents or secrets: it is versions,
 //! counters, worker budgets and throughput.
+//!
+//! Two audiences, and they are not the same:
+//!
+//! * **This module** answers `get_scan_diagnostics` for the diagnostics screen
+//!   and the active-scan dashboard. That is the user looking at their own
+//!   machine, so it is unredacted -- paths included -- exactly as ADR-014
+//!   decision 5 expects.
+//! * [`export`] builds the *bundle*, an artifact that leaves the machine.
+//!   There, paths are opt-in and tokenised by default ([`redact`]).
+//!
+//! Redaction therefore applies to the exported file only; nothing in this
+//! module changes what the screen shows.
 
 use serde::{Deserialize, Serialize};
 
 use crate::scan::{ResourceSnapshot, ScanManager, ScanSessionSnapshot};
+
+pub mod export;
+pub mod redact;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
