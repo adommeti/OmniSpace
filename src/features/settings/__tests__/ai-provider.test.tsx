@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
@@ -68,7 +68,7 @@ describe("Settings: AI provider", () => {
     expect(storageDump(storage)).not.toContain(KEY);
   });
 
-  it("replaces and clears a stored key", async () => {
+  it("replaces and clears a stored key, once the clear is confirmed", async () => {
     const user = userEvent.setup();
     setup();
     await user.type(await screen.findByLabelText("API key"), KEY);
@@ -81,9 +81,35 @@ describe("Settings: AI provider", () => {
     await user.click(screen.getByRole("button", { name: "Save key" }));
     expect(await screen.findByLabelText("Stored API key (hidden)")).toBeInTheDocument();
 
+    // The key cannot be shown again once saved, so clearing it is
+    // irreversible — it must be confirmed like every other irreversible
+    // action in this app, not fired on a single click.
     await user.click(screen.getByRole("button", { name: "Clear key" }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Clear key" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByText("Not configured")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Enable the AI analyst" })).toBeDisabled();
+  });
+
+  it("does not clear the stored key until the confirmation dialog is confirmed", async () => {
+    const user = userEvent.setup();
+    setup();
+    await user.type(await screen.findByLabelText("API key"), KEY);
+    await user.click(screen.getByRole("button", { name: "Save key" }));
+    expect(await screen.findByText("API key configured")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Clear key" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/cannot show it again/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Nothing was cleared: the key is still there, still masked.
+    expect(screen.getByText("API key configured")).toBeInTheDocument();
+    expect(screen.getByLabelText("Stored API key (hidden)")).toBeInTheDocument();
   });
 
   it("reports the backend's refusal of a malformed key without echoing it", async () => {

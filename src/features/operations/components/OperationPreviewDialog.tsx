@@ -127,7 +127,7 @@ export function OperationPreviewDialog({
 
         {preview.items.length > 0 && (
           <div className="max-h-40 overflow-y-auto rounded-md border">
-            <ul className="divide-y text-xs">
+            <ul className="divide-y text-xs" aria-label="Items">
               {preview.items.slice(0, 20).map((item) => (
                 <li
                   key={`${item.scanId}:${item.nodeId}`}

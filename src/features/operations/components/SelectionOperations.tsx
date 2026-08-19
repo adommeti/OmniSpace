@@ -148,7 +148,7 @@ export function SelectionOperations({
           disabled={disabled}
           onClick={() => openPrompt("copy")}
         >
-          <Copy aria-hidden="true" /> Copy
+          <Copy aria-hidden="true" /> {OPERATION_LABELS.copy}
         </Button>
         <Button
           variant="outline"
@@ -157,7 +157,7 @@ export function SelectionOperations({
           disabled={disabled}
           onClick={() => openPrompt("move")}
         >
-          <FolderInput aria-hidden="true" /> Move
+          <FolderInput aria-hidden="true" /> {OPERATION_LABELS.move}
         </Button>
         <Button
           variant="outline"
@@ -167,7 +167,7 @@ export function SelectionOperations({
           title={single ? undefined : "Rename applies to a single item"}
           onClick={() => openPrompt("rename")}
         >
-          <PencilLine aria-hidden="true" /> Rename
+          <PencilLine aria-hidden="true" /> {OPERATION_LABELS.rename}
         </Button>
         <Button
           variant="outline"
@@ -176,7 +176,7 @@ export function SelectionOperations({
           disabled={disabled}
           onClick={() => openPrompt("archiveZip")}
         >
-          <Archive aria-hidden="true" /> Archive
+          <Archive aria-hidden="true" /> {OPERATION_LABELS.archiveZip}
         </Button>
         {capabilities.data?.recycleBin && (
           <Button
@@ -186,7 +186,7 @@ export function SelectionOperations({
             disabled={disabled}
             onClick={() => start({ kind: "recycle" })}
           >
-            <Undo2 aria-hidden="true" /> Recycle Bin
+            <Undo2 aria-hidden="true" /> {OPERATION_LABELS.recycle}
           </Button>
         )}
         <Button
@@ -196,7 +196,7 @@ export function SelectionOperations({
           disabled={disabled}
           onClick={() => openPrompt("quarantine")}
         >
-          <ShieldAlert aria-hidden="true" /> Quarantine
+          <ShieldAlert aria-hidden="true" /> {OPERATION_LABELS.quarantine}
         </Button>
         <Button
           variant="destructive"
@@ -205,7 +205,7 @@ export function SelectionOperations({
           disabled={disabled}
           onClick={() => start({ kind: "permanentDelete" })}
         >
-          <Trash2 aria-hidden="true" /> Delete permanently
+          <Trash2 aria-hidden="true" /> {OPERATION_LABELS.permanentDelete}
         </Button>
       </div>
 

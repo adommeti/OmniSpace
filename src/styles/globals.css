@@ -20,11 +20,26 @@
   --muted-foreground: oklch(0.5 0 0);
   --accent: oklch(0.96 0 0);
   --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
+  /* 0.52 (was 0.577): text-destructive vs card (StatusBadge destructive tint, bg-destructive/10
+     over card) was 3.99:1, fails WCAG 1.4.11 non-text 3:1 for badge legibility and sits under
+     4.5:1 body-text guidance too. At 0.52 it measures 4.68:1. Also raises the already-passing
+     solid destructive-fg/destructive button pair from 4.56:1 to 5.38:1. Same C/H, hue unchanged. */
+  --destructive: oklch(0.52 0.245 27.325);
   --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(0.91 0 0);
-  --input: oklch(0.91 0 0);
-  --ring: oklch(0.6 0.12 258);
+  /* 0.77 (was 0.91): decorative dividers/card edges only (table rows, dialog/sheet edges,
+     dashed state-panel border). WCAG 1.4.11 (3:1) applies to boundaries that are the *only* way
+     to identify a control; a card/divider is not that (Card also carries shadow-sm as a
+     non-color boundary cue) so this is deliberately left under 3:1 -- see --input below for the
+     control-boundary case. Measures 2.01:1 vs --background, up from 1.27:1. */
+  --border: oklch(0.77 0 0);
+  /* 0.63 (was 0.91): border-input is the sole visual boundary of every form control (input,
+     textarea, checkbox, radio, native-select) -- WCAG 1.4.11 3:1 applies squarely here.
+     Measures 3.40:1 vs --background (was 1.27:1). */
+  --input: oklch(0.63 0 0);
+  /* 0.40 (was 0.6), paired with focus-visible:ring-ring/65 (was /50) in ui/*: WCAG 1.4.11 focus
+     indicator needs 3:1. Old pair measured 1.84:1 vs --background / 1.86:1 vs --card. New pair
+     measures 3.66:1 / 3.71:1. Same C/H (258), lightness only. */
+  --ring: oklch(0.4 0.12 258);
   --sidebar: oklch(0.975 0 0);
   --sidebar-foreground: oklch(0.145 0 0);
   --sidebar-primary: oklch(0.45 0.16 258);
@@ -32,14 +47,26 @@
   --sidebar-accent: oklch(0.93 0 0);
   --sidebar-accent-foreground: oklch(0.205 0 0);
   --sidebar-border: oklch(0.91 0 0);
-  --sidebar-ring: oklch(0.6 0.12 258);
+  /* 0.27 (was 0.6): same focus-ring fix as --ring above, tuned for AppShell.tsx's
+     focus-visible:ring-sidebar-ring/50 (kept at /50, that file is out of scope here) against
+     --sidebar and --background. Measures 3.17:1 / 3.20:1 (was ~1.8:1). */
+  --sidebar-ring: oklch(0.27 0.12 258);
   --elevated: oklch(1 0 0);
   --success: oklch(0.6 0.15 150);
-  --success-foreground: oklch(0.985 0 0);
-  --warning: oklch(0.75 0.16 75);
+  /* 0.50/0.09/150 (was near-white 0.985): StatusBadge's success tint (bg-success/10 over card)
+     needs an accessible text color instead of the same --success token used for the fill.
+     Mirrors the pre-existing --warning-foreground light/dark swap pattern (see status-badge.tsx).
+     Not used elsewhere as "text on solid --success" today, so this repurposing is safe.
+     Measures 5.13:1 against the composited badge tint (was 3.30:1 via bare text-success). */
+  --success-foreground: oklch(0.5 0.09 150);
+  /* 0.62 (was 0.75): solid warning progress-bar fill (bg-warning) vs --muted track measured
+     2.03:1, fails WCAG 1.4.11 3:1 for a non-text UI component. Measures 3.31:1 now. Same C/H. */
+  --warning: oklch(0.62 0.16 75);
   --warning-foreground: oklch(0.2 0.03 75);
   --info: oklch(0.6 0.13 240);
-  --info-foreground: oklch(0.985 0 0);
+  /* 0.50/0.09/240 (was near-white 0.985): same reasoning as --success-foreground above.
+     Measures 5.26:1 against the composited badge tint (was 3.45:1). */
+  --info-foreground: oklch(0.5 0.09 240);
   --chart-1: oklch(0.55 0.16 258);
   --chart-2: oklch(0.65 0.14 190);
   --chart-3: oklch(0.7 0.15 75);
@@ -63,10 +90,26 @@
   --accent: oklch(0.26 0.005 258);
   --accent-foreground: oklch(0.97 0 0);
   --destructive: oklch(0.65 0.2 25);
-  --destructive-foreground: oklch(0.985 0 0);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 16%);
-  --ring: oklch(0.6 0.12 258);
+  /* 0.15 (was near-white 0.985): the solid destructive button/badge pair (bg-destructive
+     text-destructive-foreground) measured 3.41:1, fails 4.5:1 body text. --destructive's OKLCH
+     lightness (0.65) reads as "mid-light" but its WCAG relative luminance is only ~0.245 -- below
+     the ~0.179 crossover where dark text out-contrasts light text on a given backdrop -- so a
+     dark foreground (matching the existing --primary-foreground/--success-foreground/
+     --info-foreground dark-mode convention of oklch(0.15 0 0)) measures 5.53:1 instead of
+     lightening the white further (max achievable with white text is only ~3.56:1). --destructive
+     itself is untouched, so the already-passing inline/badge uses of plain text-destructive in
+     dark mode (~4.7-5.5:1) are unaffected. */
+  --destructive-foreground: oklch(0.15 0 0);
+  /* 22% (was 12%): decorative-only, same reasoning as light --border above. Measures 1.92:1 vs
+     --background (was 1.34:1). */
+  --border: oklch(1 0 0 / 22%);
+  /* 36% (was 16%): control-boundary token, same reasoning as light --input above. Measures
+     3.27:1 vs --background (was 1.54:1) -- this dark-mode failure wasn't in the original list but
+     reproduces under the same math, so it's fixed the same way. */
+  --input: oklch(1 0 0 / 36%);
+  /* 0.72 (was 0.6), paired with focus-visible:ring-ring/65 (was /50): same focus-ring fix as
+     light --ring above. Measures 3.89:1 vs --background / 3.81:1 vs --card (was 2.06:1 / 2.06:1). */
+  --ring: oklch(0.72 0.12 258);
   --sidebar: oklch(0.17 0.005 258);
   --sidebar-foreground: oklch(0.97 0 0);
   --sidebar-primary: oklch(0.72 0.14 258);
@@ -74,7 +117,9 @@
   --sidebar-accent: oklch(0.24 0.005 258);
   --sidebar-accent-foreground: oklch(0.97 0 0);
   --sidebar-border: oklch(1 0 0 / 12%);
-  --sidebar-ring: oklch(0.6 0.12 258);
+  /* 0.80 (was 0.6): same fix as light --sidebar-ring, for AppShell.tsx's ring-sidebar-ring/50.
+     Measures 3.31:1 / 3.30:1 vs --sidebar/--background (was ~2.1:1). */
+  --sidebar-ring: oklch(0.8 0.12 258);
   --elevated: oklch(0.23 0.005 258);
   --success: oklch(0.7 0.15 150);
   --success-foreground: oklch(0.15 0 0);

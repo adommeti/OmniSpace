@@ -184,14 +184,27 @@ export function FilesGrid({
         focusRow(event.key === "PageDown" ? index + visible : index - visible);
         break;
       }
-      case "Home":
+      case "Home": {
         event.preventDefault();
+        // Mirrors the Shift+Arrow branch above: extend the existing anchor to
+        // the first row of this page rather than replacing the selection, so
+        // Shift+Home behaves like every other range-select gesture here.
+        if (event.shiftKey) {
+          if (anchorRef.current === null) anchorRef.current = index;
+          selectRange(anchorRef.current, 0, false);
+        }
         focusRow(0);
         break;
-      case "End":
+      }
+      case "End": {
         event.preventDefault();
+        if (event.shiftKey) {
+          if (anchorRef.current === null) anchorRef.current = index;
+          selectRange(anchorRef.current, tableRows.length - 1, false);
+        }
         focusRow(tableRows.length - 1);
         break;
+      }
       case " ":
         event.preventDefault();
         if (row) {

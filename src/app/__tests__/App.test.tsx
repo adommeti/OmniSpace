@@ -32,6 +32,18 @@ describe("App shell", () => {
     expect(screen.getByRole("button", { name: "Import scan" })).toBeVisible();
   });
 
+  it("skip link is the first Tab stop and moves focus to main content", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.tab();
+    const skipLink = screen.getByRole("link", { name: "Skip to main content" });
+    expect(skipLink).toHaveFocus();
+
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("main")).toHaveFocus();
+  });
+
   it("navigates between routes and toggles theme via keyboard", async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -49,7 +61,7 @@ describe("App shell", () => {
     expect(document.documentElement).not.toHaveClass("dark");
   });
 
-  it("collapses navigation to an icon rail at 1024px and expands at 1280px", () => {
+  it("collapses navigation to an icon rail at 1024px and expands at 1200px", () => {
     installMatchMedia(1024);
     render(<App />);
     const nav = screen.getByRole("navigation", { name: "Primary" });
@@ -62,8 +74,9 @@ describe("App shell", () => {
       "false",
     );
 
-    // Growing the window expands the rail (no user override yet).
-    setViewportWidth(1280);
+    // Growing the window to the standard tier (UX_SPEC.md §3: 1200-1599px) expands
+    // the rail (no user override yet).
+    setViewportWidth(1200);
     return screen.findByText("Duplicates").then((label) => {
       expect(label).toBeVisible();
       expect(nav).toHaveAttribute("data-expanded", "true");

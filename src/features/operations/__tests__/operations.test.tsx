@@ -70,7 +70,7 @@ describe("file operations", () => {
     );
 
     const bar = await screen.findByRole("group", { name: "File operations" });
-    await user.click(within(bar).getByRole("button", { name: /delete permanently/i }));
+    await user.click(within(bar).getByRole("button", { name: /permanent delete/i }));
 
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText(/cannot be undone/i)).toBeVisible();
@@ -94,7 +94,7 @@ describe("file operations", () => {
     const bar = await screen.findByRole("group", { name: "File operations" });
     const recycle = await within(bar).findByRole("button", { name: /recycle bin/i });
     const quarantine = within(bar).getByRole("button", { name: /quarantine/i });
-    const permanent = within(bar).getByRole("button", { name: /delete permanently/i });
+    const permanent = within(bar).getByRole("button", { name: /permanent delete/i });
 
     // Three distinct actions; the destructive one is styled differently from
     // the two recoverable ones (UX_SPEC §12).

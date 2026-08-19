@@ -11,7 +11,6 @@ import {
   useCancelOperation,
   useDeleteOperation,
   useOperationCapabilities,
-  useOperationEvents,
   useOperationJournal,
 } from "./hooks";
 
@@ -20,9 +19,13 @@ import {
  * (PRD FR-906). Operations themselves are started from a selection in the scan
  * workspace — this page never initiates one, so there is no path from here to
  * a mutation the user did not select.
+ *
+ * `useOperationEvents()` is mounted once at the app root (`AppProviders`), not
+ * here — progress must keep updating even when this page isn't the active
+ * route. Mounting it again here would just be a second, redundant
+ * subscription onto the same query cache.
  */
 export function OperationsPage() {
-  useOperationEvents();
   const journal = useOperationJournal();
   const capabilities = useOperationCapabilities();
   const cancel = useCancelOperation();

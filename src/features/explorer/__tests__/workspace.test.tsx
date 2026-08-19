@@ -102,7 +102,9 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     const { backend, calls } = seededBackend();
     const user = userEvent.setup();
     renderApp(backend, "#/scans/scan-completed-01/treemap?scope=2&size=allocated");
-    await screen.findByRole("img", { name: /Treemap/ });
+    // role="group" (not "img"): the treemap's tiles are real, focusable
+    // role="button" controls, not presentational children of an image.
+    await screen.findByRole("group", { name: /Treemap/ });
     expect(screen.getByRole("tab", { name: "Treemap" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("radio", { name: "Allocated" })).toHaveAttribute(
       "aria-checked",
@@ -193,6 +195,85 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     await user.click(screen.getByRole("checkbox", { name: "Show column Created" }));
     expect(within(grid).getByRole("columnheader", { name: /Created/ })).toBeInTheDocument();
     expect(window.localStorage.getItem("omnispace.files.columns.v1")).toContain('"createdAt":true');
+  });
+
+  it("tree roving tabIndex follows the last-focused node, not the workspace scope", async () => {
+    installMatchMedia(1920);
+    const { backend } = seededBackend();
+    const user = userEvent.setup();
+    renderApp(backend, "#/scans/scan-completed-01");
+    const tree = await screen.findByRole("tree", { name: "Folder tree" });
+    const root = await within(tree).findByRole("treeitem", { name: /^C:\\/ });
+    // Before any arrow-key navigation the roving stop falls back to the
+    // scoped node (root, since nothing is drilled into yet).
+    expect(root).toHaveAttribute("tabindex", "0");
+    root.focus();
+    await user.keyboard("{ArrowDown}");
+    const items = within(tree).getAllByRole("treeitem");
+    const second = items[1]!;
+    expect(second).toHaveFocus();
+    // The workspace scope never changed (no Enter/click happened)...
+    expect(window.location.hash).not.toContain("scope=");
+    // ...but the roving tabIndex moved off the still-scoped root and onto
+    // wherever arrow-key navigation actually left focus. Before the fix this
+    // was derived from the scope, so `root` would still read tabindex="0"
+    // here and `second` would still read "-1".
+    expect(root).toHaveAttribute("tabindex", "-1");
+    expect(second).toHaveAttribute("tabindex", "0");
+  });
+
+  it("files grid keyboard selection: Shift+Home and Shift+End extend to the page edges", async () => {
+    installMatchMedia(1920);
+    const { backend } = seededBackend();
+    const user = userEvent.setup();
+    // A tall stub keeps every row on the page mounted at once. Home/End land
+    // on rows the virtualizer would otherwise have to scroll into view first
+    // (a real, working mechanic - just not one this test is about), so
+    // sizing it out of the way lets the assertions below target the range
+    // selection itself instead of racing the virtualizer's own scroll timing.
+    const restoreTallViewport = stubGridViewport(500 * 40);
+    try {
+      renderApp(backend, "#/scans/scan-completed-01/files");
+      const grid = await screen.findByRole("grid", { name: "Files" });
+      await waitFor(() =>
+        expect(grid.querySelectorAll('[role="row"][data-index]').length).toBeGreaterThan(5),
+      );
+      const total = Number(grid.getAttribute("aria-rowcount"));
+      expect(total).toBeGreaterThan(5);
+      await waitFor(() =>
+        expect(grid.querySelectorAll('[role="row"][data-index]').length).toBe(total),
+      );
+
+      const anchorIndex = 2;
+      const anchorRow = grid.querySelector<HTMLElement>(
+        `[role="row"][data-index="${anchorIndex}"]`,
+      )!;
+      anchorRow.focus();
+      await user.keyboard(" ");
+      expect(anchorRow).toHaveAttribute("aria-selected", "true");
+
+      // Shift+Home extends the anchor up to row 0 (rows 0..anchorIndex).
+      await user.keyboard("{Shift>}{Home}{/Shift}");
+      await waitFor(() =>
+        expect(screen.getByText(new RegExp(`${anchorIndex + 1} selected`))).toBeInTheDocument(),
+      );
+      const firstRow = grid.querySelector<HTMLElement>('[role="row"][data-index="0"]')!;
+      expect(firstRow).toHaveAttribute("aria-selected", "true");
+      expect(firstRow).toHaveFocus();
+
+      // Shift+End extends from the same anchor (unchanged by Shift+Home) down
+      // to the last row of the page (rows anchorIndex..total-1).
+      await user.keyboard("{Shift>}{End}{/Shift}");
+      const expectedEndCount = total - anchorIndex;
+      await waitFor(() =>
+        expect(screen.getByText(new RegExp(`${expectedEndCount} selected`))).toBeInTheDocument(),
+      );
+      const lastRow = grid.querySelector<HTMLElement>(`[role="row"][data-index="${total - 1}"]`)!;
+      expect(lastRow).toHaveAttribute("aria-selected", "true");
+      expect(lastRow).toHaveFocus();
+    } finally {
+      restoreTallViewport();
+    }
   });
 
   it("errors view lists preserved scan errors and opens the affected folder", async () => {

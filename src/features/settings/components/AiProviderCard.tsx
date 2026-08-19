@@ -1,6 +1,7 @@
 import { AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
 import { useId, useState } from "react";
 
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { ErrorState } from "@/components/states";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
@@ -42,6 +43,7 @@ export function AiProviderCard() {
   const [keyDraft, setKeyDraft] = useState("");
   const [editingKey, setEditingKey] = useState(false);
   const [baseUrlDraft, setBaseUrlDraft] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   const data = status.data;
   const baseUrl = baseUrlDraft ?? data?.baseUrl ?? "";
@@ -128,7 +130,7 @@ export function AiProviderCard() {
                   </Button>
                   <Button
                     variant="outline"
-                    onClick={() => clearApiKey.mutate()}
+                    onClick={() => setConfirmClear(true)}
                     disabled={clearApiKey.isPending}
                   >
                     {clearApiKey.isPending && (
@@ -292,6 +294,17 @@ export function AiProviderCard() {
           </>
         )}
       </CardContent>
+
+      <ConfirmDialog
+        open={confirmClear}
+        onOpenChange={setConfirmClear}
+        severity="warning"
+        title="Clear the stored API key?"
+        description="OmniSpace cannot show it again once cleared — you'll need to re-enter it to use the AI analyst."
+        confirmLabel="Clear key"
+        pending={clearApiKey.isPending}
+        onConfirm={() => clearApiKey.mutate(undefined, { onSuccess: () => setConfirmClear(false) })}
+      />
     </Card>
   );
 }

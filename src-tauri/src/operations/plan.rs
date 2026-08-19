@@ -276,6 +276,17 @@ fn read_node(
             .with_details(node_id.to_string())
     })?;
     let name: String = row.get(0)?;
+    // The one place a scan database's `name` column becomes something this
+    // process joins onto a user-chosen destination. Checked here rather than at
+    // each join so no future operation kind can reintroduce the escape.
+    if !is_safe_indexed_name(&name) {
+        return Err(AppError::validation(
+            "UNSAFE_INDEXED_NAME",
+            "This scan holds an item whose recorded name is not a plain file name, so \
+             OmniSpace will not build a destination path from it.",
+        )
+        .with_details(format!("node {} name {name:?}", node_id.0)));
+    }
     let display_path: String = row.get(1)?;
     let object_type = ObjectType::from_db(row.get(2)?);
     let size = row.get::<_, i64>(3)?.max(0) as u64;
@@ -329,6 +340,38 @@ pub fn relative_to_root(root_display: &str, display_path: &str) -> String {
             .unwrap_or(display_path)
             .to_string(),
     }
+}
+
+/// Whether a name out of the scan database can only ever name a *child* of a
+/// folder it is joined onto.
+///
+/// `sanitise_relative` already guards the path *between* the scan root and an
+/// item; this guards the item's own `name` column, which is what
+/// `assign_destinations` joins onto a user-chosen destination. The two are
+/// separate inputs and only one of them was being checked.
+///
+/// Why this is not [`validate_file_name`]: that one is the rule for a name a
+/// *user typed*, and it also bans `* ? " < > |`, which are legal on POSIX and
+/// would refuse a legitimate file on a developer scan. The rule here is
+/// narrower and is exactly the escape surface —
+///
+/// * empty, `.`, `..` — climb out or name the parent;
+/// * `/` and `\\` — both are separators on Windows, and this code cannot know
+///   which platform wrote the row, so neither is ever a name character
+///   (the same discipline as `elevation::launch`);
+/// * `:` — `Path::join` replaces the whole base when the joined path carries a
+///   drive prefix, so `C:evil` escapes even without a separator; it is also
+///   the alternate-data-stream separator;
+/// * NUL — truncates the path at the syscall boundary.
+///
+/// A scan this build produced can never contain one: Win32 directory entries
+/// cannot hold a separator, a colon or a NUL, and `.`/`..` are filtered by
+/// [`crate::scan::windows::metadata::RawEntry::is_dot_entry`]. A row that does
+/// contain one came from somewhere else — an imported `.omniscan` package is
+/// the supported way for a scan database written by another machine to reach
+/// this one.
+pub fn is_safe_indexed_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
 
 /// A relative path with every traversal component removed, `/`-separated.
@@ -495,6 +538,45 @@ mod tests {
         assert_eq!(sanitise_relative("..\\..\\etc\\passwd"), "etc/passwd");
         assert_eq!(sanitise_relative("./a//b"), "a/b");
         assert_eq!(sanitise_relative(""), "");
+    }
+
+    #[test]
+    fn an_indexed_name_that_could_escape_a_destination_is_refused() {
+        for good in ["report.txt", "a b.txt", "Ünïcode", "...", "..a", "a..", "-"] {
+            assert!(is_safe_indexed_name(good), "{good:?} is a plain file name");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escaped.txt",
+            "..\\escaped.txt",
+            "sub/child.txt",
+            "sub\\child.txt",
+            // `Path::join` throws the base away when the joined path carries a
+            // drive prefix, so a colon escapes with no separator at all.
+            "C:evil.exe",
+            "C:\\Windows\\evil.exe",
+            "name:stream",
+            "nul\0byte",
+        ] {
+            assert!(
+                !is_safe_indexed_name(bad),
+                "{bad:?} can name something other than a child of the destination"
+            );
+        }
+    }
+
+    /// The rule is narrower than [`validate_file_name`] on purpose: those extra
+    /// characters are legal on POSIX and cannot escape a destination, so
+    /// applying the typed-name rule to database rows would refuse legitimate
+    /// files on a developer scan without closing anything.
+    #[test]
+    fn the_indexed_name_rule_is_narrower_than_the_typed_name_rule() {
+        for legal_on_posix in ["a*b", "a?b", "a\"b", "a<b", "a>b", "a|b"] {
+            assert!(is_safe_indexed_name(legal_on_posix));
+            assert!(validate_file_name(legal_on_posix).is_err());
+        }
     }
 
     #[test]

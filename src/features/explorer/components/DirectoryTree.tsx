@@ -54,6 +54,13 @@ export function DirectoryTree({ className }: { className?: string }) {
     return next;
   }, [opened, closed, ancestry.data, state.scopeId]);
   const [search, setSearch] = useState("");
+  // Roving tabIndex target: the node the user last arrow-keyed to or clicked,
+  // independent of `state.scopeId` (the workspace's drilled-in scope). Before
+  // this, tabIndex was derived from `selected` (scope-driven), so tabbing out
+  // of the tree and back always landed on the scoped node instead of wherever
+  // the user had actually been navigating - `null` means "nothing yet",
+  // which falls back to the selected node in TreeNode.
+  const [focusedId, setFocusedId] = useState<number | null>(null);
 
   const toggle = useCallback(
     (id: number, open?: boolean) => {
@@ -86,7 +93,11 @@ export function DirectoryTree({ className }: { className?: string }) {
     const id = Number(item.dataset.nodeId);
     const isBranch = item.getAttribute("aria-expanded") !== null;
     const isOpen = item.getAttribute("aria-expanded") === "true";
-    const focusAt = (i: number) => items[Math.max(0, Math.min(items.length - 1, i))]?.focus();
+    const focusAt = (i: number) => {
+      const target = items[Math.max(0, Math.min(items.length - 1, i))];
+      target?.focus();
+      if (target) setFocusedId(Number(target.dataset.nodeId));
+    };
     switch (event.key) {
       case "ArrowDown":
         event.preventDefault();
@@ -117,6 +128,7 @@ export function DirectoryTree({ className }: { className?: string }) {
           const parentId = Number(item.dataset.parentId);
           const parent = items.find((el) => Number(el.dataset.nodeId) === parentId);
           parent?.focus();
+          if (parent) setFocusedId(parentId);
         }
         break;
       }
@@ -190,6 +202,8 @@ export function DirectoryTree({ className }: { className?: string }) {
                 onSelect={setScope}
                 onOpenFile={(e) => drillToFiles({ nameContains: e.node.name }, e.node.parentId)}
                 partial={root.data.partial}
+                focusedId={focusedId}
+                onFocusNode={setFocusedId}
                 isRoot
               />
             ))}
@@ -213,6 +227,10 @@ interface TreeNodeProps {
   onSelect: (id: number | null) => void;
   onOpenFile: (entry: NodeEntry) => void;
   partial: boolean;
+  /** The node id currently holding the roving tabIndex; `null` if none yet. */
+  focusedId: number | null;
+  /** Reports a node as the new roving-tabIndex target (arrow-key move or click). */
+  onFocusNode: (id: number) => void;
   isRoot?: boolean;
 }
 
@@ -229,6 +247,8 @@ function TreeNode({
   onSelect,
   onOpenFile,
   partial,
+  focusedId,
+  onFocusNode,
   isRoot = false,
 }: TreeNodeProps) {
   const { node } = entry;
@@ -236,6 +256,12 @@ function TreeNode({
   const isBranch = node.objectType !== "file";
   const isOpen = isBranch && expanded.has(id);
   const selected = isRoot ? scopeId === null || scopeId === 1 : scopeId === id;
+  // Roving tabIndex follows the last-focused node, not the workspace scope -
+  // otherwise Tab-ing away and back would always land on the scoped node
+  // regardless of where arrow-key navigation had actually left focus. Only
+  // fall back to `selected` before the user has moved focus in the tree at
+  // all (fresh mount, or after a route restore).
+  const isFocusTarget = focusedId === null ? selected : focusedId === id;
   const size = entrySize(entry, sizeMode);
   const bytes = sizeValue(size);
   const fraction = parentBytes > 0 ? Math.min(1, bytes / parentBytes) : 0;
@@ -248,7 +274,7 @@ function TreeNode({
     <li role="none">
       <div
         role="treeitem"
-        tabIndex={selected ? 0 : -1}
+        tabIndex={isFocusTarget ? 0 : -1}
         data-node-id={id}
         data-parent-id={parentId ?? ""}
         aria-level={level}
@@ -256,7 +282,11 @@ function TreeNode({
         aria-selected={selected}
         aria-label={`${label}, ${size.pending ? "size pending" : formatSize(size)}${errors > 0 ? `, ${formatCount(errors)} errors` : ""}`}
         title={node.displayPath}
-        onClick={() => (isBranch ? onSelect(isRoot ? null : id) : onOpenFile(entry))}
+        onClick={() => {
+          onFocusNode(id);
+          if (isBranch) onSelect(isRoot ? null : id);
+          else onOpenFile(entry);
+        }}
         className={cn(
           "group focus-visible:ring-ring/50 relative flex h-7 min-w-0 cursor-default items-center gap-1 rounded-md pr-2 outline-none select-none focus-visible:ring-[3px]",
           selected ? "bg-secondary text-secondary-foreground" : "hover:bg-accent/60",
@@ -328,6 +358,8 @@ function TreeNode({
           onSelect={onSelect}
           onOpenFile={onOpenFile}
           partial={partial}
+          focusedId={focusedId}
+          onFocusNode={onFocusNode}
         />
       )}
     </li>
@@ -345,6 +377,8 @@ interface TreeChildrenProps {
   onSelect: (id: number | null) => void;
   onOpenFile: (entry: NodeEntry) => void;
   partial: boolean;
+  focusedId: number | null;
+  onFocusNode: (id: number) => void;
 }
 
 function TreeChildren({ parent, level, partial, ...rest }: TreeChildrenProps) {
@@ -361,14 +395,35 @@ function TreeChildren({ parent, level, partial, ...rest }: TreeChildrenProps) {
   const overflow = total !== null && total > LIMITS.treeMaxLoaded && pageCount >= maxPages;
   const parentBytes = sizeValue(entrySize(parent, rest.sizeMode));
 
+  // A `role="group"` subgroup may only own `treeitem` (or nested `group`)
+  // children per the treeview's required-children contract - axe walks past
+  // any `role="none"`/`role="presentation"` wrapper (transparent - the same
+  // mechanism a real TreeNode's `<li role="none">` relies on) but stops at
+  // the first *other* role it finds and requires it to be treeitem/group.
+  // That ruled out a bare `<li>` (implicit "listitem"), and - less obviously
+  // - a roleless `<div>` too (its computed role is "generic", which is a
+  // real, non-transparent role for this check, not the same as "none"). So
+  // every row below, including the "show more"/"browse all" action row, gets
+  // the same `li[role="none"] > [role="treeitem"]` shape as a real node (see
+  // TreeNode) - it's also the APG-documented way to represent a pagination
+  // control inside a treeview, not just a workaround. The loading/error/
+  // empty rows are additionally `aria-disabled` since they carry no
+  // selectable content; the action row isn't, since its nested <Button> is
+  // the real, independently focusable control (see the comment below).
   if (first?.isPending) {
     return (
       <ul role="group" className="py-0.5" style={{ paddingLeft: `${(level - 1) * 14 + 8}px` }}>
-        <li
-          className="text-muted-foreground flex h-6 items-center gap-1 text-[11px]"
-          aria-busy="true"
-        >
-          <Loader2 aria-hidden="true" className="size-3 animate-spin" /> Loading…
+        <li role="none">
+          <div
+            role="treeitem"
+            aria-disabled="true"
+            aria-selected="false"
+            aria-busy="true"
+            tabIndex={-1}
+            className="text-muted-foreground flex h-6 items-center gap-1 text-[11px]"
+          >
+            <Loader2 aria-hidden="true" className="size-3 animate-spin" /> Loading…
+          </div>
         </li>
       </ul>
     );
@@ -376,8 +431,19 @@ function TreeChildren({ parent, level, partial, ...rest }: TreeChildrenProps) {
   if (first?.isError) {
     return (
       <ul role="group" style={{ paddingLeft: `${(level - 1) * 14 + 8}px` }}>
-        <li role="alert" className="text-destructive h-6 truncate text-[11px] leading-6">
-          {toAppError(first.error).message}
+        <li role="none">
+          {/* aria-live (rather than role="alert", which can't combine with
+              role="treeitem") still gets the error announced immediately. */}
+          <div
+            role="treeitem"
+            aria-disabled="true"
+            aria-selected="false"
+            aria-live="assertive"
+            tabIndex={-1}
+            className="text-destructive h-6 truncate text-[11px] leading-6"
+          >
+            {toAppError(first.error).message}
+          </div>
         </li>
       </ul>
     );
@@ -386,8 +452,16 @@ function TreeChildren({ parent, level, partial, ...rest }: TreeChildrenProps) {
   if (items.length === 0) {
     return (
       <ul role="group" style={{ paddingLeft: `${(level - 1) * 14 + 8}px` }}>
-        <li className="text-muted-foreground h-6 text-[11px] leading-6 italic">
-          {partial ? "Not enumerated yet" : "Empty"}
+        <li role="none">
+          <div
+            role="treeitem"
+            aria-disabled="true"
+            aria-selected="false"
+            tabIndex={-1}
+            className="text-muted-foreground h-6 text-[11px] leading-6 italic"
+          >
+            {partial ? "Not enumerated yet" : "Empty"}
+          </div>
         </li>
       </ul>
     );
@@ -407,26 +481,33 @@ function TreeChildren({ parent, level, partial, ...rest }: TreeChildrenProps) {
       ))}
       {(canLoadMore || overflow) && (
         <li role="none" style={{ paddingLeft: `${(level - 1) * 14 + 24}px` }}>
-          {canLoadMore ? (
-            <Button
-              variant="link"
-              size="sm"
-              className="h-6 px-1 text-[11px]"
-              onClick={() => setPageCount((n) => n + 1)}
-            >
-              Show more ({formatCount((total ?? 0) - loadedRows)} remaining)
-            </Button>
-          ) : (
-            <Button
-              variant="link"
-              size="sm"
-              className="h-6 px-1 text-[11px]"
-              onClick={() => drillToFiles({}, parentId)}
-              title="The tree shows the largest 1,000 entries; the Files view pages through everything."
-            >
-              Browse all {formatCount(total ?? 0)} in Files
-            </Button>
-          )}
+          {/* The wrapper gives the button a valid role="treeitem" ancestor;
+              the <Button> itself stays the real interactive, Tab-focusable
+              control (deliberately outside the roving arrow-key set, same as
+              before this fix - see bounded-requests.test.tsx, which finds it
+              by its own role="button", not through the wrapper). */}
+          <div role="treeitem" aria-selected="false" tabIndex={-1}>
+            {canLoadMore ? (
+              <Button
+                variant="link"
+                size="sm"
+                className="h-6 px-1 text-[11px]"
+                onClick={() => setPageCount((n) => n + 1)}
+              >
+                Show more ({formatCount((total ?? 0) - loadedRows)} remaining)
+              </Button>
+            ) : (
+              <Button
+                variant="link"
+                size="sm"
+                className="h-6 px-1 text-[11px]"
+                onClick={() => drillToFiles({}, parentId)}
+                title="The tree shows the largest 1,000 entries; the Files view pages through everything."
+              >
+                Browse all {formatCount(total ?? 0)} in Files
+              </Button>
+            )}
+          </div>
         </li>
       )}
     </ul>

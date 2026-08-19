@@ -46,15 +46,18 @@ describe("explorer never requests unbounded data (2M-row backend)", () => {
     // Tree: root expanded lazily; the root has 80,200 children but only one page is loaded.
     const tree = await screen.findByRole("tree", { name: "Folder tree" });
     await within(tree).findByText("dir-2");
-    const rendered = within(tree).getAllByRole("treeitem");
-    expect(rendered.length).toBeLessThanOrEqual(LIMITS.treePage + 1);
+    // "Show more" is itself a role="treeitem" (the ARIA treeview pattern for
+    // a pagination control - see DirectoryTree.tsx), so it's excluded here
+    // by name: this assertion is about bounded *data* rows, not the control
+    // that requests more of them.
+    const dataRows = () =>
+      within(tree)
+        .getAllByRole("treeitem")
+        .filter((el) => !/^Show more|^Browse all/.test(el.textContent ?? ""));
+    expect(dataRows().length).toBeLessThanOrEqual(LIMITS.treePage + 1);
     // "Show more" loads exactly one more bounded page.
     await user.click(within(tree).getByRole("button", { name: /Show more/ }));
-    await waitFor(() =>
-      expect(within(tree).getAllByRole("treeitem").length).toBeLessThanOrEqual(
-        LIMITS.treePage * 2 + 1,
-      ),
-    );
+    await waitFor(() => expect(dataRows().length).toBeLessThanOrEqual(LIMITS.treePage * 2 + 1));
     const treeCalls = calls.filter((c) => c.method === "listChildren");
     for (const c of treeCalls)
       expect(c.requested).toBeLessThanOrEqual(
@@ -158,7 +161,9 @@ describe("explorer never requests unbounded data (2M-row backend)", () => {
     renderApp(backend, `#/scans/${BIG_SCAN_ID}/treemap`);
 
     // Treemap: at most treemapTiles top-level tiles (+ "Other") and a handful of nested pages.
-    const svg = await screen.findByRole("img", { name: /Treemap of/ });
+    // role="group", not "img": the tiles inside are real, focusable
+    // role="button" controls, so the container can't claim them presentational.
+    const svg = await screen.findByRole("group", { name: /Treemap of/ });
     await waitFor(() => expect(within(svg).getAllByRole("button").length).toBeGreaterThan(5));
     expect(within(svg).getAllByRole("button").length).toBeLessThanOrEqual(LIMITS.treemapTiles + 1);
     expect(screen.getAllByText(/Other \(80,160 more\)/).length).toBeGreaterThan(0);
