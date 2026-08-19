@@ -1,8 +1,15 @@
+import type { QueryClient } from "@tanstack/react-query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { useBackend } from "@/lib/backend";
-import type { OperationEvent, OperationPlan, OperationRecord, PageRequest } from "@/lib/tauri";
+import type {
+  OperationEvent,
+  OperationKindId,
+  OperationPlan,
+  OperationRecord,
+  PageRequest,
+} from "@/lib/tauri";
 import { isActiveOperation } from "@/lib/tauri";
 
 /** Page sizes. Nothing here ever asks for "all items". */
@@ -23,6 +30,42 @@ export const operationKeys = {
   items: (operationId: string, page: PageRequest) =>
     [...operationKeys.all, "items", operationId, page] as const,
 };
+
+/** What `useLastStartedOperation` broadcasts; not a server-shaped record. */
+export interface StartedOperation {
+  operationId: string;
+  kind: OperationKindId;
+}
+
+/**
+ * Backing store for `useLastStartedOperation`, deliberately outside
+ * TanStack Query's own cache. It first lived as a query under
+ * `operationKeys.all`, but `useOperationEvents`'s state-change handler calls
+ * `invalidateQueries({ queryKey: operationKeys.all })` on every finish —
+ * which triggered this query's (dummy) `queryFn` and wiped the just-started
+ * announcement back to `null` the instant the batch completed. Keying it off
+ * the `QueryClient` instance in a `WeakMap` gives it the same per-app/per-test
+ * isolation a query would have, without going anywhere near invalidation.
+ */
+const lastStartedStore = new WeakMap<
+  QueryClient,
+  { value: StartedOperation | null; listeners: Set<() => void> }
+>();
+
+function lastStartedEntry(client: QueryClient) {
+  let entry = lastStartedStore.get(client);
+  if (!entry) {
+    entry = { value: null, listeners: new Set() };
+    lastStartedStore.set(client, entry);
+  }
+  return entry;
+}
+
+function setLastStarted(client: QueryClient, value: StartedOperation): void {
+  const entry = lastStartedEntry(client);
+  entry.value = value;
+  for (const listener of entry.listeners) listener();
+}
 
 /** What this build can offer, so the menu never shows an action that must fail. */
 export function useOperationCapabilities(forPath: string | null = null) {
@@ -74,6 +117,11 @@ export function usePreviewOperation() {
 /**
  * Runs a plan the user has already seen and confirmed. Separate from the
  * preview mutation on purpose: a confirmation must map to exactly one call.
+ *
+ * Also records the batch as the "last started" operation, so a
+ * route-independent announcement can name it — see `useLastStartedOperation`.
+ * Every confirm path runs through this one hook, so nothing that starts a
+ * batch can silently skip the announcement.
  */
 export function useExecuteOperation() {
   const backend = useBackend();
@@ -82,9 +130,29 @@ export function useExecuteOperation() {
     mutationFn: (operationId: string) => backend.executeOperation(operationId),
     onSuccess: (record) => {
       client.setQueryData(operationKeys.operation(record.operationId), record);
+      setLastStarted(client, { operationId: record.operationId, kind: record.kind.kind });
       void client.invalidateQueries({ queryKey: operationKeys.journal() });
     },
   });
+}
+
+/**
+ * The operation a confirm dialog most recently started, so an announcement
+ * mounted anywhere can read it. Combined with `useOperation`, which reads the
+ * record `useOperationEvents` keeps patched, this is how a route-independent
+ * "it started" toast can show live progress even while the component that
+ * confirmed the batch has since unmounted.
+ */
+export function useLastStartedOperation(): StartedOperation | null {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    (onStoreChange) => {
+      const entry = lastStartedEntry(client);
+      entry.listeners.add(onStoreChange);
+      return () => entry.listeners.delete(onStoreChange);
+    },
+    () => lastStartedEntry(client).value,
+  );
 }
 
 export function useCancelOperation() {
