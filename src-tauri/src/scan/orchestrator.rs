@@ -43,6 +43,27 @@ use super::traits::Scanner;
 /// Legacy alias kept for callers written against Phase 00.
 pub type ScanManagerConfig = ScanResourceConfig;
 
+/// Terminal sessions kept in the in-memory registry after they finish.
+///
+/// A finished scan's authoritative record is its catalog row: `complete_session`
+/// writes the counters there straight from the scan database. The `Session`
+/// struct is therefore a *cache* once the scan is terminal — it exists so the
+/// dashboard can still show a scan that has just finished, and so `cancel` and
+/// `summary` can answer from memory rather than the catalog.
+///
+/// Keeping every one of them for the process lifetime retained each scan's
+/// target, display name, progress, metrics, failure and `JoinHandle` forever,
+/// and grew `ScanDiagnostics.sessions` — which the UI polls every two seconds —
+/// without bound. The registration cap counts only *non-terminal* sessions, so
+/// it never bounded this. Raising that cap would not fix it either; the fix is
+/// to stop retaining records the catalog already owns.
+///
+/// Evicting a terminal session loses nothing a caller can observe:
+/// `summary`/`list_summaries` fall back to `ScanSummary::from_catalog`, and
+/// `cancel` still answers with the recorded terminal state (or `SCAN_NOT_ACTIVE`
+/// for a scan the catalog has as live) rather than `SCAN_NOT_FOUND`.
+pub const TERMINAL_SESSION_RETENTION: usize = 8;
+
 // ---------------------------------------------------------------------------
 // Event sink
 // ---------------------------------------------------------------------------
@@ -149,6 +170,10 @@ struct Session {
     last_heartbeat: Mutex<Option<Instant>>,
     failure: Mutex<Option<AppError>>,
     completed_at: Mutex<Option<i64>>,
+    /// Order in which this session reached a terminal state; 0 while live.
+    /// `completed_at` is millisecond wall-clock and ties, so retention needs a
+    /// sequence it can order strictly.
+    retired_seq: AtomicU64,
     done: (Mutex<bool>, Condvar),
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -295,6 +320,16 @@ impl Session {
         }
     }
 
+    /// Adopt the counters the pipeline has published so far. Called from the
+    /// pipeline's own throttled progress callback, which is what keeps
+    /// `ScanSessionSnapshot.metrics` truthful while the scan is still running:
+    /// before this, `self.metrics` was written once, after `producer.join()`,
+    /// so every snapshot taken during a scan reported zeros.
+    fn adopt_live_metrics(&self) {
+        let live = self.progress.metrics();
+        *self.metrics.lock().unwrap_or_else(PoisonError::into_inner) = live;
+    }
+
     fn mark_done(&self) {
         let (lock, cv) = &self.done;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
@@ -324,6 +359,9 @@ pub struct ScanManager {
     events: Arc<dyn ScanEventSink>,
     sessions: Mutex<HashMap<ScanId, Arc<Session>>>,
     id_counter: AtomicU64,
+    /// Stamps the order in which sessions retire, so retention can keep the
+    /// most recently finished ones (see [`TERMINAL_SESSION_RETENTION`]).
+    retire_counter: AtomicU64,
     /// Owner-enrichment providers used for the `Enriching` phase when a
     /// scan asks for owners (Admin profile / custom toggle).
     owner_enricher: Arc<dyn OwnerEnricher>,
@@ -375,6 +413,7 @@ impl ScanManager {
             events,
             sessions: Mutex::new(HashMap::new()),
             id_counter: AtomicU64::new(0),
+            retire_counter: AtomicU64::new(0),
             owner_enricher,
             sid_resolver,
         }
@@ -467,6 +506,10 @@ impl ScanManager {
         // two callers cannot both pass the concurrency check.
         let (session, db_path) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            // Registration is the only moment the registry can grow, so it is
+            // where the terminal-session cache is trimmed back to its retention
+            // window. Nothing else in the process ever removed one.
+            evict_retired_sessions(&mut sessions, TERMINAL_SESSION_RETENTION);
             let active = sessions
                 .values()
                 .filter(|s| !s.state().is_terminal())
@@ -520,6 +563,7 @@ impl ScanManager {
                 last_heartbeat: Mutex::new(None),
                 failure: Mutex::new(None),
                 completed_at: Mutex::new(None),
+                retired_seq: AtomicU64::new(0),
                 done: (Mutex::new(false), Condvar::new()),
                 handle: Mutex::new(None),
             });
@@ -664,6 +708,11 @@ impl ScanManager {
 
             let progress = Arc::clone(&s.progress);
             let mut on_progress = |_: &ScanProgress| {
+                // The pipeline has just refreshed its counters on this same
+                // throttle; copy them into the session so the dashboard and
+                // the diagnostics export see a running scan's real queue depth
+                // and backpressure instead of zeros (Phase 15 item 4).
+                s.adopt_live_metrics();
                 manager.heartbeat(&s, false);
                 manager.emit(ScanEventKind::Progress, &s);
             };
@@ -880,6 +929,12 @@ impl ScanManager {
             .completed_at
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(completed_at);
+        // Stamped before the state flips so a pruner that observes a terminal
+        // session always sees a non-zero sequence to order it by.
+        session.retired_seq.store(
+            self.retire_counter.fetch_add(1, Ordering::SeqCst) + 1,
+            Ordering::SeqCst,
+        );
         session.set_state(state);
 
         // Catalog row: counters from the database (authoritative), state from
@@ -1016,7 +1071,10 @@ impl ScanManager {
             .ok_or_else(|| Self::not_found(scan_id))
     }
 
-    /// Live sessions only (queued/running/finished in this process).
+    /// Registered sessions: every non-terminal one plus the most recently
+    /// finished ones. Bounded by `max_registered_scans +
+    /// TERMINAL_SESSION_RETENTION`, which is what keeps the diagnostics payload
+    /// the UI polls from growing with every scan the process has ever run.
     pub fn list_sessions(&self) -> Vec<ScanSessionSnapshot> {
         let mut out: Vec<_> = self
             .sessions
@@ -1084,8 +1142,10 @@ impl ScanManager {
         Some(session.state())
     }
 
-    /// Drop finished sessions from the in-memory registry (their catalog rows
-    /// remain). Returns how many were removed.
+    /// Drop *every* finished session from the in-memory registry (their catalog
+    /// rows remain). Returns how many were removed. The retention window is
+    /// applied automatically on registration; this is the unconditional sweep,
+    /// for shutdown and for tests that want an empty registry.
     pub fn prune_finished(&self) -> usize {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let before = sessions.len();
@@ -1093,9 +1153,44 @@ impl ScanManager {
         before - sessions.len()
     }
 
+    /// Terminal sessions currently cached. Non-terminal ones are never evicted.
+    pub fn retired_count(&self) -> usize {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|s| s.state().is_terminal())
+            .count()
+    }
+
     fn not_found(scan_id: &ScanId) -> AppError {
         AppError::validation("SCAN_NOT_FOUND", format!("Scan {scan_id} not found"))
     }
+}
+
+/// Keep at most `keep` terminal sessions, the most recently retired ones.
+/// Returns how many were dropped.
+///
+/// Dropping a `Session` also drops its `JoinHandle`, which detaches a runner
+/// thread that has already returned (`complete_session` is the last thing it
+/// does), so nothing is left running and nothing is joined twice.
+fn evict_retired_sessions(sessions: &mut HashMap<ScanId, Arc<Session>>, keep: usize) -> usize {
+    let mut retired: Vec<(u64, ScanId)> = sessions
+        .iter()
+        .filter(|(_, s)| s.state().is_terminal())
+        .map(|(id, s)| (s.retired_seq.load(Ordering::SeqCst), id.clone()))
+        .collect();
+    if retired.len() <= keep {
+        return 0;
+    }
+    // Newest first, so `skip(keep)` is exactly the tail to forget.
+    retired.sort_unstable_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+    let mut removed = 0;
+    for (_, scan_id) in retired.into_iter().skip(keep) {
+        sessions.remove(&scan_id);
+        removed += 1;
+    }
+    removed
 }
 
 /// How often a parked writer thread re-checks the resume/cancel flags.
