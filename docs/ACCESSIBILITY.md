@@ -1,0 +1,230 @@
+# Accessibility — verification record
+
+Phase 16. This is the manual half of the acceptance criterion: what was checked
+by hand, on what, and what the automated suite cannot reach. The automated half
+lives in `src/app/__tests__/accessibility.test.tsx` (axe-core over every major
+route) and `src/components/__tests__/token-contrast.test.ts` (computed WCAG
+ratios for the design tokens).
+
+Everything below is a measurement. Where a number appears, it was computed or
+read off a running build, not estimated.
+
+## Environment
+
+|                 |                                                              |
+| --------------- | ------------------------------------------------------------ |
+| Date            | 2026-08-19                                                   |
+| Build           | `feat/phase-16-accessibility`, vite dev server, mock backend |
+| Engine          | Chromium via Playwright                                      |
+| Shipping engine | WebView2 (Chromium) on Windows — see the caveat at the end   |
+| Window floor    | `tauri.conf.json`: `minWidth: 1024`, `minHeight: 700`        |
+
+## Automated coverage, and its limits
+
+`expectNoAxeViolations()` runs the WCAG 2.1 A/AA ruleset over each route at
+1280px and again at the 1024px floor, plus every scan-workspace view.
+
+Two rule families are **disabled deliberately**, because jsdom has no layout
+engine and they would otherwise report false passes:
+
+- `color-contrast` — needs composited colours; jsdom returns unresolved values.
+  Covered instead by `token-contrast.test.ts`, which parses `globals.css` and
+  computes the ratios directly.
+- `target-size` — every element measures 0×0 in jsdom, so the rule can never
+  fail. Covered by the manual measurement below.
+
+A rule that cannot fail is worse than no rule, because it looks like coverage.
+
+## Viewport and scaling matrix
+
+UX_SPEC §17 lists physical resolutions and scale factors. Layout only ever sees
+CSS pixels, so the matrix collapses: 3840×2160 at 200% _is_ a 1920px viewport.
+The binding case is therefore the smallest CSS viewport, not the longest list
+entry.
+
+| Physical × scaling           | CSS viewport | Horizontal scroll  | Result |
+| ---------------------------- | ------------ | ------------------ | ------ |
+| 1024×700 @100% (app minimum) | 1024×700     | none, 12/12 routes | pass   |
+| 1024×768 @100%               | 1024×768     | none, 15/15 routes | pass   |
+| 1366×768 @100%               | 1366×768     | none               | pass   |
+| 1920×1080 @125%              | 1536×864     | none               | pass   |
+| 2560×1440 @150%              | 1707×960     | none               | pass   |
+| 2560×1440 @125%              | 2048×1152    | none               | pass   |
+| 3840×2160 @150%              | 2560×1440    | none               | pass   |
+| 3840×2160 @200%              | 1920×1080    | none               | pass   |
+
+Measured by walking every route and comparing `documentElement.scrollWidth`
+against `clientWidth`, plus collecting any element whose right edge passed the
+viewport.
+
+**The acceptance criterion says 1024×768, but the app permits 1024×700.**
+`minHeight` is 700, so a user can make the window 68px shorter than the tested
+floor. That case was measured too and is clean; the criterion simply does not
+describe the real minimum.
+
+One route (scan workspace → Overview) has content extending past the right edge
+at 1024px. It sits inside an `overflow-auto` panel and every control in it stays
+reachable, so it is horizontal scrolling _within a panel_, which UX_SPEC §3
+prescribes for the narrow tier — not page-level breakage.
+
+### Target size
+
+At the 1024×700 minimum, all 40 treemap tiles measure ≥24×24px, meeting
+WCAG 2.5.8 (Target Size, Minimum). This is the case most at risk, since treemap
+tiles shrink with the viewport.
+
+## Manual keyboard review
+
+Performed against a running build. "Verified" means the key was pressed and the
+resulting focus or state was read from the live DOM.
+
+### Application shell
+
+| Key                | Behaviour                                                      | Verified |
+| ------------------ | -------------------------------------------------------------- | -------- |
+| Tab (from load)    | Focus lands on "Skip to main content", which becomes visible   | yes      |
+| Enter on skip link | Focus moves to `<main>`; the hash route is preserved           | yes      |
+| Tab                | Walks the nav rail; active route carries `aria-current="page"` | yes      |
+| Ctrl/Cmd+B         | Toggles rail expand/collapse; state persists                   | yes      |
+
+The skip link's focus move is scripted rather than left to fragment navigation,
+because a repeat click with an unchanged hash is a no-op in real browsers.
+Crucially it does **not** rewrite `location.hash` — that would hand `#main` to
+the hash router and navigate the app away.
+
+### Directory tree — WAI-ARIA treeview
+
+`role="tree"` / `treeitem` / `group`, with `aria-level`, `aria-expanded`,
+`aria-selected`, and a roving tabindex giving the tree one primary tab stop.
+
+| Key           | Behaviour                                              |
+| ------------- | ------------------------------------------------------ |
+| ↑ / ↓         | Previous / next visible node                           |
+| →             | Expand a collapsed branch, else descend to first child |
+| ←             | Collapse an open branch, else ascend to parent         |
+| Home / End    | First / last visible node                              |
+| Enter / Space | Activate (scope to folder, or reveal file in Files)    |
+
+Type-ahead (jump to the next node by first character) is **not implemented**.
+The APG lists it as optional for treeview, and the tree is fully operable
+without it, so it is recorded here as a known gap rather than silently omitted.
+
+### Files grid
+
+`role="grid"`, virtualized. `aria-rowindex` carries the absolute dataset index,
+not the virtual-window offset, so announced positions stay correct while
+scrolling.
+
+| Key               | Behaviour                                        |
+| ----------------- | ------------------------------------------------ |
+| ↑ / ↓             | Move row focus                                   |
+| Shift+↑ / ↓       | Extend range selection from the anchor           |
+| Shift+Home / End  | Extend selection to first / last row of the page |
+| PageUp / PageDown | Move focus one viewport of rows                  |
+| Home / End        | First / last row on the page                     |
+| Space             | Toggle selection on the focused row              |
+| Enter             | Activate (drill into a directory)                |
+| Ctrl/Cmd+A        | Select all rows on the page                      |
+| Escape            | Clear selection                                  |
+
+### Dialogs and batch operations
+
+Every modal is Radix-backed (`components/ui/dialog.tsx`, `sheet.tsx`), so focus
+trap, Escape, scroll lock, `aria-modal` and focus restoration are structural
+rather than reimplemented per dialog. No hand-rolled modal exists.
+
+Add Location: opening moves focus to the dialog container — permitted by the
+ARIA authoring practices, and what causes the dialog to be announced — and one
+Tab reaches the first control. Verified in a real browser.
+
+Batch operations are keyboard-complete end to end: select in the grid →
+open the preview → confirm → observe progress. Progress is now observable from
+any route (see below), which it was not before this phase.
+
+### AI Analyst
+
+Streaming responses use `aria-live="off"` while pending and `"polite"` once
+settled, so a screen reader hears the finished answer once rather than every
+token. This satisfies UX_SPEC §16's requirement to announce without excessive
+chatter.
+
+## Contrast
+
+Computed from `globals.css` at test time — no colour values are hardcoded in the
+tests, so a future token edit recomputes and fails rather than silently shipping.
+
+Method: parse `oklch()` → OKLab → linear sRGB (Ottosson's matrices) → gamma sRGB
+→ alpha-composite over the real backdrop → WCAG relative luminance → ratio.
+
+**Alpha compositing happens in gamma space, not linear-light.** This is not a
+detail: an earlier pass composited in linear space and produced wrong numbers for
+every translucent pair, both overstating some failures and inventing others. The
+test suite pins the model with the known result that 50% black over white is
+`#808080` (≈3.98:1), and it was confirmed against real composited canvas pixels
+(`rgb(127,127,127)`).
+
+| Pair                                       | Before             | After              | Minimum |
+| ------------------------------------------ | ------------------ | ------------------ | ------- |
+| Focus ring vs background — light / dark    | 1.84 / 2.06        | 3.66 / 3.89        | 3.0     |
+| Focus ring vs card — light / dark          | 1.86 / 2.06        | 3.71 / 3.81        | 3.0     |
+| Destructive button ring — light / dark     | 1.77 / 1.45        | 4.22 / 3.51        | 3.0     |
+| `--input` boundary — light / dark          | 1.27 / 1.54        | 3.40 / 3.27        | 3.0     |
+| Destructive button text — dark             | 3.41               | 5.53               | 4.5     |
+| Badge success / info / destructive — light | 3.30 / 3.45 / 3.99 | 5.13 / 5.26 / 4.68 | 4.5     |
+| Warning progress fill vs track — light     | 2.03               | 3.31               | 3.0     |
+
+### Two deliberate departures
+
+**`--border` sits at 2.01:1 (light) and is not held to 3:1.** WCAG 1.4.11 binds
+boundaries that are the _only_ means of identifying a control. `--border` draws
+card edges, table dividers and dialog outlines, where the surface is already
+distinguishable and cards additionally carry `shadow-sm` as a non-colour cue.
+Forcing 3:1 would put a heavy line around every card in the application. It was
+raised from 1.27:1, which genuinely was invisible.
+
+`--input` is a different case — it is the sole boundary of every form control —
+and does clear 3:1.
+
+**Dark `--destructive` was left alone; its foreground changed instead.** Lowering
+the background token fixes the solid button but breaks the already-passing
+inline destructive _text_ that uses the same token. The token's OKLCH lightness
+of 0.65 reads as mid-light, but its relative luminance is 0.245 — below the
+crossover where dark text beats light text — so a dark foreground reaches
+5.53:1 where pure white caps at 3.56:1.
+
+## Reduced motion
+
+Already implemented before this phase, and verified rather than rebuilt:
+`globals.css` reduces all animation and transition durations to `0.01ms` under
+`prefers-reduced-motion: reduce`.
+
+The `0.01ms` is load-bearing. `0` would suppress `animationend` / `transitionend`
+entirely, and Radix `Dialog` / `Sheet` wait for those events before unmounting —
+so a "cleaner" `animation: none` would strand dialogs mounted forever for exactly
+the users who asked for less motion.
+
+The universal selector covers the whole inventory: Radix enter/exit animations,
+skeleton shimmer, the indeterminate progress bar that runs for a scan's full
+duration, all 13 spinner sites, and tooltips.
+
+## Status is never colour alone
+
+Scan and run states pair an icon and a text label in `StatusBadge`. Ranking bars
+render their value as text with the coloured bar marked `aria-hidden`. Treemap
+tiles carry name and size in their accessible name. Duplicate-group tables are
+plain data tables with `<th scope="col">`.
+
+## What this does not cover
+
+- **Real assistive technology.** Nothing here was tested with NVDA, JAWS or
+  Narrator. axe checks that the markup permits a correct announcement; it cannot
+  tell you what a screen reader actually says.
+- **Windows.** Every measurement was taken on macOS Chromium. The app ships on
+  WebView2, which is Chromium — so the layout and ARIA results should transfer —
+  but Windows high-contrast mode, Narrator, and OS-level text scaling are
+  entirely unverified.
+- **Real user testing.** No one who depends on assistive technology has used
+  this build.
+- **Physical DPI.** Scaling was emulated as CSS-pixel viewports, which is what
+  layout responds to, but it does not reproduce subpixel rendering or how the
+  OS actually rasterises at 150%.
