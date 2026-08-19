@@ -1,5 +1,5 @@
-//! Scan orchestration integration tests (TEST_STRATEGY.md §5 "concurrency,
-//! cancellation, backpressure, recovery").
+//! Scan orchestration integration tests (TEST_STRATEGY.md §5 "Performance
+//! assertions"): concurrency, cancellation, backpressure and recovery.
 //!
 //! Everything here drives the real `ScanManager` / `run_pipeline` against real
 //! per-scan SQLite databases inside a `tempfile::tempdir()`, using the
@@ -1157,27 +1157,39 @@ fn restart_recovery_labels_incomplete_databases() {
 /// in-memory counting writer (no SQLite) to show that memory stays flat: the
 /// only bound is `queue_capacity_batches × batch_size` records in flight.
 ///
+/// Seed and batch size come from `fixtures::bench`, so the tree streamed here is
+/// byte-for-byte the tree the query benchmarks measure — previously this used
+/// seed 1 and the query benchmarks used 2026 and 7, so "the 2M fixture" meant
+/// three different trees. Nothing here touches SQLite, so there is no shared
+/// database file, only a shared definition of the data.
+///
 /// Ignored by default. Run manually, **in release**:
 ///
 /// ```text
-/// cargo test --release --test scan_pipeline -- --ignored
+/// cargo test --release --test scan_pipeline -- --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "2M-row benchmark; run manually with --release --ignored"]
 fn two_million_record_mock_scan_streams_with_flat_memory() {
-    let spec = FixtureSpec::large(1);
+    use omnispace_lib::fixtures::bench;
+
+    bench::assert_release_build();
+    let spec = FixtureSpec::large(bench::BENCH_SEED);
     let total = spec.total_rows();
     assert_eq!(total, 2_000_001);
+    let started = Instant::now();
     let (outcome, view) = run_generated_pipeline(
         spec,
         PipelineConfig {
-            batch_size: 2_000,
+            batch_size: bench::BENCH_BATCH_SIZE,
             queue_capacity_batches: 8,
             progress_interval: Duration::from_millis(250),
             ..PipelineConfig::default()
         },
         CountingWriter::default(),
     );
+
+    let elapsed = started.elapsed();
 
     assert_completed(outcome.state);
     assert_eq!(outcome.metrics.records_written, total);
@@ -1187,4 +1199,22 @@ fn two_million_record_mock_scan_streams_with_flat_memory() {
         "got {:?}",
         outcome.metrics
     );
+
+    // Printed, never asserted: absolute speed assertions are brittle across
+    // machines and CI runners (TEST_STRATEGY.md §5). The bound that *is*
+    // asserted is the queue depth above — that is the memory claim.
+    let secs = elapsed.as_secs_f64();
+    println!(
+        "streamed {total} records in {secs:.1}s = {:.0} records/s (batch {}, seed {})",
+        total as f64 / secs,
+        bench::BENCH_BATCH_SIZE,
+        bench::BENCH_SEED
+    );
+    match bench::rss_bytes() {
+        Some(bytes) => println!(
+            "peak-ish process RSS after streaming: {:.1} MiB",
+            bytes as f64 / 1_048_576.0
+        ),
+        None => println!("process RSS: not measured on this platform"),
+    }
 }
