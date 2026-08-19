@@ -234,7 +234,7 @@ fn read_stream(
         line.clear();
         let read = reader.read_line(&mut line).map_err(|err| {
             ai_error("AI_STREAM_FAILED", "The provider's response stopped early.")
-                .with_details(err.to_string())
+                .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
                 .retryable(true)
         })?;
         if read == 0 {
