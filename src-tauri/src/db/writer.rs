@@ -14,6 +14,7 @@ use crate::error::{AppError, AppResult};
 use crate::scan::{PipelineWriter, ScanSink};
 
 use super::codec::{enum_to_text, u64_from_db, u64_to_db};
+use super::retry::{with_retry, RetryPolicy};
 use super::scan_db::{read_metadata, ScanDb, SCAN_DB_SECONDARY_INDEXES};
 
 pub struct ScanWriter {
@@ -100,15 +101,32 @@ impl ScanWriter {
     }
 
     /// Insert one batch inside a single transaction.
+    ///
+    /// Retried on `DB_BUSY` only. A batch is one transaction, and SQLite never
+    /// half-applies a statement it refused to start, so a lock refusal leaves
+    /// nothing behind to conflict with the next attempt. If a commit somehow
+    /// did land, the retry hits the `nodes` primary key instead and fails as a
+    /// real error rather than silently double-writing -- `write_records` is the
+    /// one place a lost batch would fail the whole scan (`pipeline.rs` treats a
+    /// writer error as fatal), which is why the patience lives here.
     pub fn write_records(&mut self, batch: &[FileRecord]) -> AppResult<()> {
         if batch.is_empty() {
             return Ok(());
         }
+        let conn = self.db.connection_mut();
+        with_retry(RetryPolicy::default(), || Self::insert_records(conn, batch))?;
+        self.records_written += batch.len() as u64;
+        Ok(())
+    }
+
+    /// The transactional body of [`ScanWriter::write_records`], separated so it
+    /// can be re-run by the retry loop. Commits or leaves nothing.
+    fn insert_records(conn: &mut Connection, batch: &[FileRecord]) -> AppResult<()> {
         let mut files = 0i64;
         let mut folders = 0i64;
         let mut logical = 0i64;
         let mut allocated = 0i64;
-        let tx = self.db.connection_mut().transaction()?;
+        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO nodes (
@@ -155,16 +173,23 @@ impl ScanWriter {
             params![files, folders, logical, allocated],
         )?;
         tx.commit()?;
-        self.records_written += batch.len() as u64;
         Ok(())
     }
 
-    /// Insert scan errors (one transaction for the slice).
+    /// Insert scan errors (one transaction for the slice). Retried on
+    /// `DB_BUSY` for the same reason as [`ScanWriter::write_records`].
     pub fn write_errors(&mut self, errors: &[ScanErrorRecord]) -> AppResult<()> {
         if errors.is_empty() {
             return Ok(());
         }
-        let tx = self.db.connection_mut().transaction()?;
+        let conn = self.db.connection_mut();
+        with_retry(RetryPolicy::default(), || Self::insert_errors(conn, errors))?;
+        self.errors_written += errors.len() as u64;
+        Ok(())
+    }
+
+    fn insert_errors(conn: &mut Connection, errors: &[ScanErrorRecord]) -> AppResult<()> {
+        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO scan_errors (node_id, path, phase, os_code, message)
@@ -185,7 +210,6 @@ impl ScanWriter {
             params![errors.len() as i64],
         )?;
         tx.commit()?;
-        self.errors_written += errors.len() as u64;
         Ok(())
     }
 

@@ -28,6 +28,18 @@ const CATEGORY_TITLES: Record<AppError["category"], string> = {
   internal: "Unexpected error",
 };
 
+/**
+ * Titles for the few codes whose category headline would mislead. A full disk
+ * is a `filesystem` error and a lock conflict is a `database` one, but
+ * "Filesystem error" and "Storage error" both read as "something is broken"
+ * when the actual situation is ordinary and the user can act on it. Everything
+ * else is served fine by its category; this map stays small on purpose.
+ */
+const CODE_TITLES: Record<string, string> = {
+  DISK_FULL: "Not enough disk space",
+  DB_BUSY: "Storage is busy",
+};
+
 export function ErrorState({ error, title, onRetry, action, compact, className }: ErrorStateProps) {
   return (
     <StatePanel
@@ -36,7 +48,7 @@ export function ErrorState({ error, title, onRetry, action, compact, className }
       tone="destructive"
       compact={compact}
       className={className}
-      title={title ?? CATEGORY_TITLES[error.category]}
+      title={title ?? CODE_TITLES[error.code] ?? CATEGORY_TITLES[error.category]}
       description={
         <>
           <span>{error.message}</span>

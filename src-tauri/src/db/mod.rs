@@ -5,6 +5,7 @@ pub mod catalog;
 pub(crate) mod codec;
 pub mod migrations;
 pub mod paths;
+pub mod retry;
 pub mod scan_db;
 pub mod writer;
 
@@ -14,6 +15,7 @@ pub use catalog::{
 };
 pub use migrations::{apply_migrations, current_version, Migration};
 pub use paths::AppDirs;
+pub use retry::{is_lock_contention, with_retry, RetryPolicy};
 pub use scan_db::{
     latest_scan_db_version, NewScan, ScanDb, SCAN_DB_MIGRATIONS, SCAN_DB_SECONDARY_INDEXES,
 };
