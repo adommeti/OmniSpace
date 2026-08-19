@@ -81,6 +81,43 @@ describe("operation started announcement", () => {
    * the cache updates off the Operations route: it can only happen if that
    * hook is subscribed somewhere other than the (unmounted) Operations page.
    */
+  /**
+   * `useOperation`'s `refetchInterval` is a 15s backstop, not the mechanism.
+   * jsdom's clock is real here and no test runs for fifteen seconds, so the
+   * only thing that can move this figure inside the assertion window is
+   * `useOperationEvents` writing the event's record into the cache. If the
+   * backstop is ever shortened back toward the event cadence, this test stops
+   * proving anything -- which is the reason it says so here rather than
+   * asserting on a timer.
+   */
+  it("advances the progress figure from events alone, with no poll in the window", async () => {
+    const restore = stubGridViewport(600);
+    installMatchMedia(1920);
+    const backend = mock();
+    const user = userEvent.setup();
+    renderApp(backend, "#/scans/scan-completed-01/files");
+
+    await selectTwoRows(user);
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^recycle bin$/i }));
+    const preview = await screen.findByRole("dialog");
+    await user.click(within(preview).getByRole("button", { name: /^recycle bin$/i }));
+
+    // The record `executeOperation` returned is already in the cache, so the
+    // announcement opens at zero. Nothing has processed an item yet.
+    const status = await screen.findByText(/recycle bin started/i);
+    expect(status.textContent).toMatch(/0 of 2 done/);
+
+    act(() => backend.tick(1));
+
+    await waitFor(() =>
+      expect(screen.getByText(/recycle bin started/i).textContent).toMatch(/2 of 2 done/),
+    );
+
+    backend.dispose();
+    restore();
+  });
+
   it("marks the scan stale off the Operations route, once the batch finishes", async () => {
     const restore = stubGridViewport(600);
     installMatchMedia(1920);
