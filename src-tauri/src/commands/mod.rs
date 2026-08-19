@@ -45,12 +45,19 @@
 //!   exports (`export_scan`, `import_scan`, `export_csv`, `export_xlsx`,
 //!   `cancel_import_export`); events `importExport://progress` and
 //!   `importExport://state`.
+//! * `diagnostics` — the redacted diagnostics bundle (`export_diagnostics`).
+//!   The diagnostics *screen* needs nothing new: it is `get_app_info` plus
+//!   `get_scan_diagnostics`. The export takes an explicit `includePaths` that
+//!   defaults to `false`; with it unset every path is replaced by a token
+//!   derived from a per-export salt that is never written to the file
+//!   (PRD FR-1400, SECURITY_AND_PRIVACY.md §128).
 //!
 //! Adding a command: implement it in a submodule, list it in `handler()`, and
 //! add its name to `COMMANDS` in `src/lib/tauri/invoke.ts`.
 
 pub mod ai;
 mod app;
+pub mod diagnostics;
 pub mod duplicates;
 pub mod elevation;
 pub mod import_export;
@@ -81,6 +88,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         scans::pause_scan,
         scans::resume_scan,
         scans::get_scan_diagnostics,
+        diagnostics::export_diagnostics,
         query::get_scope_summary,
         query::list_children,
         query::get_largest_files,

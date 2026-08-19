@@ -1,5 +1,6 @@
 import {
   aiCommands,
+  diagnosticsCommands,
   duplicateCommands,
   elevationCommands,
   importExportCommands,
@@ -43,6 +44,7 @@ export function createTauriBackend(): OmniSpaceBackend {
     pauseScan: scanCommands.pauseScan,
     resumeScan: scanCommands.resumeScan,
     getScanDiagnostics: scanCommands.getScanDiagnostics,
+    exportDiagnostics: diagnosticsCommands.exportDiagnostics,
     onScanEvent(listener) {
       let disposed = false;
       let unlisten: (() => void) | undefined;

@@ -317,8 +317,11 @@ impl ScanDb {
 }
 
 pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
+    // Cached: `SqliteQueryService::with_db` reads metadata before *every*
+    // query, so re-preparing these 23 columns each time is pure overhead on
+    // the hot path.
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT scan_id, root_display_path, root_internal_path, target_kind, profile,
                     started_at, completed_at, state, filesystem_type, volume_identity,
                     logical_bytes, allocated_bytes, file_count, folder_count, error_count,
@@ -326,37 +329,36 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
                     link_unresolved_entries, link_extra_entries, link_extra_logical_bytes,
                     link_extra_allocated_bytes
              FROM scan_metadata LIMIT 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<String>>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                    r.get::<_, i64>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, i64>(14)?,
-                    r.get::<_, i64>(15)?,
-                    r.get::<_, i64>(16)?,
-                    r.get::<_, String>(17)?,
-                    [
-                        r.get::<_, i64>(18)?,
-                        r.get::<_, i64>(19)?,
-                        r.get::<_, i64>(20)?,
-                        r.get::<_, i64>(21)?,
-                        r.get::<_, i64>(22)?,
-                    ],
-                ))
-            },
-        )
+        )?
+        .query_row([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, i64>(14)?,
+                r.get::<_, i64>(15)?,
+                r.get::<_, i64>(16)?,
+                r.get::<_, String>(17)?,
+                [
+                    r.get::<_, i64>(18)?,
+                    r.get::<_, i64>(19)?,
+                    r.get::<_, i64>(20)?,
+                    r.get::<_, i64>(21)?,
+                    r.get::<_, i64>(22)?,
+                ],
+            ))
+        })
         .optional()?
         .ok_or_else(|| {
             AppError::database(

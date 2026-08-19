@@ -978,28 +978,43 @@ fn node_ancestry_returns_root_to_node_chain_and_nothing_else() {
 /// ```text
 /// cargo test --release --test query_service two_million -- --ignored --nocapture
 /// ```
+///
+/// Seed, batch size and cache path come from `fixtures::bench`, so this shares
+/// one database with `examples/query_bench.rs` and with the pipeline benchmark
+/// — whichever runs first builds it. Before that they used three different
+/// seeds, which made their numbers describe three unrelated databases.
+/// Deliberately asserts nothing about wall-clock time: absolute speed
+/// assertions are brittle across machines (TEST_STRATEGY.md §5). The timings are
+/// printed for a human; regression tracking is the example's JSON report.
 #[test]
 #[ignore = "2M-row benchmark; run manually with --release --ignored --nocapture"]
 fn two_million_row_fixture_answers_the_explorer_request_set_bounded() {
+    use omnispace_lib::fixtures::bench;
     use omnispace_lib::query::{AgeBreakdownRequest, OwnerBreakdownRequest};
     use std::time::Instant;
 
-    // `OMNISPACE_BENCH_DIR=/some/dir` keeps/reuses the generated database
-    // between runs (a fresh temp dir otherwise); the fixture is deterministic.
-    let tmp = tempfile::tempdir().unwrap();
-    let dir: PathBuf = std::env::var_os("OMNISPACE_BENCH_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| tmp.path().to_path_buf());
+    bench::assert_release_build();
+    let spec = FixtureSpec::large(bench::BENCH_SEED);
+    // `OMNISPACE_BENCH_DIR=/some/dir` relocates the ~600 MiB database; it
+    // defaults to `target/fixtures/` and is reused across runs and across all
+    // three benchmarks. The fixture is deterministic in the seed alone.
+    let db_path = bench::fixture_path(spec.total_rows());
+    let dir = bench::bench_dir();
+    let scan_name = bench::scan_id_for(spec.total_rows());
     std::fs::create_dir_all(&dir).unwrap();
-    let spec = FixtureSpec::large(7);
-    let db_path = dir.join("big.db");
     if db_path.exists() {
         println!("fixture: reusing {}", db_path.display());
     } else {
         let started = Instant::now();
-        let db = ScanDb::create(&db_path, &new_scan("big", "D:\\Big")).unwrap();
+        let db = ScanDb::create(&db_path, &new_scan(&scan_name, &spec.root_display_path)).unwrap();
         let mut writer = ScanWriter::new(db).unwrap();
-        let manifest = generate(&spec, &mut writer, 2_000, &ScanControl::new()).unwrap();
+        let manifest = generate(
+            &spec,
+            &mut writer,
+            bench::BENCH_BATCH_SIZE,
+            &ScanControl::new(),
+        )
+        .unwrap();
         writer
             .finalize(ScanState::CompletedWithErrors, 2_000)
             .unwrap();
@@ -1019,8 +1034,10 @@ fn two_million_row_fixture_answers_the_explorer_request_set_bounded() {
         ..FixtureManifest::default()
     };
 
+    // `DirLocator` maps `<scan_id>.db`; `scan_id_for` is `fixture_path`'s stem,
+    // so both locator styles reach the one shared database.
     let service = SqliteQueryService::new(DirLocator(dir.clone()));
-    let scan = ScanId::new("big");
+    let scan = ScanId::new(scan_name.clone());
     let now = spec.now;
     let by_size = SortSpec {
         key: NodeSortKey::LogicalSize,

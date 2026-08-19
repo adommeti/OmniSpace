@@ -9,6 +9,10 @@
 //! The histogram lives in SQLite rather than a map so a 2M-file, multi-scope
 //! run stays inside a bounded working set. No file is opened here: stage A is
 //! pure metadata, and reading contents needs the user's explicit start.
+//!
+//! Both passes stream: every buffer below is capped by a named bound and
+//! flushed when it fills, so a single crowded size class — a million files that
+//! happen to share a length — costs a batch, not a copy of itself.
 
 use rusqlite::types::Value;
 use rusqlite::Connection;
@@ -19,7 +23,9 @@ use crate::error::AppResult;
 
 use super::store::{CandidateRow, DuplicateRunDb};
 
-/// How many size classes go into one `IN (...)` lookup.
+/// How many size classes go into one `IN (...)` lookup. Bounds the SQL text and
+/// the parameter list only: the *rows* those sizes match are streamed out in
+/// `batch_size` chunks and never all held (see [`collect_candidates`]).
 const SIZE_CHUNK: usize = 500;
 /// Histogram rows buffered before a transaction.
 const HISTOGRAM_CHUNK: usize = 4_000;
@@ -78,6 +84,9 @@ pub fn collect_size_histogram(
 
 /// Pass 2 for one scope: write the files whose size collides with another
 /// file's, anywhere in the run.
+///
+/// Memory is bounded by `batch_size` candidate rows at a time, independently of
+/// how crowded any one size class is.
 pub fn collect_candidates(
     run: &mut DuplicateRunDb,
     scan: &ScanDb,
@@ -96,23 +105,33 @@ pub fn collect_candidates(
             return Ok(tally);
         };
         after = last;
-        let rows = read_candidates(scan, scope, &sizes, cancel)?;
-        for chunk in rows.chunks(batch_size.max(1)) {
-            run.insert_candidates(chunk)?;
-        }
-        for row in &rows {
-            tally.files += 1;
-            tally.bytes = tally.bytes.saturating_add(row.size);
-        }
+        stream_candidates(run, scan, scope, &sizes, batch_size, cancel, &mut tally)?;
     }
 }
 
-fn read_candidates(
+/// Read the files in `sizes` from the scan database and write them into the run
+/// database `batch_size` rows at a time.
+///
+/// The rows are never all resident. Materialising a whole `SIZE_CHUNK` of size
+/// classes before the first insert made the working set proportional to the
+/// largest size class in the scan — one million identically-sized files meant
+/// one million `CandidateRow`s, each carrying an owned display path *and* an
+/// owned internal path — while the scan pipeline next door has bounded its
+/// in-flight records since Phase 00. `batch_size` is the same knob the inserts
+/// already used (`DuplicateResourceConfig::batch_size`, clamped 100..=10_000 by
+/// `validated()`), so the bound is explicit and configurable rather than
+/// emergent.
+#[allow(clippy::too_many_arguments)]
+fn stream_candidates(
+    run: &mut DuplicateRunDb,
     scan: &ScanDb,
     scope: &ScopeInput,
     sizes: &[u64],
+    batch_size: usize,
     cancel: &CancellationToken,
-) -> AppResult<Vec<CandidateRow>> {
+    tally: &mut CandidateTally,
+) -> AppResult<()> {
+    let batch_size = batch_size.max(1);
     let mut params: Vec<Value> = Vec::with_capacity(sizes.len() + 1);
     let where_scope = match scope.node_id {
         Some(node_id) => {
@@ -142,26 +161,53 @@ fn read_candidates(
     let conn: &Connection = scan.connection();
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-    let mut out = Vec::new();
+    let mut buffer: Vec<CandidateRow> = Vec::with_capacity(batch_size);
     while let Some(row) = rows.next()? {
         if cancel.is_cancelled() {
-            return Ok(out);
+            // Keep what has been read: a cancelled run stays inspectable.
+            break;
         }
-        let display_path: String = row.get(1)?;
-        let identity: Option<Vec<u8>> = row.get(5)?;
-        out.push(CandidateRow {
-            scan_id: scope.scan_id.clone(),
-            node_id: NodeId(row.get(0)?),
-            size: to_u64(row.get(2)?),
-            internal_path: internal_path_for(scope, &display_path),
-            display_path,
-            modified_at: row.get(3)?,
-            owner_sid: row.get(4)?,
-            identity_key: identity.map(|id| identity_key(&scope.volume, &id)),
-            network: scope.network,
-        });
+        buffer.push(candidate_row(scope, row)?);
+        if buffer.len() >= batch_size {
+            write_batch(run, &mut buffer, tally)?;
+        }
     }
-    Ok(out)
+    write_batch(run, &mut buffer, tally)
+}
+
+/// Commit one buffered batch and account for it, then empty the buffer so its
+/// allocation is reused for the next one.
+fn write_batch(
+    run: &mut DuplicateRunDb,
+    buffer: &mut Vec<CandidateRow>,
+    tally: &mut CandidateTally,
+) -> AppResult<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    run.insert_candidates(buffer)?;
+    for row in buffer.iter() {
+        tally.files += 1;
+        tally.bytes = tally.bytes.saturating_add(row.size);
+    }
+    buffer.clear();
+    Ok(())
+}
+
+fn candidate_row(scope: &ScopeInput, row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRow> {
+    let display_path: String = row.get(1)?;
+    let identity: Option<Vec<u8>> = row.get(5)?;
+    Ok(CandidateRow {
+        scan_id: scope.scan_id.clone(),
+        node_id: NodeId(row.get(0)?),
+        size: to_u64(row.get(2)?),
+        internal_path: internal_path_for(scope, &display_path),
+        display_path,
+        modified_at: row.get(3)?,
+        owner_sid: row.get(4)?,
+        identity_key: identity.map(|id| identity_key(&scope.volume, &id)),
+        network: scope.network,
+    })
 }
 
 fn histogram_sql(scope: &ScopeInput, min_size_bytes: u64) -> (String, Vec<Value>) {

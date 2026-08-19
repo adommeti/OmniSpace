@@ -565,16 +565,36 @@ impl DuplicateRunDb {
         Ok(out)
     }
 
-    /// Members of one confirmed class, ordered so the first row is the
-    /// comparison reference for stage D.
-    pub fn confirmed_members(&self, size: u64, hash: &str) -> AppResult<Vec<HashTask>> {
+    /// One page of the members of a confirmed class, ordered by `id` so the
+    /// first row of the first page is the comparison reference for stage D.
+    ///
+    /// Keyset-paged on `id` for the same reason `confirmed_keys` is: a hash
+    /// class is as crowded as the filesystem makes it, and loading every member
+    /// of it into one `Vec<HashTask>` — each carrying a display path and an
+    /// internal path — was the one unbounded read left in the engine. Pass the
+    /// previous page's last `candidate_id` as `after_id`; `None` starts.
+    pub fn confirmed_members(
+        &self,
+        size: u64,
+        hash: &str,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> AppResult<Vec<HashTask>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, scan_id, node_id, size, display_path, internal_path, modified_at, network
              FROM candidates
-             WHERE status = 'hashed' AND size = ?1 AND content_hash = ?2
-             ORDER BY id",
+             WHERE status = 'hashed' AND size = ?1 AND content_hash = ?2 AND id > ?3
+             ORDER BY id LIMIT ?4",
         )?;
-        let rows = stmt.query_map(params![to_db(size), hash], task_from_row)?;
+        let rows = stmt.query_map(
+            params![
+                to_db(size),
+                hash,
+                after_id.unwrap_or(i64::MIN),
+                limit.max(1) as i64
+            ],
+            task_from_row,
+        )?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -885,4 +905,90 @@ fn to_db(value: u64) -> i64 {
 
 fn from_db(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const SIZE: u64 = 4_096;
+    const HASH: &str = "deadbeef";
+
+    /// A run database holding `members` candidates that all share one size and
+    /// one content hash — the crowded class stage D has to walk.
+    fn hashed_class(dir: &Path, members: usize) -> DuplicateRunDb {
+        let mut run = DuplicateRunDb::create(
+            dir.join("run.db"),
+            &DuplicateRunId::new("dup-test"),
+            &DuplicateRunConfig::default(),
+            &[],
+            0,
+        )
+        .unwrap();
+        let rows: Vec<CandidateRow> = (0..members)
+            .map(|i| CandidateRow {
+                scan_id: ScanId::new("s1"),
+                node_id: NodeId(i as i64 + 1),
+                size: SIZE,
+                display_path: format!("D:\\Data\\f{i}.bin"),
+                internal_path: format!("\\\\?\\D:\\Data\\f{i}.bin"),
+                modified_at: Some(1_700_000_000_000),
+                owner_sid: None,
+                identity_key: None,
+                network: false,
+            })
+            .collect();
+        run.insert_candidates(&rows).unwrap();
+        let ids: Vec<(i64, String)> = run
+            .pending_tasks(0, members * 2)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.candidate_id, HASH.to_string()))
+            .collect();
+        run.set_content_hashes(&ids).unwrap();
+        run
+    }
+
+    /// Stage D pages a hash class instead of loading it whole; the pages must
+    /// partition the class exactly — no member seen twice, none skipped.
+    #[test]
+    fn confirmed_members_pages_a_class_without_gaps_or_repeats() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = hashed_class(tmp.path(), 25);
+
+        let mut seen: Vec<i64> = Vec::new();
+        let mut after: Option<i64> = None;
+        loop {
+            let page = run.confirmed_members(SIZE, HASH, after, 10).unwrap();
+            assert!(page.len() <= 10, "the page limit really bounds the read");
+            let Some(last) = page.last() else { break };
+            after = Some(last.candidate_id);
+            seen.extend(page.iter().map(|m| m.candidate_id));
+            if page.len() < 10 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 25);
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, seen, "ascending, no repeats");
+
+        // The first row of the first page is the stage-D reference.
+        let first = run.confirmed_members(SIZE, HASH, None, 10).unwrap();
+        assert_eq!(first[0].candidate_id, seen[0]);
+        assert_eq!(first[0].size, SIZE);
+    }
+
+    #[test]
+    fn an_unknown_class_pages_to_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = hashed_class(tmp.path(), 3);
+        assert!(run
+            .confirmed_members(SIZE, "nope", None, 10)
+            .unwrap()
+            .is_empty());
+        assert!(run.confirmed_members(1, HASH, None, 10).unwrap().is_empty());
+    }
 }

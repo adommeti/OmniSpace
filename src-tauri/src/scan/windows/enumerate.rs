@@ -19,6 +19,14 @@
 //! (`chunk_records`) plus at most `channel_capacity` chunks in flight plus one
 //! partial batch on the scan thread. Nothing retains the enumerated tree.
 //!
+//! That `sync_channel` is the *first* of the two bounded queues between a
+//! directory listing and SQLite; the pipeline's writer channel is the second
+//! (ARCHITECTURE.md §6). Only the second used to be measured, so the reported
+//! `peak_queue_depth` described about half of the records actually resident.
+//! This one now publishes into the [`ScannerQueueGauge`] the pipeline installs,
+//! in its own unit (chunks), so both bounds are visible and
+//! `PipelineMetrics::records_in_flight_bound` can convert them to records.
+//!
 //! Errors: an inaccessible directory yields its own record (it was seen in
 //! the parent listing) plus a `ScanErrorRecord` with the Win32 code, and the
 //! walk continues. Only an unopenable *root* fails the scan
@@ -26,7 +34,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SendError, SyncSender};
+use std::sync::mpsc::{sync_channel, Receiver, SendError, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 
@@ -35,6 +43,7 @@ use crate::domain::{
     ScanProgress, ScanTarget,
 };
 use crate::error::{AppError, ErrorCategory};
+use crate::scan::pipeline::{scanner_queue_gauge, ScannerQueueGauge};
 use crate::scan::traits::{ScanFailure, ScanOutcome, ScanSink, Scanner};
 
 use super::exclude::Exclusions;
@@ -217,10 +226,32 @@ impl From<SendError<WorkerMsg>> for Stop {
 struct Worker<'a, L: DirectoryLister> {
     shared: &'a Shared<L>,
     tx: SyncSender<WorkerMsg>,
+    gauge: Arc<ScannerQueueGauge>,
     buffer: Vec<FileRecord>,
 }
 
 impl<L: DirectoryLister> Worker<'_, L> {
+    /// Every handover to the collector goes through here so the queue's
+    /// occupancy and its backpressure are counted. `try_send` first, exactly
+    /// like the pipeline's `ChannelSink`: the blocking `send` that follows is
+    /// what a "wait" means.
+    fn send(&self, message: WorkerMsg) -> Result<(), Stop> {
+        self.gauge.enqueuing();
+        let result = match self.tx.try_send(message) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(message)) => {
+                self.gauge.waited();
+                self.tx.send(message).map_err(Stop::from)
+            }
+            Err(TrySendError::Disconnected(_)) => Err(Stop::Disconnected),
+        };
+        if result.is_err() {
+            // Never handed over, so it never occupied a slot.
+            self.gauge.dequeued();
+        }
+        result
+    }
+
     fn run(mut self) -> Result<(), Stop> {
         loop {
             // Job boundary: every directory handle is closed here, so this is
@@ -246,8 +277,7 @@ impl<L: DirectoryLister> Worker<'_, L> {
             &mut self.buffer,
             Vec::with_capacity(self.shared.config.chunk_records),
         );
-        self.tx.send(WorkerMsg::Records(chunk))?;
-        Ok(())
+        self.send(WorkerMsg::Records(chunk))
     }
 
     fn push_record(&mut self, record: FileRecord) -> Result<(), Stop> {
@@ -267,14 +297,13 @@ impl<L: DirectoryLister> Worker<'_, L> {
     ) -> Result<(), Stop> {
         // Keep ordering sane: records seen so far go first.
         self.flush()?;
-        self.tx.send(WorkerMsg::Error(ScanErrorRecord {
+        self.send(WorkerMsg::Error(ScanErrorRecord {
             node_id: node_id.map(NodeId),
             path: path.to_string(),
             phase: phase.to_string(),
             os_code: err.os_code_i32(),
             message: err.message.clone(),
-        }))?;
-        Ok(())
+        }))
     }
 
     fn check_cancelled(&self) -> Result<(), Stop> {
@@ -295,7 +324,7 @@ impl<L: DirectoryLister> Worker<'_, L> {
             Ok(iter) => iter,
             Err(err) => {
                 if job.is_root {
-                    self.tx.send(WorkerMsg::RootFailed(err))?;
+                    self.send(WorkerMsg::RootFailed(err))?;
                 } else {
                     self.send_error(Some(job.id), &job.display, PHASE_ENUMERATE, &err)?;
                 }
@@ -623,18 +652,27 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
             },
         });
 
-        let (tx, rx): (SyncSender<WorkerMsg>, Receiver<WorkerMsg>) =
-            sync_channel(self.config.channel_capacity.max(1));
+        let capacity = self.config.channel_capacity.max(1);
+        let (tx, rx): (SyncSender<WorkerMsg>, Receiver<WorkerMsg>) = sync_channel(capacity);
+        // Publish this queue's bounds into the gauge the pipeline installed on
+        // this thread, so the reported records-in-flight covers both queues and
+        // not just the writer channel. Nobody installed one (a direct caller,
+        // a unit test) — then the walker measures itself into a private gauge
+        // and the numbers are simply not collected.
+        let gauge = scanner_queue_gauge().unwrap_or_default();
+        gauge.describe(capacity, self.config.chunk_records.max(1), workers);
         let mut handles = Vec::with_capacity(workers);
         for n in 0..workers {
             let shared = Arc::clone(&shared);
             let tx = tx.clone();
+            let gauge = Arc::clone(&gauge);
             let handle = thread::Builder::new()
                 .name(format!("omnispace-enum-{n}"))
                 .spawn(move || {
                     let worker = Worker {
                         shared: &shared,
                         tx,
+                        gauge,
                         buffer: Vec::with_capacity(shared.config.chunk_records),
                     };
                     let result = worker.run();
@@ -667,6 +705,7 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
         let mut sink_error: Option<AppError> = None;
 
         for msg in rx.iter() {
+            gauge.dequeued();
             let result = match msg {
                 WorkerMsg::Records(records) => collector.absorb(records),
                 WorkerMsg::Error(err) => {
@@ -849,6 +888,101 @@ mod tests {
                 .filter_map(|r| r.allocated_size)
                 .sum::<u64>()
         );
+    }
+
+    /// Sink that takes its time, so the collector really is the bottleneck and
+    /// the enumeration workers really do block on the channel.
+    #[derive(Default)]
+    struct SlowSink {
+        inner: CollectingSink,
+        delay: Duration,
+    }
+
+    impl ScanSink for SlowSink {
+        fn records(&mut self, batch: Vec<FileRecord>) -> Result<(), AppError> {
+            thread::sleep(self.delay);
+            self.inner.records(batch)
+        }
+        fn error(&mut self, error: ScanErrorRecord) -> Result<(), AppError> {
+            self.inner.error(error)
+        }
+        fn progress(&mut self, progress: ScanProgress) -> Result<(), AppError> {
+            self.inner.progress(progress)
+        }
+    }
+
+    /// The walker's channel is the *first* of the pipeline's two bounded
+    /// queues; before this it was the unmeasured one, which is why the reported
+    /// `peak_queue_depth` described roughly half the records actually resident.
+    #[test]
+    fn the_enumerate_channel_reports_its_own_occupancy_and_backpressure() {
+        let fs = fixture();
+        let config = EnumeratorConfig {
+            // One chunk per record and a single slot: the workers cannot get
+            // ahead of a collector that sleeps per batch.
+            chunk_records: 1,
+            channel_capacity: 1,
+            ..EnumeratorConfig::default()
+        };
+        let options = ScanOptions {
+            worker_budget: 2,
+            batch_size: 1,
+            ..ScanOptions::default()
+        };
+        let gauge = Arc::new(ScannerQueueGauge::default());
+        let mut sink = SlowSink {
+            delay: Duration::from_micros(500),
+            ..SlowSink::default()
+        };
+        let scanner = WindowsDirectoryScanner::with_lister(Arc::clone(&fs), config);
+        let outcome = crate::scan::pipeline::with_scanner_queue_gauge(Arc::clone(&gauge), || {
+            scanner.scan(&target(ROOT), &options, &mut sink, &ScanControl::new())
+        })
+        .unwrap();
+        assert_eq!(outcome.files_seen, 203);
+
+        let mut metrics = crate::scan::pipeline::PipelineMetrics::default();
+        gauge.read_into(&mut metrics);
+        assert_eq!(metrics.scanner_queue_capacity, 1);
+        assert_eq!(metrics.scanner_chunk_records, 1);
+        assert_eq!(metrics.scanner_workers, 2, "one partial chunk per worker");
+        assert!(
+            metrics.peak_scanner_queue_depth > 0,
+            "the queue was used: {metrics:?}"
+        );
+        assert!(
+            // Many producers, so one blocked mid-handover per worker, plus the
+            // one already received but not yet uncounted.
+            metrics.peak_scanner_queue_depth
+                <= metrics.scanner_queue_capacity + metrics.scanner_workers + 1,
+            "occupancy stays inside capacity + workers + 1: {metrics:?}"
+        );
+        assert!(
+            metrics.scanner_backpressure_waits > 0,
+            "a slow collector must push back on the workers: {metrics:?}"
+        );
+
+        // Both queues in one number, in records — what ADR-004 decision 1 was
+        // read as bounding but never covered.
+        let pipeline = crate::scan::pipeline::PipelineConfig {
+            batch_size: 10,
+            queue_capacity_batches: 4,
+            ..crate::scan::pipeline::PipelineConfig::default()
+        };
+        assert_eq!(
+            metrics.records_in_flight_bound(&pipeline),
+            // (2 workers + 1 slot) × 1 record + 10 + 4 × 10
+            3 + 10 + 40
+        );
+    }
+
+    /// A scanner nobody instrumented must still work; it simply reports zeros.
+    #[test]
+    fn the_walker_runs_unchanged_without_an_installed_gauge() {
+        let fs = fixture();
+        let (result, sink) = run(&fs, ROOT, &options(2), EnumeratorConfig::default());
+        assert_eq!(result.unwrap().files_seen, 203);
+        assert_eq!(sink.records.len(), 215);
     }
 
     #[test]

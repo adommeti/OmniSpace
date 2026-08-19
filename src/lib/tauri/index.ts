@@ -30,6 +30,8 @@ export {
 } from "./dto/scans";
 export type {
   BudgetSnapshot,
+  DiagnosticsClientInfo,
+  ExportDiagnosticsRequest,
   PipelineMetrics,
   ResourceSnapshot,
   ScanDiagnostics,
@@ -179,6 +181,7 @@ export {
 } from "./dto/elevation";
 export { getAppInfo } from "./commands/app";
 export * as aiCommands from "./commands/ai";
+export * as diagnosticsCommands from "./commands/diagnostics";
 export * as elevationCommands from "./commands/elevation";
 export * as duplicateCommands from "./commands/duplicates";
 export * as importExportCommands from "./commands/importExport";

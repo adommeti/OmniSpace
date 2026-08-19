@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { AiPage } from "@/features/ai";
 import { AnalyticsPage } from "@/features/analytics";
+import { DiagnosticsPage } from "@/features/diagnostics";
 import { DuplicatesPage } from "@/features/duplicates";
 import { OperationsPage } from "@/features/operations";
 import { routeParamsFromWorkspaceState } from "@/features/explorer";
@@ -53,6 +54,8 @@ function RouteView({ route, onNavigate }: { route: AppRoute; onNavigate: (r: App
       return <AiPage scanId={route.scanId} onNavigate={onNavigate} />;
     case "settings":
       return <SettingsPage />;
+    case "diagnostics":
+      return <DiagnosticsPage />;
     case "design":
       return import.meta.env.DEV ? <DesignDemoPage /> : <HomePage onOpenScan={openScan} />;
   }

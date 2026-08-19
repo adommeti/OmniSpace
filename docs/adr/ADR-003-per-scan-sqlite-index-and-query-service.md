@@ -149,3 +149,65 @@ object_type = 1`) was added to `SCAN_DB_SECONDARY_INDEXES`. Without it the
   schema comment in `scan_db.rs` says so.
 - Substring search over 2M paths is a table/index scan (~150 ms). Acceptable
   for V1; an FTS/trigram index is a possible future migration.
+
+## Phase 15 revision — query-plan tuning (2026-08-18)
+
+No index was added. Four changes were made to how existing indexes are reached,
+each measured on the shared 2,000,001-row fixture (seed 2026) that
+`docs/BENCHMARKS.md` now defines; that document holds the environment block and
+the full p50/p95 table.
+
+**1. State `object_type <> 1` when the filter is provably files-only.** Every
+secondary index is partial on `WHERE object_type <> 1`, and SQLite uses one only
+if it can _prove_ the query implies that predicate. It could not: the filter
+emitted `+n.object_type IN (?)`, whose deliberate unary `+` is opaque to the
+proof, and an `IN` list would not establish it anyway. A filter naming no
+directory type — or naming any extension, since `extension_of` returns `None`
+for every directory — now says `object_type <> 1` outright as a redundant
+conjunct.
+
+| statement                                   |   before |    after |
+| ------------------------------------------- | -------: | -------: |
+| `extension = 'pdf'`, sort size desc, page 1 | 180.5 ms |   0.1 ms |
+| owner + `modified_before`, sort mtime desc  | 195.9 ms |   0.1 ms |
+| whole-table sort (gains no index)           | 213.8 ms | 222.8 ms |
+
+The last row is the cost: one extra predicate per row, ~4%, on shapes that
+cannot benefit.
+
+**2. Scoped top-N by size picks its plan by subtree size.** The two available
+plans move in opposite directions — fanning the subtree out through
+`idx_nodes_parent` costs proportionally to subtree size, while driving from the
+global `idx_nodes_file_size` costs proportionally to total files ÷ subtree size.
+Neither wins everywhere:
+
+| subtree files |   fan-out | `INDEXED BY` |
+| ------------: | --------: | -----------: |
+|            16 |    0.0 ms |    2814.2 ms |
+|         2 857 |    2.2 ms |     138.2 ms |
+|        10 002 |    8.5 ms |      13.8 ms |
+|        21 441 |   36.6 ms |       6.1 ms |
+|     1 920 039 | 2878.3 ms |      71.6 ms |
+
+`INDEXED BY` is a hard directive with no fallback, so the threshold sits at
+20,000 — just above the ~12k crossover, where both plans are single-digit
+milliseconds and a misjudgement is cheap either way. `largest_files` also stops
+carrying the `LEFT JOIN directory_stats` into its ordering phase, where
+`object_type <> 1` guarantees it can never match.
+
+**3. Age-breakdown cutoffs are bound, not interpolated.** They derive from
+`request.now`, so interpolating them made the SQL text different on every call.
+`prepare_cached` missed every time, and each miss pushed another one-shot
+statement into a fixed-size cache shared with every other query on that
+connection.
+
+**4. `scan_metadata` is read through `prepare_cached`.** `with_db` reads it
+before _every_ query, and it was re-preparing 23 columns each time.
+
+**Rejected, with the number:** a covering partial index on `created_at`
+mirroring `idx_nodes_modified`. `created_at` is indexed by nothing, so
+`created_after`/`created_before` and `SortKey::CreatedAt` are full passes. But
+finalize already costs 16.2 s of 62.6 s total ingest, and a seventh index is a
+write-path cost every scan pays for a filter the UI does not expose by default.
+The measurement that would settle it was not completed. Per the rule above, an
+index does not get added on the strength of an argument.

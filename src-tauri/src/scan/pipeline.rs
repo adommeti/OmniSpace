@@ -1,18 +1,27 @@
 //! Bounded producer → batch-writer pipeline (ARCHITECTURE.md §6).
 //!
 //! ```text
-//! scanner thread ──ChannelSink──▶ sync_channel(queue_capacity) ──▶ writer loop
-//!                                                                    ├─ PipelineWriter (SQLite)
-//!                                                                    ├─ ProgressCell (live counters)
-//!                                                                    └─ throttled progress callback
+//! [scanner-internal queue] ──ChannelSink──▶ sync_channel(queue_capacity) ──▶ writer loop
+//!                                                                             ├─ PipelineWriter (SQLite)
+//!                                                                             ├─ ProgressCell (live counters + metrics)
+//!                                                                             └─ throttled progress callback
 //! ```
 //!
-//! Memory is bounded by `queue_capacity_batches × batch_size` records per scan:
-//! when the writer is saturated the scanner blocks in `send` (backpressure).
+//! There are *two* chained bounded queues on the way from a directory listing
+//! to SQLite, not one. This module owns the second (batches of `batch_size`
+//! records, `queue_capacity_batches` of them); a scanner may own a first one
+//! upstream of the sink — the Windows walker hands record chunks from its
+//! enumeration workers to its collector over its own `sync_channel`. Both are
+//! measured (see [`ScannerQueueGauge`]) because measuring only this one
+//! understated the records actually resident by roughly a half, and reported
+//! together in records by [`PipelineMetrics::records_in_flight_bound`].
+//!
+//! When the writer is saturated the scanner blocks in `send` (backpressure).
 //! Nothing here retains records after they are written. Cancellation is
 //! observed by the scanner at batch boundaries; the writer always drains what
 //! is already queued so partial results are persisted, then finalizes.
 
+use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
@@ -77,6 +86,22 @@ pub struct PipelineMetrics {
     pub pauses: u64,
     /// Longest run of consecutive network errors seen (disconnect detection).
     pub network_error_streak: u64,
+    /// Highest number of record *chunks* queued inside the scanner, between its
+    /// enumeration workers and its collector. A different queue with a
+    /// different unit from `peak_queue_depth`, so the two are reported side by
+    /// side and must never be summed. Zero for a scanner with no internal queue
+    /// (`MockScanner`, import).
+    pub peak_scanner_queue_depth: usize,
+    /// Times an enumeration worker found that queue full and had to block.
+    pub scanner_backpressure_waits: u64,
+    /// Capacity of the scanner's queue, in chunks.
+    pub scanner_queue_capacity: usize,
+    /// Records one scanner chunk may hold — the unit the two counters above are
+    /// expressed in, reported so the records-in-flight bound is derivable
+    /// rather than assumed.
+    pub scanner_chunk_records: usize,
+    /// Enumeration workers the scanner ran, each holding one partial chunk.
+    pub scanner_workers: usize,
 }
 
 impl PipelineMetrics {
@@ -88,40 +113,95 @@ impl PipelineMetrics {
         }
         self.records_written as f64 * 1_000.0 / active as f64
     }
+
+    /// Upper bound on records resident in memory between the enumeration
+    /// workers and SQLite, in records.
+    ///
+    /// This is the number ADR-004 decision 1 is read as bounding.
+    /// `peak_queue_depth ≤ queue_capacity_batches + 2` is true of the writer
+    /// channel and only of it; the whole pipeline holds
+    ///
+    /// ```text
+    ///   scanner_workers        × scanner_chunk_records   per-worker chunk being filled
+    /// + scanner_queue_capacity × scanner_chunk_records   chunks queued to the collector
+    /// + batch_size                                       the collector's partial batch
+    /// + queue_capacity_batches × batch_size              batches queued to the writer
+    /// ```
+    ///
+    /// With the shipped defaults that is 16 000 + 4 096 + 2 000 + workers×256,
+    /// not the 16 000 the writer channel alone suggests. A scanner with no
+    /// internal queue reports zeros for the scanner terms and the bound reduces
+    /// to the writer channel plus one batch.
+    pub fn records_in_flight_bound(&self, config: &PipelineConfig) -> u64 {
+        let batch = config.batch_size.max(1) as u64;
+        let chunk = self.scanner_chunk_records as u64;
+        let scanner = chunk.saturating_mul(
+            (self.scanner_workers as u64).saturating_add(self.scanner_queue_capacity as u64),
+        );
+        scanner
+            .saturating_add(batch)
+            .saturating_add(batch.saturating_mul(config.queue_capacity_batches.max(1) as u64))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Live progress shared between the writer loop and session snapshots
 // ---------------------------------------------------------------------------
 
-/// Latest progress for a scan; written by the pipeline, read by snapshots.
+/// Latest progress *and* live pipeline counters for a scan; written by the
+/// pipeline, read by session snapshots.
+///
+/// The counters live here and not only in `PipelineOutcome` because the outcome
+/// does not exist until `producer.join()` has returned. Harvesting the atomics
+/// only at that point left `ScanSessionSnapshot.metrics` — which the active-scan
+/// dashboard renders live — reading all zeros for the entire duration of a
+/// running scan. This cell is the shared object both sides already hold, so the
+/// pipeline can keep them truthful on its existing progress throttle without a
+/// new thread, a new event or a new callback.
 #[derive(Debug)]
-pub struct ProgressCell(Mutex<ScanProgress>);
+pub struct ProgressCell {
+    progress: Mutex<ScanProgress>,
+    metrics: Mutex<PipelineMetrics>,
+}
 
 impl ProgressCell {
     pub fn new(phase: ScanPhase) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(ScanProgress {
-            phase,
-            files_seen: 0,
-            folders_seen: 0,
-            logical_bytes: 0,
-            allocated_bytes: 0,
-            records_committed: 0,
-            errors: 0,
-            enriched_nodes: 0,
-            current_path: None,
-        })))
+        Arc::new(Self {
+            progress: Mutex::new(ScanProgress {
+                phase,
+                files_seen: 0,
+                folders_seen: 0,
+                logical_bytes: 0,
+                allocated_bytes: 0,
+                records_committed: 0,
+                errors: 0,
+                enriched_nodes: 0,
+                current_path: None,
+            }),
+            metrics: Mutex::new(PipelineMetrics::default()),
+        })
     }
 
     pub fn snapshot(&self) -> ScanProgress {
-        self.0
+        self.progress
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
     pub fn update(&self, f: impl FnOnce(&mut ScanProgress)) {
-        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        f(&mut self.progress.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Counters as of the pipeline's last progress publish. Zeros before the
+    /// first one, and the final values once the run has ended.
+    pub fn metrics(&self) -> PipelineMetrics {
+        *self.metrics.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Publish the running counters. Called from the writer loop only.
+    pub fn publish_metrics(&self, metrics: &PipelineMetrics) {
+        *self.metrics.lock().unwrap_or_else(PoisonError::into_inner) = *metrics;
     }
 }
 
@@ -170,6 +250,107 @@ impl QueueStats {
     fn dequeued(&self) {
         self.depth.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner-internal queue instrumentation
+// ---------------------------------------------------------------------------
+
+/// Occupancy of the bounded queue *inside* a scanner — the first of the two
+/// queues described at the top of this module.
+///
+/// Accounted exactly like [`QueueStats`]: a producer counts a message from the
+/// moment it commits to sending and the consumer uncounts after `recv`. Unlike
+/// the writer channel this one has *many* producers, so the peak it may
+/// legitimately report is `capacity + workers + 1` — the queued messages, one
+/// per worker blocked mid-handover, and one already received but not yet
+/// uncounted — not the `capacity + 2` a single-producer channel is bounded by.
+///
+/// `capacity`, `chunk_records` and `workers` are declared once by the scanner
+/// at the start of a run. They are what makes the reported depth convertible
+/// into records, and hence what makes the pipeline's real memory bound
+/// derivable instead of guessed (see
+/// [`PipelineMetrics::records_in_flight_bound`]).
+#[derive(Debug, Default)]
+pub struct ScannerQueueGauge {
+    depth: AtomicIsize,
+    peak: AtomicUsize,
+    waits: AtomicUsize,
+    capacity: AtomicUsize,
+    chunk_records: AtomicUsize,
+    workers: AtomicUsize,
+}
+
+impl ScannerQueueGauge {
+    /// Declare the bounds of the queue being measured. Idempotent; call once
+    /// per run, before any worker sends.
+    pub fn describe(&self, capacity: usize, chunk_records: usize, workers: usize) {
+        self.capacity.store(capacity, Ordering::SeqCst);
+        self.chunk_records.store(chunk_records, Ordering::SeqCst);
+        self.workers.store(workers, Ordering::SeqCst);
+    }
+
+    /// A producer is about to hand a message over.
+    pub fn enqueuing(&self) {
+        let depth = self.depth.fetch_add(1, Ordering::SeqCst) + 1;
+        if depth > 0 {
+            self.peak.fetch_max(depth as usize, Ordering::SeqCst);
+        }
+    }
+
+    /// The queue was full and the producer had to block.
+    pub fn waited(&self) {
+        self.waits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A message left the queue (or was never enqueued after all).
+    pub fn dequeued(&self) {
+        self.depth.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Copy the counters into `metrics`. Lock-free, so it is cheap enough to
+    /// run on every throttled progress publish.
+    pub(crate) fn read_into(&self, metrics: &mut PipelineMetrics) {
+        metrics.peak_scanner_queue_depth = self.peak.load(Ordering::SeqCst);
+        metrics.scanner_backpressure_waits = self.waits.load(Ordering::SeqCst) as u64;
+        metrics.scanner_queue_capacity = self.capacity.load(Ordering::SeqCst);
+        metrics.scanner_chunk_records = self.chunk_records.load(Ordering::SeqCst);
+        metrics.scanner_workers = self.workers.load(Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// The gauge the scanner running on *this* thread publishes into.
+    ///
+    /// `Scanner::scan` is a shared contract implemented by the walker, the mock
+    /// and the import path alike, so the handle is installed on the producer
+    /// thread `run_pipeline` owns rather than threaded through that signature.
+    /// A scanner reads it once at the start of its run and clones it into its
+    /// workers; one that has no internal queue simply never asks.
+    static SCANNER_GAUGE: RefCell<Option<Arc<ScannerQueueGauge>>> = const { RefCell::new(None) };
+}
+
+/// Clears the thread's gauge however `with_scanner_queue_gauge` is left,
+/// including by a panic caught further out.
+struct GaugeGuard;
+
+impl Drop for GaugeGuard {
+    fn drop(&mut self) {
+        SCANNER_GAUGE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// Install `gauge` for the current thread for the duration of `f`.
+pub fn with_scanner_queue_gauge<R>(gauge: Arc<ScannerQueueGauge>, f: impl FnOnce() -> R) -> R {
+    SCANNER_GAUGE.with(|cell| *cell.borrow_mut() = Some(gauge));
+    let _clear = GaugeGuard;
+    f()
+}
+
+/// The gauge a scanner should publish its internal queue into, if the caller
+/// installed one. Call from the thread `Scanner::scan` runs on.
+pub fn scanner_queue_gauge() -> Option<Arc<ScannerQueueGauge>> {
+    SCANNER_GAUGE.with(|cell| cell.borrow().clone())
 }
 
 /// `ScanSink` that forwards batches/errors into the bounded channel and
@@ -295,6 +476,9 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
 
     let (tx, rx) = sync_channel::<Message>(config.queue_capacity_batches.max(1));
     let stats = Arc::new(QueueStats::default());
+    // Handed to the scanner through the producer thread so its own bounded
+    // queue is measured too; stays all-zero for a scanner that has none.
+    let scanner_gauge = Arc::new(ScannerQueueGauge::default());
     let mut sink = ChannelSink {
         tx,
         stats: Arc::clone(&stats),
@@ -306,17 +490,20 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
     let producer = {
         let scanner = Arc::clone(&scanner);
         let control = control.clone();
+        let gauge = Arc::clone(&scanner_gauge);
         thread::Builder::new()
             .name("omnispace-scan-enumerate".into())
             .spawn(move || {
-                catch_unwind(AssertUnwindSafe(|| {
-                    scanner.scan(&target, &options, &mut sink, &control)
-                }))
-                .unwrap_or_else(|_| {
-                    Err(ScanFailure::Internal(AppError::internal(
-                        "SCAN_PANIC",
-                        "The scanner stopped unexpectedly",
-                    )))
+                with_scanner_queue_gauge(gauge, || {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        scanner.scan(&target, &options, &mut sink, &control)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(ScanFailure::Internal(AppError::internal(
+                            "SCAN_PANIC",
+                            "The scanner stopped unexpectedly",
+                        )))
+                    })
                 })
             })
     };
@@ -343,12 +530,22 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
     let mut last_emit: Option<Instant> = None;
     let mut error_buf: Vec<ScanErrorRecord> = Vec::new();
 
+    // Cloned so the closure's borrows never collide with the drain loop's.
+    let publish_stats = Arc::clone(&stats);
+    let publish_gauge = Arc::clone(&scanner_gauge);
     let mut publish = |metrics: &mut PipelineMetrics, force: bool| {
         let due = last_emit.is_none_or(|t| t.elapsed() >= config.progress_interval);
         if force || due {
+            // Refresh the queue counters here rather than only after
+            // `producer.join()`: they are lock-free atomics, this closure
+            // already fires on the `progress_interval` throttle, and it is what
+            // makes `ScanSessionSnapshot.metrics` describe a scan that is still
+            // running instead of reading zero until it ends.
+            harvest(metrics, &publish_stats, &publish_gauge, started);
+            metrics.progress_events += 1;
+            progress.publish_metrics(metrics);
             let snapshot = progress.snapshot();
             on_progress(&snapshot);
-            metrics.progress_events += 1;
             last_emit = Some(Instant::now());
         }
     };
@@ -377,6 +574,10 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
                             metrics.pauses += 1;
                             let resumed = coordinator.park();
                             paused_total += parked_at.elapsed();
+                            // Keep the live view honest across the park: the
+                            // next publish would otherwise report all of the
+                            // parked time as working time.
+                            metrics.paused_ms = paused_total.as_millis() as u64;
                             control.release_pause();
                             if !resumed {
                                 break 'drain;
@@ -475,6 +676,7 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
             disconnected = Some(target_disconnected(&display_path, watch.streak));
             control.cancel();
         }
+        metrics.network_error_streak = watch.peak;
         publish(&mut metrics, false);
     }
     // Dropping the receiver makes any further `send` fail so a still-running
@@ -487,11 +689,9 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
             "The scanner stopped unexpectedly",
         )))
     });
-    metrics.peak_queue_depth = stats.peak.load(Ordering::SeqCst);
-    metrics.backpressure_waits = stats.waits.load(Ordering::SeqCst) as u64;
+    harvest(&mut metrics, &stats, &scanner_gauge, started);
     metrics.network_error_streak = watch.peak;
     metrics.paused_ms = paused_total.as_millis() as u64;
-    metrics.elapsed_ms = started.elapsed().as_millis() as u64;
 
     let (state, failure, outcome) = match (writer_failure, disconnected, scanner_result) {
         (Some(err), _, r) => (ScanState::Failed, Some(err), r.ok()),
@@ -524,6 +724,22 @@ pub fn run_pipeline(run: PipelineRun<'_>) -> PipelineOutcome {
         on_finalizing,
         now_ms,
     )
+}
+
+/// Copy both bounded queues' lock-free counters, and the wall clock, into
+/// `metrics`. Called on every throttled publish and once more at the end, so
+/// the values a caller reads mid-run and the values it reads afterwards are
+/// produced by the same code.
+fn harvest(
+    metrics: &mut PipelineMetrics,
+    stats: &QueueStats,
+    scanner: &ScannerQueueGauge,
+    started: Instant,
+) {
+    metrics.peak_queue_depth = stats.peak.load(Ordering::SeqCst);
+    metrics.backpressure_waits = stats.waits.load(Ordering::SeqCst) as u64;
+    scanner.read_into(metrics);
+    metrics.elapsed_ms = started.elapsed().as_millis() as u64;
 }
 
 /// Consecutive-network-error detector: how a share that disappears mid-scan

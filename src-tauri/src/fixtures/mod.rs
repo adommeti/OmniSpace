@@ -5,6 +5,12 @@
 //! without touching the filesystem or holding rows in memory (only the
 //! directory list is retained, which is a small fraction of the rows).
 //! [`FixtureScanner`] adapts the same generator to the `Scanner` trait.
+//!
+//! [`bench`] holds the shared benchmark harness — the single seed, batch size
+//! and cache location that all three 2M-row benchmarks agree on, plus the
+//! sampling/percentile and reporting plumbing they share.
+
+pub mod bench;
 
 use crate::domain::{
     FileRecord, NodeId, ObjectType, ScanControl, ScanErrorRecord, ScanOptions, ScanPhase,

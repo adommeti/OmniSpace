@@ -70,8 +70,9 @@ OMNISPACE_MOCK_FILES=1920000 VITE_OMNISPACE_BACKEND=tauri pnpm tauri dev
 
 The Rust benchmark that replays the workspace's exact request set against the
 2M-row fixture (and prints per-request timings) is
-`cargo test --release --test query_service two_million -- --ignored --nocapture`
-(set `OMNISPACE_BENCH_DIR` to keep the generated database between runs).
+`cargo test --release --test query_service two_million -- --ignored --nocapture`.
+See [Benchmarks](#benchmarks) below and `docs/BENCHMARKS.md` for measured
+results and what they do not cover.
 
 ## Checks
 
@@ -100,23 +101,56 @@ nothing about `#[cfg(windows)]` code — no job it runs compiles a single line
 of it. The Windows CI job is the only thing that does. See CONTRIBUTING.md
 and `docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
 
-Query benchmark on a generated 2,000,001-row scan database (built once into
-`src-tauri/target/fixtures/`, ~600 MiB, git-ignored; pass a file count to
-shrink it):
+## Benchmarks
+
+Measured results, the machine they came from, and — importantly — what they do
+**not** cover are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Read that
+before quoting a number: the benchmarks run on macOS against an in-process
+synthetic generator, so no figure here describes NTFS, Win32 enumeration or SMB.
+
+All three benchmarks share one fixture definition — seed, batch size and cache
+path live in `src-tauri/src/fixtures/bench.rs`, so they describe the _same_
+2,000,001-row database rather than three different ones.
+
+Main benchmark: write throughput, per-query p50/p95, RSS, owner-enrichment
+throughput, hashing throughput and `EXPLAIN QUERY PLAN` for every statement
+shape. The database is built once into `src-tauri/target/fixtures/` (~600 MiB,
+git-ignored) and reused; pass a file count to shrink it.
 
 ```sh
 cd src-tauri && cargo run --release --example query_bench            # 2M rows
 cd src-tauri && cargo run --release --example query_bench -- 100000  # ~104k rows
 ```
 
-It prints write throughput, per-query medians and `EXPLAIN QUERY PLAN` for the
-statement shapes; index decisions are recorded in `docs/adr/ADR-003`.
+Always `--release`. A debug build reorders which queries are slowest, so its
+numbers are not merely scaled-down — the benchmark prints a loud warning.
 
-Streaming a 2M-record mock scan through the bounded pipeline (no SQLite):
+Environment variables (all optional):
+
+| Variable                  | Default                     | Effect                                             |
+| ------------------------- | --------------------------- | -------------------------------------------------- |
+| `OMNISPACE_BENCH_DIR`     | `src-tauri/target/fixtures` | Where the ~600 MiB fixture lives                   |
+| `OMNISPACE_BENCH_SAMPLES` | `20`                        | Measured runs per query, after one excluded warmup |
+| `OMNISPACE_BENCH_JSON`    | unset                       | Write a machine-readable report to this path       |
+
+The JSON report carries the environment block plus p50/p95/min/max/n per
+measurement, so a benchmark job can diff two runs instead of a human reading
+stdout. Percentiles use the nearest-rank method; at the default 20 samples a
+p95 is the second-slowest run, not a converged tail estimate.
+
+The workspace's exact request set against the same fixture, and streaming 2M
+records through the bounded pipeline with no SQLite at all:
 
 ```sh
-cd src-tauri && cargo test --release --test scan_pipeline -- --ignored
+cd src-tauri && cargo test --release --test query_service two_million -- --ignored --nocapture
+cd src-tauri && cargo test --release --test scan_pipeline -- --ignored --nocapture
 ```
+
+Neither asserts a wall-clock time — absolute speed assertions are brittle across
+machines. The pipeline test asserts the _memory_ bound (peak queue depth) and
+prints its throughput for a human to read.
+
+Index decisions are recorded in `docs/adr/ADR-003`.
 
 Scan resource bounds (batch size, queue depth, worker budget, progress event
 interval) live in `ScanResourceConfig` (`src-tauri/src/scan/config.rs`) and can

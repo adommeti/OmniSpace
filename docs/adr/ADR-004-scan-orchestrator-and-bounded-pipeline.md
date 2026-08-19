@@ -17,17 +17,25 @@ scanners first.
 
 1. **Thread-based pipeline, no async runtime dependency.** `scan/pipeline.rs`
    runs the `Scanner` on one dedicated thread and the writer loop on the
-   session's runner thread — exactly two threads per running scan, bounded by
-   `max_concurrent_scans`. `std::sync::mpsc::sync_channel` provides the
-   bounded queue; when the writer is saturated the scanner blocks in `send`
-   (backpressure). Records are never retained after `write_records`; the
-   memory bound per scan is `queue_capacity_batches × batch_size` records.
+   session's runner thread — two threads per running scan, plus the `workers`
+   enumeration threads the Windows scanner spawns (`2 + workers`; this ADR was
+   written in Phase 04 against the mock scanner and said "exactly two" until
+   Phase 15 corrected it). All of those counts are bounded by
+   `max_concurrent_scans` and `max_workers_per_scan`.
+   `std::sync::mpsc::sync_channel` provides the bounded queue; when the writer
+   is saturated the scanner blocks in `send` (backpressure). Records are never
+   retained after `write_records`; the memory bound per scan is
+   `queue_capacity_batches × batch_size` records.
    Tauri commands stay `async` and hop to `spawn_blocking`, so nothing here
    needs tokio and the manager is fully testable in plain `cargo test`.
    Queue occupancy is tracked with a signed counter updated before the
    handoff, so `peak_queue_depth` is bounded by `queue_capacity_batches + 2`
    (queued messages, the one in flight, and the one just received but not yet
-   uncounted) and can never underflow.
+   uncounted) and can never underflow. That is a _single-producer_ bound and it
+   describes the writer channel only. The scanner-side channel has N producers,
+   so its bound is `channel_capacity + workers + 1`; Phase 15 instrumented it
+   separately as `peak_scanner_queue_depth` rather than folding two different
+   units into one number (ADR-016 decision 5).
 2. **Every bound is explicit configuration** (`ScanResourceConfig`:
    `max_concurrent_scans`, `global_worker_budget`, `max_workers_per_scan`,
    `batch_size`, `queue_capacity_batches`, `progress_interval_ms`). Read from
@@ -97,7 +105,17 @@ row without a live session can exist while recovery runs.
 - Backpressure, cancellation, three-way concurrency, writer failure, error
   stream preservation, live queries during a scan, queue bounds, event
   throttling and recovery are covered by `tests/scan_pipeline.rs`; a
-  2M-record streaming run is available as an ignored test.
+  2M-record streaming run is available as an ignored test
+  (`two_million_record_mock_scan_streams_with_flat_memory`, run with
+  `cargo test --release --test scan_pipeline -- --ignored`). Since Phase 15 it
+  shares one seed and batch size with the other 2M benchmarks via
+  `fixtures::bench`, so the three are finally comparable; see
+  `docs/BENCHMARKS.md`.
+- Live pipeline counters were published only after the run finished until
+  Phase 15, so the dashboard read zeros for a scan's whole duration. They are
+  now published on the existing progress throttle (ADR-016 decision 4), and
+  terminal sessions are evicted rather than retained for the process lifetime
+  (ADR-016 decision 6).
 - The catalog lock is held for the whole recovery pass; with very large
   interrupted databases `list_scans` may wait a few seconds right after
   start-up. Chunked recovery is a follow-up if this shows up in practice.

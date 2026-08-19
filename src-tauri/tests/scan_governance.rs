@@ -1,5 +1,6 @@
 //! Multi-scan governance integration tests (Phase 08 acceptance,
-//! TEST_STRATEGY.md §5 "concurrency, cancellation, backpressure, recovery").
+//! TEST_STRATEGY.md §5 "Performance assertions", whose list this file covers:
+//! peak bounded-channel occupancy, worker budgets and cancellation under load).
 //!
 //! Everything drives the real `ScanManager` against real per-scan SQLite
 //! databases in a `tempfile::tempdir()`. The "network" target is a mock scanner
@@ -22,6 +23,7 @@ use omnispace_lib::domain::{
 };
 use omnispace_lib::fixtures::FixtureSpec;
 use omnispace_lib::query::{QueryService, SqliteQueryService};
+use omnispace_lib::scan::orchestrator::TERMINAL_SESSION_RETENTION;
 use omnispace_lib::scan::{
     CollectingEvents, MockScanner, ScanEventSink, ScanManager, ScanResourceConfig, ScanSummary,
     Scanner, StartScan,
@@ -516,4 +518,157 @@ fn diagnostics_report_throughput_and_queue_pressure_without_secrets() {
         h.events.for_scan(&scan).len() > 1,
         "state/progress events were emitted"
     );
+}
+
+/// The counters the active-scan dashboard renders (`ResourcePanel`,
+/// `ActiveScanCard`) must describe the scan that is running *now*. They used to
+/// be harvested only after the producer thread was joined, so every snapshot
+/// taken during a scan reported zeros and the panel was decorative.
+#[test]
+fn queue_metrics_are_truthful_while_the_scan_is_still_running() {
+    let h = harness(ScanResourceConfig {
+        // A small batch and a single queued batch: a mock scanner that costs
+        // nothing outruns SQLite immediately, so the writer really does push
+        // back and both counters really do move.
+        batch_size: 100,
+        queue_capacity_batches: 1,
+        progress_interval_ms: 50,
+        ..base_config()
+    });
+    let scan = start(
+        &h,
+        "live metrics",
+        target("D:\\Data", TargetKind::LocalFolder),
+        Arc::new(MockScanner::generated(FixtureSpec {
+            files: 400_000,
+            ..FixtureSpec::tiny(81)
+        })),
+        2,
+    )
+    .scan_id;
+
+    let observed: Arc<Mutex<Option<_>>> = Arc::new(Mutex::new(None));
+    assert!(
+        wait_for(|| {
+            let s = h.manager.snapshot(&scan).unwrap();
+            if s.state.is_terminal() {
+                return false;
+            }
+            if s.metrics.records_written > 0
+                && s.metrics.batches_written > 0
+                && s.metrics.elapsed_ms > 0
+                && s.metrics.peak_queue_depth > 0
+                && s.metrics.backpressure_waits > 0
+            {
+                *observed.lock().unwrap() = Some(s);
+                return true;
+            }
+            false
+        }),
+        "live queue depth and backpressure must be visible before the scan ends"
+    );
+
+    let live = observed.lock().unwrap().clone().unwrap();
+    assert!(
+        !live.state.is_terminal(),
+        "the sample was taken while the scan was still running: {live:?}"
+    );
+    assert!(
+        live.metrics.peak_queue_depth <= 1 + 2,
+        "still inside the documented bound: {:?}",
+        live.metrics
+    );
+    assert!(live.metrics.progress_events > 0);
+
+    h.manager.cancel(&scan).unwrap();
+    assert_eq!(h.manager.wait(&scan, WAIT), Some(ScanState::Cancelled));
+
+    // The final harvest can only have moved forward from what was observed.
+    let done = h.manager.snapshot(&scan).unwrap().metrics;
+    assert!(done.records_written >= live.metrics.records_written);
+    assert!(done.backpressure_waits >= live.metrics.backpressure_waits);
+    assert!(done.elapsed_ms >= live.metrics.elapsed_ms);
+}
+
+// ---------------------------------------------------------------------------
+// Registry retention: a session is a cache, the catalog row is the record
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_long_lived_manager_does_not_accumulate_finished_sessions() {
+    let config = ScanResourceConfig {
+        max_concurrent_scans: 2,
+        max_registered_scans: 4,
+        global_worker_budget: 2,
+        max_workers_per_scan: 1,
+        batch_size: 100,
+        queue_capacity_batches: 2,
+        progress_interval_ms: 50,
+        ..base_config()
+    };
+    let h = harness(config);
+    let registry_bound = TERMINAL_SESSION_RETENTION + config.max_registered_scans;
+
+    let runs = TERMINAL_SESSION_RETENTION * 5;
+    let mut ids = Vec::with_capacity(runs);
+    for i in 0..runs {
+        let id = start(
+            &h,
+            &format!("scan {i}"),
+            target(&format!("D:\\Vol{i}"), TargetKind::LocalFolder),
+            Arc::new(MockScanner::generated(FixtureSpec {
+                files: 40,
+                directories: 4,
+                ..FixtureSpec::tiny(900 + i as u64)
+            })),
+            1,
+        )
+        .scan_id;
+        assert!(h.manager.wait(&id, WAIT).is_some(), "scan {i} finished");
+        assert!(
+            h.manager.list_sessions().len() <= registry_bound,
+            "after {} scans the registry holds {} sessions (bound {registry_bound})",
+            i + 1,
+            h.manager.list_sessions().len()
+        );
+        ids.push(id);
+    }
+
+    // Everything ever run is still listed — from the catalog, which is where
+    // the authoritative counters live.
+    let summaries = h.manager.list_summaries().unwrap();
+    assert_eq!(summaries.len(), runs);
+    assert!(summaries.iter().all(|s| s.state.is_terminal()));
+
+    // The scan that just finished is still cached, so the dashboard's
+    // "just finished" affordance keeps working.
+    let newest = ids.last().unwrap();
+    assert!(h.manager.snapshot(newest).is_ok());
+    assert!(h.manager.snapshot(newest).unwrap().state.is_terminal());
+
+    // The oldest one was evicted: a dropped cache entry, not a lost record.
+    let oldest = &ids[0];
+    assert_eq!(
+        h.manager.snapshot(oldest).unwrap_err().code,
+        "SCAN_NOT_FOUND",
+        "the in-memory session is gone"
+    );
+    let summary = h.manager.summary(oldest).unwrap();
+    assert!(summary.state.is_terminal());
+    assert!(summary.file_count > 0, "counters survive in the catalog");
+    // Cancel stays idempotent for an evicted scan; it must not regress to
+    // SCAN_NOT_FOUND, which is reserved for a scan nobody has ever heard of.
+    assert!(h.manager.cancel(oldest).unwrap().is_terminal());
+    assert_eq!(
+        h.manager
+            .cancel(&ScanId::new("scan-never-existed"))
+            .unwrap_err()
+            .code,
+        "SCAN_NOT_FOUND"
+    );
+
+    // Diagnostics is built from the registry, so it is bounded too.
+    let d = scan_diagnostics(&h.manager, 1_786_797_296_789);
+    assert!(d.sessions.len() <= registry_bound);
+    assert_eq!(d.running_scans, 0);
 }

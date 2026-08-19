@@ -546,73 +546,111 @@ impl DuplicateManager {
                 if session.cancel.is_cancelled() {
                     return Ok(());
                 }
-                let members = run.confirmed_members(size, &hash)?;
-                let Some((reference, rest)) = members.split_first() else {
-                    continue;
-                };
-                let mut failures = Vec::new();
-                let mut bytes = 0u64;
-                let reference_expected = Expected {
-                    size: reference.size,
-                    modified_at: reference.modified_at,
-                };
-                for member in rest {
-                    if session.cancel.is_cancelled() {
+                self.verify_class(run_id, session, run, tracker, size, &hash)?;
+            }
+        }
+    }
+
+    /// Stage D for one confirmed size/hash class, one page of members at a time.
+    ///
+    /// A hash class is as crowded as the filesystem makes it, so neither the
+    /// member list nor the failure list may be held whole: both are capped at
+    /// `batch_size` rows, the same bound the hashing stages already page by.
+    /// The reference is the first member of the first page and is re-read for
+    /// every comparison, exactly as before.
+    fn verify_class(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+        size: u64,
+        hash: &str,
+    ) -> AppResult<()> {
+        let page = self.config.batch_size.max(1);
+        let mut members = run.confirmed_members(size, hash, None, page)?;
+        let Some(reference) = members.first().cloned() else {
+            return Ok(());
+        };
+        let reference_expected = Expected {
+            size: reference.size,
+            modified_at: reference.modified_at,
+        };
+        // The reference is not compared against itself; every later page is
+        // compared in full.
+        let mut skip_reference = true;
+        loop {
+            let Some(last_id) = members.last().map(|m| m.candidate_id) else {
+                return Ok(());
+            };
+            let exhausted = members.len() < page;
+            let compared = if skip_reference {
+                &members[1..]
+            } else {
+                &members[..]
+            };
+            skip_reference = false;
+
+            let mut failures = Vec::new();
+            let mut bytes = 0u64;
+            let mut cancelled = false;
+            for member in compared {
+                if session.cancel.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                let outcome = hash::bytes_equal(
+                    Path::new(&reference.internal_path),
+                    reference_expected,
+                    Path::new(&member.internal_path),
+                    Expected {
+                        size: member.size,
+                        modified_at: member.modified_at,
+                    },
+                    self.config.read_buffer_bytes,
+                    &session.cancel,
+                );
+                match outcome {
+                    Err(stopped) => {
+                        bytes += stopped.bytes_read;
+                        cancelled = true;
                         break;
                     }
-                    let outcome = hash::bytes_equal(
-                        Path::new(&reference.internal_path),
-                        reference_expected,
-                        Path::new(&member.internal_path),
-                        Expected {
-                            size: member.size,
-                            modified_at: member.modified_at,
-                        },
-                        self.config.read_buffer_bytes,
-                        &session.cancel,
-                    );
-                    match outcome {
-                        Err(cancelled) => {
-                            bytes += cancelled.bytes_read;
-                            break;
-                        }
-                        Ok(Ok((true, read))) => bytes += read,
-                        Ok(Ok((false, read))) => {
-                            bytes += read;
-                            failures.push((
-                                member.candidate_id,
-                                failure_row(
-                                    member,
-                                    DuplicateFailureKind::VerifyMismatch,
-                                    None,
-                                    "Bytes differ from the other members despite an equal hash",
-                                ),
-                            ));
-                        }
-                        Ok(Err(failure)) => {
-                            bytes += failure.bytes_read;
-                            failures.push((
-                                member.candidate_id,
-                                failure_row(
-                                    member,
-                                    failure.kind,
-                                    failure.os_code,
-                                    &failure.message,
-                                ),
-                            ));
-                        }
+                    Ok(Ok((true, read))) => bytes += read,
+                    Ok(Ok((false, read))) => {
+                        bytes += read;
+                        failures.push((
+                            member.candidate_id,
+                            failure_row(
+                                member,
+                                DuplicateFailureKind::VerifyMismatch,
+                                None,
+                                "Bytes differ from the other members despite an equal hash",
+                            ),
+                        ));
+                    }
+                    Ok(Err(failure)) => {
+                        bytes += failure.bytes_read;
+                        failures.push((
+                            member.candidate_id,
+                            failure_row(member, failure.kind, failure.os_code, &failure.message),
+                        ));
                     }
                 }
-                let failed = failures.len() as u64;
-                if !failures.is_empty() {
-                    run.record_failures(&failures)?;
-                }
-                self.bump(session, |p| {
-                    p.bytes_read = p.bytes_read.saturating_add(bytes);
-                    p.failure_count += failed;
-                });
-                self.publish(run_id, session, run, tracker, false);
             }
+            let failed = failures.len() as u64;
+            if !failures.is_empty() {
+                run.record_failures(&failures)?;
+            }
+            self.bump(session, |p| {
+                p.bytes_read = p.bytes_read.saturating_add(bytes);
+                p.failure_count += failed;
+            });
+            self.publish(run_id, session, run, tracker, false);
+            if cancelled || exhausted {
+                return Ok(());
+            }
+            members = run.confirmed_members(size, hash, Some(last_id), page)?;
         }
     }
 

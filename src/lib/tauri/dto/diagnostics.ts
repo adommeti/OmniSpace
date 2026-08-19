@@ -96,6 +96,43 @@ export interface ScanDiagnostics {
   backpressureWaits: number;
 }
 
+/**
+ * What the window knows about itself that Rust cannot see. Sent with an
+ * export so the bundle can name the webview and React builds -- the closest
+ * thing to a "frontend version" that exists at runtime (PRD FR-1400).
+ *
+ * Every field is sanitised backend-side before it is written.
+ */
+export interface DiagnosticsClientInfo {
+  reactVersion?: string;
+  /** `navigator.userAgent`: carries the WebView2 / WKWebView build number. */
+  userAgent?: string;
+  locale?: string;
+  timeZone?: string;
+  viewport?: string;
+  /** `"tauri"` or `"mock"`. */
+  backendKind?: string;
+}
+
+/**
+ * Argument to `export_diagnostics`.
+ *
+ * `includePaths` is explicit and defaults to `false` on both sides. With it
+ * unset, every path and path-derived name in the bundle is replaced by an
+ * opaque token derived from a salt generated for that one export and never
+ * written to the file: identical folders share a token inside the bundle, and
+ * nothing correlates across bundles or reverses. With it set, paths are
+ * written exactly as they are on disk and are never partially masked
+ * (ADR-014 decision 5).
+ *
+ * The in-app diagnostics screen is unaffected either way -- it shows the user
+ * real data about their own machine.
+ */
+export interface ExportDiagnosticsRequest {
+  includePaths: boolean;
+  client?: DiagnosticsClientInfo;
+}
+
 export const PHASE_ORDER: readonly ScanPhase[] = [
   "queued",
   "enumerating",

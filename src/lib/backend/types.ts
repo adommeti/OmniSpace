@@ -18,6 +18,7 @@ import type {
   AgeBreakdownRequest,
   AppSettings,
   Breakdown,
+  ExportDiagnosticsRequest,
   ExportOutcome,
   ExportReportRequest,
   ExportScanRequest,
@@ -81,10 +82,23 @@ export interface OmniSpaceBackend {
   /** Park an enumerating scan (rejects with `SCAN_NOT_PAUSABLE` if too late). */
   pauseScan(scanId: string): Promise<ScanSummary>;
   resumeScan(scanId: string): Promise<ScanSummary>;
-  /** Worker budgets, queue pressure and throughput for the scan dashboard. */
+  /**
+   * Worker budgets, queue pressure and throughput for the scan dashboard and
+   * the diagnostics screen. Unredacted by design: this is the user looking at
+   * their own machine.
+   */
   getScanDiagnostics(): Promise<ScanDiagnostics>;
   /** Bounded stream of scan state/progress changes. */
   onScanEvent(listener: (event: ScanEvent) => void): Unsubscribe;
+
+  // ---- Diagnostics export (Phase 15) --------------------------------------
+  // The one place diagnostics leave the machine, so the policy is explicit
+  // rather than implied. `includePaths: false` -- the default the UI offers --
+  // replaces every path and path-derived name with a token derived from a
+  // salt generated for that export and never written to the file. `null` back
+  // means the user dismissed the native save dialog, not an error.
+
+  exportDiagnostics(request: ExportDiagnosticsRequest): Promise<ExportOutcome | null>;
 
   getAppSettings(): Promise<AppSettings>;
   updateAppSettings(settings: AppSettings): Promise<AppSettings>;
