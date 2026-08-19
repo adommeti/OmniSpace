@@ -48,6 +48,25 @@ use super::validate::{self, Rejection};
 pub const MAX_ACTIVE_OPERATIONS: usize = 1;
 /// Previews the user has not acted on yet. Old ones fall off the back.
 const MAX_PREPARED: usize = 8;
+/// How long an unconfirmed preview is kept.
+///
+/// `MAX_PREPARED` bounds the *count*, which is not the same as bounding the
+/// retention: a `Prepared` holds up to `MAX_ITEMS_PER_OPERATION` resolved
+/// items, each carrying four owned strings and a `PathBuf`, and dismissing the
+/// confirmation dialog told the backend nothing. Eight abandoned previews of a
+/// large selection therefore sat in memory for the life of the process on
+/// behalf of an action the user had visibly declined.
+///
+/// Thirty minutes is chosen against the one case that a shorter window would
+/// break: a confirmation dialog left open while the user reads the warnings
+/// and checks a path. Expiring underneath them turns a confirm click into
+/// `OPERATION_NOT_PREVIEWED`, which is recoverable but is a worse outcome than
+/// holding the memory a while longer.
+///
+/// This bounds the retention; it does not end it at the moment the user
+/// dismisses the dialog. Doing that needs a `discard_preview` command and the
+/// IPC plumbing behind it.
+const PREPARED_TTL_MS: i64 = 30 * 60 * 1_000;
 /// Minimum spacing between two progress events for one operation.
 const PROGRESS_INTERVAL_MS: u128 = 250;
 /// Items per journal write.
@@ -55,6 +74,8 @@ const JOURNAL_BATCH: usize = 50;
 
 /// A previewed plan waiting for confirmation.
 struct Prepared {
+    /// When `preview` built it, for [`PREPARED_TTL_MS`].
+    prepared_at: i64,
     operation_id: OperationId,
     plan: OperationPlan,
     items: Vec<ResolvedItem>,
@@ -139,22 +160,32 @@ impl OperationManager {
 
     /// Resolve and describe a plan without touching anything.
     pub fn preview(&self, plan: OperationPlan) -> AppResult<OperationPreview> {
+        self.preview_at(plan, now_ms())
+    }
+
+    /// [`Self::preview`] with the clock supplied rather than read.
+    ///
+    /// The same seam `ElevationManager::start` and the scan pipeline use: an
+    /// answer that depends on the time is not testable if each call re-reads
+    /// `SystemTime::now()`. Retention ([`PREPARED_TTL_MS`]) is such an answer.
+    pub fn preview_at(&self, plan: OperationPlan, now: i64) -> AppResult<OperationPreview> {
         let plan = plan.validated()?;
         let mut items = {
             let catalog = self.catalog();
             resolve_items(&self.dirs, &catalog, &plan)?
         };
-        let now = now_ms();
         let operation_id =
             super::plan::new_operation_id(self.counter.fetch_add(1, Ordering::SeqCst), now);
         assign_destinations(&plan, &mut items, now)?;
         let preview = self.describe(&operation_id, &plan, &items);
 
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+        expire_prepared(&mut prepared, now);
         while prepared.len() >= MAX_PREPARED {
             prepared.pop_front();
         }
         prepared.push_back(Prepared {
+            prepared_at: now,
             operation_id,
             plan,
             items,
@@ -291,6 +322,21 @@ impl OperationManager {
     /// Run a previewed plan. Returns as soon as the batch is registered; the
     /// caller follows it through events or `get`.
     pub fn execute(self: &Arc<Self>, operation_id: &OperationId) -> AppResult<OperationRecord> {
+        self.execute_at(operation_id, now_ms())
+    }
+
+    /// [`Self::execute`] with the clock supplied rather than read.
+    ///
+    /// It has to exist alongside [`Self::preview_at`], not instead of it: the
+    /// two read the same timestamps ([`PREPARED_TTL_MS`] against
+    /// `Prepared::prepared_at`), so a seam on only one of them would have this
+    /// method comparing an injected stamp against the wall clock and expiring
+    /// every preview a test ever made.
+    pub fn execute_at(
+        self: &Arc<Self>,
+        operation_id: &OperationId,
+        now: i64,
+    ) -> AppResult<OperationRecord> {
         // Admission, the preview and the session all move under one lock.
         //
         // Counting the running batches, releasing the lock and inserting later
@@ -322,6 +368,10 @@ impl OperationManager {
 
             let prepared = {
                 let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+                // An expired preview reads as one that was never taken, which is
+                // the same answer the user already gets after eight newer ones
+                // push it off the front.
+                expire_prepared(&mut prepared, now);
                 let index = prepared
                     .iter()
                     .position(|p| p.operation_id == *operation_id)
@@ -349,7 +399,7 @@ impl OperationManager {
             (prepared, session)
         };
 
-        let started_at = now_ms();
+        let started_at = now;
         let progress = OperationProgress {
             total_items: prepared.items.len() as u64,
             total_bytes: prepared.preview.total_bytes,
@@ -910,6 +960,20 @@ fn stale_scan_ids(catalog: &CatalogDb, touched: &[String]) -> Vec<ScanId> {
 }
 
 /// Work out where every item goes, and notice up front what cannot work.
+/// Drop previews older than [`PREPARED_TTL_MS`].
+///
+/// The queue is in insertion order and `preview` stamps monotonically, so the
+/// expired entries are always a prefix: this stops at the first live one rather
+/// than walking the whole queue.
+fn expire_prepared(prepared: &mut VecDeque<Prepared>, now: i64) {
+    while prepared
+        .front()
+        .is_some_and(|p| now.saturating_sub(p.prepared_at) > PREPARED_TTL_MS)
+    {
+        prepared.pop_front();
+    }
+}
+
 fn assign_destinations(
     plan: &OperationPlan,
     items: &mut [ResolvedItem],

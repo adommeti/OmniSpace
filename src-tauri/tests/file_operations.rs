@@ -930,3 +930,66 @@ fn two_simultaneous_confirmations_start_exactly_one_batch() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Preview retention
+// ---------------------------------------------------------------------------
+
+/// Half an hour, matching `PREPARED_TTL_MS`. Not imported: the constant is
+/// private, and a test that reaches for it would pass no matter what value it
+/// held. This asserts the documented behaviour instead.
+const TTL_MS: i64 = 30 * 60 * 1_000;
+
+#[test]
+fn a_preview_the_user_never_confirmed_does_not_outlive_its_ttl() {
+    let fx = fixture();
+    let plan = || fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]);
+
+    let abandoned = fx
+        .state
+        .operations
+        .preview_at(plan(), 0)
+        .expect("first preview")
+        .operation_id;
+
+    // Still confirmable well inside the window -- a dialog left open while the
+    // user reads the warnings must not expire underneath them.
+    assert!(
+        fx.state.operations.preview_at(plan(), TTL_MS - 1).is_ok(),
+        "a second preview inside the window is unremarkable"
+    );
+    assert!(
+        fx.state.operations.get(&abandoned).is_err(),
+        "not yet executed, so it has no journal row"
+    );
+
+    // One preview past the window sweeps it.
+    fx.state
+        .operations
+        .preview_at(plan(), TTL_MS + 1)
+        .expect("third preview");
+
+    let refused = fx
+        .state
+        .operations
+        .execute_at(&abandoned, TTL_MS + 1)
+        .expect_err("an expired preview is not executable");
+    assert_eq!(refused.code, "OPERATION_NOT_PREVIEWED");
+}
+
+#[test]
+fn confirming_inside_the_window_still_runs_the_batch() {
+    let fx = fixture();
+    let preview = fx
+        .state
+        .operations
+        .preview_at(fx.plan(OperationKind::PermanentDelete, &["gamma.txt"]), 0)
+        .expect("preview");
+    let id = preview.operation_id.clone();
+    fx.state
+        .operations
+        .execute_at(&id, TTL_MS - 1)
+        .expect("a confirmation inside the window runs");
+    fx.wait(&id);
+    assert!(!fx.root.join("gamma.txt").exists());
+}
