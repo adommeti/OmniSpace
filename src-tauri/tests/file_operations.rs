@@ -792,3 +792,141 @@ fn a_crafted_absolute_node_name_cannot_replace_the_chosen_destination() {
         outside.display()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Admission control
+// ---------------------------------------------------------------------------
+
+/// A mutator that parks in `delete` until it is released, so a batch can be
+/// held in the `Running` state for as long as a test needs it there.
+struct GatedMutator {
+    gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl GatedMutator {
+    fn new() -> Self {
+        Self {
+            gate: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &*self.gate;
+        *lock.lock().expect("gate") = true;
+        cv.notify_all();
+    }
+}
+
+impl omnispace_lib::operations::FileMutator for GatedMutator {
+    fn copy(
+        &self,
+        _src: &Path,
+        _dst: &Path,
+        _cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<u64, omnispace_lib::operations::validate::Rejection> {
+        unreachable!("this test only deletes")
+    }
+
+    fn move_to(
+        &self,
+        _src: &Path,
+        _dst: &Path,
+        _cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<u64, omnispace_lib::operations::validate::Rejection> {
+        unreachable!("this test only deletes")
+    }
+
+    fn rename(
+        &self,
+        _src: &Path,
+        _dst: &Path,
+    ) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        unreachable!("this test only deletes")
+    }
+
+    fn recycle(&self, _src: &Path) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        unreachable!("this test only deletes")
+    }
+
+    fn delete(
+        &self,
+        _src: &Path,
+        _cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        let (lock, cv) = &*self.gate;
+        let mut released = lock.lock().expect("gate");
+        while !*released {
+            released = cv.wait(released).expect("gate wait");
+        }
+        Ok(())
+    }
+
+    fn supports_recycle(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+}
+
+#[test]
+fn two_simultaneous_confirmations_start_exactly_one_batch() {
+    use std::sync::{Arc, Barrier};
+
+    let fx = fixture();
+    let mutator = Arc::new(GatedMutator::new());
+    let manager = Arc::new(omnispace_lib::operations::OperationManager::with_mutator(
+        fx.state.dirs.clone(),
+        Arc::clone(&fx.state.catalog),
+        Arc::new(omnispace_lib::operations::NoopOperationEvents),
+        Arc::clone(&mutator) as Arc<dyn omnispace_lib::operations::FileMutator>,
+    ));
+
+    let first = manager
+        .preview(fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]))
+        .expect("first preview")
+        .operation_id;
+    let second = manager
+        .preview(fx.plan(OperationKind::PermanentDelete, &["beta.txt"]))
+        .expect("second preview")
+        .operation_id;
+
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = [first, second]
+        .into_iter()
+        .map(|id| {
+            let manager = Arc::clone(&manager);
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                manager.execute(&id).is_ok()
+            })
+        })
+        .collect();
+    let admitted = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .filter(|ok| *ok)
+        .count();
+
+    mutator.release();
+
+    assert_eq!(
+        admitted, 1,
+        "MAX_ACTIVE_OPERATIONS is 1, so exactly one of two simultaneous confirmations \
+         may start a destructive batch"
+    );
+
+    // Let the admitted batch finish before the fixture's temp tree is dropped.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while manager
+        .list(10)
+        .expect("journal")
+        .iter()
+        .any(|r| !r.state.is_terminal())
+    {
+        assert!(Instant::now() < deadline, "batch did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

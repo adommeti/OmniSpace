@@ -291,35 +291,63 @@ impl OperationManager {
     /// Run a previewed plan. Returns as soon as the batch is registered; the
     /// caller follows it through events or `get`.
     pub fn execute(self: &Arc<Self>, operation_id: &OperationId) -> AppResult<OperationRecord> {
-        let prepared = {
-            let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
-            let index = prepared
-                .iter()
-                .position(|p| p.operation_id == *operation_id)
-                .ok_or_else(|| {
-                    AppError::validation(
-                        "OPERATION_NOT_PREVIEWED",
-                        "Preview the operation again before running it",
-                    )
-                })?;
-            prepared.remove(index).ok_or_else(|| {
-                AppError::internal("OPERATION_NOT_PREVIEWED", "The preview disappeared")
-            })?
-        };
-
-        {
-            let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        // Admission, the preview and the session all move under one lock.
+        //
+        // Counting the running batches, releasing the lock and inserting later
+        // is not admission control: two confirmations arriving together both
+        // read zero and both start, which is precisely what
+        // `MAX_ACTIVE_OPERATIONS` exists to prevent (the collision and
+        // revalidation answers stop being well defined once two batches
+        // interleave on one filesystem). `ScanManager::register` and
+        // `DuplicateManager::start` already reserve their slot this way; this
+        // is the same shape.
+        //
+        // Lock order is sessions -> prepared, and nothing takes them the other
+        // way round: `preview` touches `prepared` alone.
+        let (prepared, session) = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             let active = sessions
                 .values()
                 .filter(|s| !s.state().is_terminal())
                 .count();
             if active >= MAX_ACTIVE_OPERATIONS {
+                // Returned before the preview is consumed, so a user who
+                // confirmed while another batch was running can retry theirs
+                // without previewing again.
                 return Err(AppError::validation(
                     "OPERATION_ALREADY_RUNNING",
                     "Wait for the running file operation to finish",
                 ));
             }
-        }
+
+            let prepared = {
+                let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+                let index = prepared
+                    .iter()
+                    .position(|p| p.operation_id == *operation_id)
+                    .ok_or_else(|| {
+                        AppError::validation(
+                            "OPERATION_NOT_PREVIEWED",
+                            "Preview the operation again before running it",
+                        )
+                    })?;
+                prepared.remove(index).ok_or_else(|| {
+                    AppError::internal("OPERATION_NOT_PREVIEWED", "The preview disappeared")
+                })?
+            };
+
+            let session = Arc::new(Session {
+                cancel: CancellationToken::new(),
+                progress: Mutex::new(OperationProgress {
+                    total_items: prepared.items.len() as u64,
+                    total_bytes: prepared.preview.total_bytes,
+                    ..OperationProgress::default()
+                }),
+                state: Mutex::new(OperationState::Running),
+            });
+            sessions.insert(prepared.operation_id.clone(), Arc::clone(&session));
+            (prepared, session)
+        };
 
         let started_at = now_ms();
         let progress = OperationProgress {
@@ -342,51 +370,62 @@ impl OperationManager {
             failure: None,
         };
 
-        {
+        // Everything from here on can fail, and the slot above is already
+        // reserved. Each failure path releases it: a `Running` session left in
+        // the map is never terminal, so it would wedge admission for the rest
+        // of the process's life.
+        let id = prepared.operation_id.clone();
+        let journaled = {
             let mut catalog = self.catalog();
-            catalog.insert_operation(&record)?;
-            let rows: Vec<CatalogOperationItem> = prepared
-                .items
-                .iter()
-                .map(|i| CatalogOperationItem {
-                    item_id: 0,
-                    scan_id: i.scan_id.clone(),
-                    node_id: i.node_id,
-                    source_path: i.display_path.clone(),
-                    destination_path: i.destination_display.clone(),
-                    size: i.size,
-                    outcome: ItemOutcome::Pending,
-                    issue: None,
-                    os_code: None,
-                    message: None,
-                    completed_at: None,
-                })
-                .collect();
-            catalog.insert_operation_items(&prepared.operation_id, &rows)?;
+            catalog.insert_operation(&record).and_then(|()| {
+                let rows: Vec<CatalogOperationItem> = prepared
+                    .items
+                    .iter()
+                    .map(|i| CatalogOperationItem {
+                        item_id: 0,
+                        scan_id: i.scan_id.clone(),
+                        node_id: i.node_id,
+                        source_path: i.display_path.clone(),
+                        destination_path: i.destination_display.clone(),
+                        size: i.size,
+                        outcome: ItemOutcome::Pending,
+                        issue: None,
+                        os_code: None,
+                        message: None,
+                        completed_at: None,
+                    })
+                    .collect();
+                catalog.insert_operation_items(&prepared.operation_id, &rows)
+            })
+        };
+        if let Err(err) = journaled {
+            self.release_slot(&id);
+            return Err(err);
         }
-
-        let session = Arc::new(Session {
-            cancel: CancellationToken::new(),
-            progress: Mutex::new(progress),
-            state: Mutex::new(OperationState::Running),
-        });
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(prepared.operation_id.clone(), Arc::clone(&session));
 
         self.emit(OperationEventKind::State, &record);
 
         let manager = Arc::clone(self);
-        let id = prepared.operation_id.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("omnispace-operation-{}", id.as_str()))
             .spawn(move || manager.run(prepared, session))
-            .map_err(|e| {
+        {
+            self.release_slot(&id);
+            return Err(
                 AppError::internal("OPERATION_THREAD", "Could not start the operation")
-                    .with_details(e.to_string())
-            })?;
+                    .with_details(err.to_string()),
+            );
+        }
         self.get(&id)
+    }
+
+    /// Give back an admission slot reserved by [`Self::execute`] that never
+    /// became a running batch.
+    fn release_slot(&self, operation_id: &OperationId) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(operation_id);
     }
 
     fn run(self: Arc<Self>, prepared: Prepared, session: Arc<Session>) {
