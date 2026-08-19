@@ -15,8 +15,8 @@ const statusBadgeVariants = cva(
     variants: {
       tone: {
         neutral: "border-border bg-muted text-muted-foreground",
-        info: "border-info/30 bg-info/10 text-info",
-        success: "border-success/30 bg-success/10 text-success",
+        info: "border-info/30 bg-info/10 text-info-foreground dark:text-info",
+        success: "border-success/30 bg-success/10 text-success-foreground dark:text-success",
         warning: "border-warning/40 bg-warning/15 text-warning-foreground dark:text-warning",
         destructive: "border-destructive/30 bg-destructive/10 text-destructive",
       },
