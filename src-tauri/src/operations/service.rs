@@ -63,9 +63,10 @@ const MAX_PREPARED: usize = 8;
 /// `OPERATION_NOT_PREVIEWED`, which is recoverable but is a worse outcome than
 /// holding the memory a while longer.
 ///
-/// This bounds the retention; it does not end it at the moment the user
-/// dismisses the dialog. Doing that needs a `discard_preview` command and the
-/// IPC plumbing behind it.
+/// This is the backstop, not the primary path: [`OperationManager::discard`]
+/// drops a preview the moment the confirmation dialog is dismissed. The TTL is
+/// what covers the dismissals that never reach the backend -- a closed window,
+/// a reloaded webview, a frontend that failed mid-flight.
 const PREPARED_TTL_MS: i64 = 30 * 60 * 1_000;
 /// Minimum spacing between two progress events for one operation.
 const PROGRESS_INTERVAL_MS: u128 = 250;
@@ -192,6 +193,26 @@ impl OperationManager {
             preview: preview.clone(),
         });
         Ok(preview)
+    }
+
+    /// Drop a preview the user walked away from, at the moment they walk away.
+    ///
+    /// [`PREPARED_TTL_MS`] bounds how long an abandoned preview can sit in
+    /// memory; this ends it as soon as the confirmation dialog is dismissed,
+    /// which is the point at which the user has told us they do not want it.
+    /// The TTL stays as the backstop for the dismissals that never report
+    /// back -- a closed window, a reloaded webview, a frontend that failed
+    /// mid-flight.
+    ///
+    /// Deliberately infallible and idempotent. It is called from a dialog
+    /// close handler, which also fires on paths where the preview is already
+    /// gone (confirmed, expired, pushed off the back by `MAX_PREPARED`).
+    /// Reporting "no such preview" there would turn ordinary cleanup into an
+    /// error the user sees, for a request whose postcondition -- this preview
+    /// is not retained -- already holds.
+    pub fn discard(&self, operation_id: &OperationId) {
+        let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
+        prepared.retain(|p| p.operation_id != *operation_id);
     }
 
     fn describe(

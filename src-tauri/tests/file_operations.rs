@@ -993,3 +993,65 @@ fn confirming_inside_the_window_still_runs_the_batch() {
     fx.wait(&id);
     assert!(!fx.root.join("gamma.txt").exists());
 }
+
+/// The TTL bounds how long an abandoned preview survives; dismissing the
+/// dialog is meant to end it immediately. This is the difference between the
+/// two: nothing here advances the clock, so the only thing that can make the
+/// preview unexecutable is `discard` having actually dropped it.
+#[test]
+fn dismissing_the_confirmation_drops_the_preview_at_once() {
+    let fx = fixture();
+    let id = fx
+        .state
+        .operations
+        .preview_at(fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]), 0)
+        .expect("preview")
+        .operation_id;
+
+    fx.state.operations.discard(&id);
+
+    let refused = fx
+        .state
+        .operations
+        .execute_at(&id, 1)
+        .expect_err("a dismissed preview is not executable");
+    assert_eq!(refused.code, "OPERATION_NOT_PREVIEWED");
+    assert!(
+        fx.root.join("alpha.txt").exists(),
+        "and nothing was touched on the way"
+    );
+}
+
+/// `discard` is called from a dialog close handler, which also fires on paths
+/// where the preview has already gone -- confirmed, expired, or pushed off the
+/// back of the queue. Those must not be errors, and must not disturb the
+/// previews the user is still holding.
+#[test]
+fn discarding_a_preview_that_is_already_gone_is_harmless() {
+    let fx = fixture();
+    let keep = fx
+        .state
+        .operations
+        .preview_at(fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]), 0)
+        .expect("preview")
+        .operation_id;
+    let gone = fx
+        .state
+        .operations
+        .preview_at(fx.plan(OperationKind::PermanentDelete, &["gamma.txt"]), 0)
+        .expect("preview")
+        .operation_id;
+
+    fx.state.operations.discard(&gone);
+    fx.state.operations.discard(&gone);
+    fx.state
+        .operations
+        .discard(&OperationId::new("op-never-existed"));
+
+    fx.state
+        .operations
+        .execute_at(&keep, 1)
+        .expect("the other preview is untouched");
+    fx.wait(&keep);
+    assert!(!fx.root.join("alpha.txt").exists());
+}

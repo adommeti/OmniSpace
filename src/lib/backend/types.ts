@@ -161,6 +161,12 @@ export interface OmniSpaceBackend {
 
   getOperationCapabilities(forPath?: string): Promise<OperationCapabilities>;
   previewOperation(plan: OperationPlan): Promise<OperationPreview>;
+  /**
+   * Releases a preview the user dismissed without confirming, so the resolved
+   * items behind it stop occupying memory. Succeeds whether or not the preview
+   * was still held -- callers are close handlers, not transactions.
+   */
+  discardOperationPreview(operationId: string): Promise<void>;
   /** Runs a previewed plan. Every item is revalidated before it is touched. */
   executeOperation(operationId: string): Promise<OperationRecord>;
   cancelOperation(operationId: string): Promise<void>;

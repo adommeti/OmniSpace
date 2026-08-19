@@ -173,6 +173,11 @@ export class MockOperationEngine {
     return preview;
   }
 
+  discard(operationId: string): void {
+    const index = this.prepared.findIndex((p) => p.operationId === operationId);
+    if (index >= 0) this.prepared.splice(index, 1);
+  }
+
   execute(operationId: string): OperationRecord {
     const index = this.prepared.findIndex((p) => p.operationId === operationId);
     if (index < 0) throw new Error("OPERATION_NOT_PREVIEWED");

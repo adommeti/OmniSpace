@@ -129,6 +129,23 @@ export function usePreviewOperation() {
 }
 
 /**
+ * Releases a preview the user dismissed without confirming.
+ *
+ * Fire-and-forget by design: the preview it names is already gone from the
+ * user's screen, so there is nothing a failure here could ask them to do, and
+ * the backend keeps a TTL that reclaims it anyway. What this buys is the
+ * common case -- an abandoned confirmation stops holding up to
+ * `MAX_ITEMS_PER_OPERATION` resolved items the moment the dialog closes,
+ * rather than for the next thirty minutes.
+ */
+export function useDiscardOperationPreview() {
+  const backend = useBackend();
+  return useMutation({
+    mutationFn: (operationId: string) => backend.discardOperationPreview(operationId),
+  });
+}
+
+/**
  * Runs a plan the user has already seen and confirmed. Separate from the
  * preview mutation on purpose: a confirmation must map to exactly one call.
  *

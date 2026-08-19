@@ -99,6 +99,7 @@ export function createTauriBackend(): OmniSpaceBackend {
     },
     getOperationCapabilities: operationCommands.getOperationCapabilities,
     previewOperation: operationCommands.previewOperation,
+    discardOperationPreview: operationCommands.discardOperationPreview,
     executeOperation: operationCommands.executeOperation,
     cancelOperation: operationCommands.cancelOperation,
     listOperations: operationCommands.listOperations,
