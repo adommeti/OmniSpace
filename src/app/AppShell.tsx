@@ -35,7 +35,7 @@ function readNavPreference(): boolean | null {
 
 /**
  * Application shell (UX_SPEC.md §3):
- * - primary navigation rail: icon-only below 1280px, expanded above, user override persisted;
+ * - primary navigation rail: icon-only below 1200px, expanded above, user override persisted;
  * - top command bar: page title, AI toggle, theme toggle;
  * - content viewport (only scrolling region);
  * - AI panel docked inline ≥1600px, slide-over sheet below.
@@ -87,6 +87,22 @@ export function AppShell({ route, onNavigate, onNavigateRoute, children }: AppSh
     <ShellContext.Provider value={shell}>
       <TooltipProvider delayDuration={300}>
         <div className="bg-background text-foreground flex h-full min-h-0">
+          {/* First focusable element in the shell: lets keyboard users bypass up to
+              8 nav items without tabbing through them on every page load. href="#main"
+              keeps it a real, working link without JS; the click handler moves focus
+              explicitly so it also works on a repeat click (fragment nav alone is a
+              no-op when the hash doesn't change) and in jsdom, which doesn't emulate
+              the browser's native focus-on-fragment-navigation behaviour. */}
+          <a
+            href="#main"
+            onClick={(e) => {
+              e.preventDefault();
+              document.getElementById("main")?.focus();
+            }}
+            className="focus:bg-background focus:text-foreground focus-visible:ring-ring/50 sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:shadow-lg focus-visible:ring-[3px] focus-visible:outline-none"
+          >
+            Skip to main content
+          </a>
           <NavRail
             items={items}
             active={active}
@@ -130,7 +146,13 @@ export function AppShell({ route, onNavigate, onNavigateRoute, children }: AppSh
             </header>
 
             <div className="flex min-h-0 flex-1">
-              <main id="main" className="min-h-0 min-w-0 flex-1 overflow-auto p-4">
+              {/* tabIndex={-1}: not in tab order, but makes `#main` a valid focus
+                  target so the skip link actually moves focus, not just scroll. */}
+              <main
+                id="main"
+                tabIndex={-1}
+                className="min-h-0 min-w-0 flex-1 overflow-auto p-4 focus:outline-none"
+              >
                 {children}
               </main>
               <div id="ai-panel" className="contents">
@@ -205,7 +227,8 @@ function NavRail({ items, active, expanded, onNavigate, onToggle }: NavRailProps
       data-expanded={expanded}
       className={cn(
         "bg-sidebar text-sidebar-foreground flex shrink-0 flex-col border-r transition-[width] duration-150",
-        expanded ? "w-56" : "w-14",
+        // Collapsed rail: 64px, within UX_SPEC.md §3's 64–72px icon-rail range (was 56px/w-14).
+        expanded ? "w-56" : "w-16",
       )}
     >
       <div
