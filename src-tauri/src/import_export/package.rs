@@ -121,6 +121,13 @@ pub fn export_scan(
         fs::remove_file(&vacuum_path)
             .map_err(|e| AppError::from(e).with_path(vacuum_path.to_string_lossy().into_owned()))?;
     }
+    // Armed *before* `VACUUM INTO` runs, not after it returns. The vacuum is
+    // the one call here that materialises a full copy of the scan database, so
+    // it is also the call most likely to fail on a full volume -- and a guard
+    // armed afterwards never runs on that path, leaving a scan-sized scratch
+    // file behind on the disk that just ran out of room. Arming first costs
+    // nothing when the vacuum succeeds and cleans up when it does not.
+    let _vacuum_guard = ScratchFile(vacuum_path.clone());
     let meta = {
         let ro = ScanDb::open_read_only(&scan_db_path)?;
         let vacuum_dest = vacuum_path.to_string_lossy().into_owned();
@@ -138,7 +145,6 @@ pub fn export_scan(
             .map_err(AppError::from)?;
         ro.metadata()?
     };
-    let _vacuum_guard = ScratchFile(vacuum_path.clone());
     let scan_db_len = fs::metadata(&vacuum_path)
         .map_err(|e| AppError::from(e).with_path(vacuum_path.to_string_lossy().into_owned()))?
         .len();
