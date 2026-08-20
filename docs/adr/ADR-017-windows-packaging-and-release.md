@@ -96,6 +96,34 @@ failure mode — the Shell refusing a path months later — is invisible in CI. 
 for the same reason: a renamed manifest is a compile error everywhere, not a
 silently dropped setting on the one platform nobody builds locally.
 
+The first version of this shipped a manifest that was correct in every
+property listed above and still broke every Windows binary in the workspace.
+Its prose used `--` as an em dash inside an XML comment, which XML forbids. The
+linker embedded it without complaint, the content assertions passed, and the
+Windows job failed with
+
+```text
+The application has failed to start because its side-by-side configuration is
+incorrect. (os error 14001)
+```
+
+The lesson is not "be careful with punctuation". It is that the manifest has
+exactly one consumer, the side-by-side loader, and that a manifest which
+asserts the right things and cannot be parsed is worse than no manifest at all.
+`tests/windows_manifest.rs` therefore now has a structural half — no `--`
+inside a comment, every comment terminated, `assemblyIdentity` present and
+first, its version tracking the crate's — alongside the content half. Each of
+those was verified to fail when its bug is reintroduced. No XML parser was
+added: one dependency for one file is a poor trade, and these checks target the
+ways this file has actually been broken.
+
+The `assemblyIdentity` requirement came out of the same investigation.
+Tauri's default manifest omits it and works, because a lone Common Controls
+dependency is a shape Windows has always tolerated; a manifest that also
+carries `compatibility`, `trustInfo` and `windowsSettings` is a full
+application manifest and is held to the documented schema, whose first rule is
+that `assemblyIdentity` comes first.
+
 The `asInvoker` line deserves its own note. It is the default in the absence of
 a `trustInfo` section, so it changes no behaviour. It is there so that a build
 that started asking for `requireAdministrator` would be a one-line diff in a
@@ -210,6 +238,10 @@ at the payload level. It is a stated gap, not an assumption.
   what file operations can do, and is documented rather than papered over.
 - Packaging regressions can hide between releases. The mitigation is that
   releases are dispatched, not accidental, and the dispatch runs the whole gate.
+- The Windows runner's working tree is reused across runs, so `.gitattributes`
+  alone does not fix line endings that were already checked out wrong. The
+  release workflow renormalises the tree explicitly, which touches every tracked
+  file and therefore makes each release build a clean compile.
 - Nothing here is signed, so nothing here can enable `elevated-writes`.
 
 ## What this does not decide

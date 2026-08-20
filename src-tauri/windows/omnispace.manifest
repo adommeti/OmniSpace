@@ -1,17 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   The Windows side-by-side manifest embedded into the application executable by
-  `build.rs`. It replaces the default manifest `tauri-build` would otherwise
-  embed, which declares only the Common Controls dependency below.
+  `build.rs`, replacing the default one `tauri-build` would supply. It exists
+  for `longPathAware` at the bottom; everything above it is what a manifest has
+  to carry to be a valid one. See ADR-017 and `tests/windows_manifest.rs`.
 
-  Why this file exists at all: `longPathAware`. See ADR-017.
+  Element order and the identity below are not stylistic. `assembly`'s first
+  subelement must be `assemblyIdentity`, and the loader refuses a manifest that
+  omits it with ERROR_SXS_CANT_GEN_ACTCTX (os error 14001) — the process then
+  fails to start at all. Tauri's default manifest survives without one because
+  a lone Common-Controls dependency is the special case Windows has always
+  tolerated; a manifest that also carries compatibility, trustInfo and
+  windowsSettings is a full application manifest and is held to the schema.
 -->
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<assembly
+  xmlns="urn:schemas-microsoft-com:asm.v1"
+  xmlns:asmv3="urn:schemas-microsoft-com:asm.v3"
+  manifestVersion="1.0"
+>
+  <!-- Must be first. `version` tracks the crate version; a test asserts it. -->
+  <assemblyIdentity
+    type="win32"
+    name="dev.omnispace.app"
+    version="0.1.0.0"
+    processorArchitecture="*"
+  />
+
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!--
+        Windows 10, Windows 11 and Windows Server 2016/2019/2022 — the platform
+        PRD.md names. `longPathAware` is only honoured from Windows 10 1607, so
+        declaring an older target would declare support this cannot deliver.
+      -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+
   <!--
-    Carried over verbatim from tauri-build's default manifest, and not optional:
-    the crate depends on `tauri-plugin-dialog`, whose native file pickers are
-    Common Controls v6 dialogs. Replacing the default manifest without this
-    element is how a Tauri app loses its file dialogs.
+    Carried over verbatim from tauri-build's default, and not optional: the
+    crate depends on `tauri-plugin-dialog`, whose native file pickers are
+    Common Controls v6 dialogs. Replacing the default manifest without this is
+    how a Tauri app loses its file dialogs.
   -->
   <dependency>
     <dependentAssembly>
@@ -30,10 +60,9 @@
     The application itself never runs elevated. Privileged work is a separate
     process launched per operation through the `runas` verb, with its own
     consent prompt and its own tiny verb set (ADR-015). `asInvoker` is the
-    default in the absence of a `trustInfo` section, but stating it makes the
-    boundary an assertion in the shipped binary rather than a convention: a
-    build that started asking for `requireAdministrator` would be a visible
-    one-line diff here, and `tests/windows_manifest.rs` fails if it happens.
+    default without a `trustInfo` section, so this changes no behaviour — it
+    makes the boundary an assertion in the shipped binary instead of a
+    convention, and `tests/windows_manifest.rs` fails if it ever changes.
   -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -43,41 +72,26 @@
     </security>
   </trustInfo>
 
-  <!--
-    Windows 10 and Windows 11. PRD.md names those (and Windows Server desktop
-    sessions, which share the GUID) as the supported platform, and
-    `longPathAware` below is only honoured from Windows 10 1607 onwards, so
-    declaring an older target would be declaring support the manifest cannot
-    deliver.
-  -->
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
-    </application>
-  </compatibility>
-
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
+  <asmv3:application>
+    <asmv3:windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">
       <!--
         The scanner does not need this: `src/scan/windows/path.rs` holds every
         path in extended-length form (`\\?\C:\...`, `\\?\UNC\server\share\...`),
-        which is exempt from MAX_PATH whatever the manifest says. Rust's `std`
-        does not need it either -- it prepends the same prefix internally.
+        exempt from MAX_PATH whatever the manifest says. Rust's `std` does not
+        need it either — it prepends the same prefix internally.
 
-        The Shell does. `src/operations/windows.rs` reaches
-        `IFileOperation` through `SHCreateItemFromParsingName`, which parses a
-        *display* path and rejects the `\\?\` prefix outright, so copy, move,
-        rename and recycle have no extended-length escape hatch available. On a
-        process that is not long-path aware they fail at MAX_PATH -- on exactly
-        the deep trees this app exists to find.
+        The Shell does. `src/operations/windows.rs` reaches `IFileOperation`
+        through `SHCreateItemFromParsingName`, which parses a *display* path and
+        rejects the `\\?\` prefix, so copy, move, rename and recycle have no
+        extended-length escape hatch. Without this setting they fail at
+        MAX_PATH — on exactly the deep trees this app exists to find.
 
-        This is half of the requirement. The other half is the machine's
-        `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`,
-        which is off by default on Windows and is not ours to set from a
-        per-user install. `docs/windows-release.md` states that limitation
-        instead of pretending it away.
+        This is half the requirement. The other half is the machine's
+        HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled,
+        which Windows ships off and which is not ours to set.
+        `docs/windows-release.md` states that limit rather than hiding it.
       -->
-      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
-    </windowsSettings>
-  </application>
+      <ws2:longPathAware>true</ws2:longPathAware>
+    </asmv3:windowsSettings>
+  </asmv3:application>
 </assembly>
