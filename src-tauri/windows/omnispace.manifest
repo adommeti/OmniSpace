@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Windows side-by-side manifest embedded into the application executable by
+  `build.rs`. It replaces the default manifest `tauri-build` would otherwise
+  embed, which declares only the Common Controls dependency below.
+
+  Why this file exists at all: `longPathAware`. See ADR-017.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <!--
+    Carried over verbatim from tauri-build's default manifest, and not optional:
+    the crate depends on `tauri-plugin-dialog`, whose native file pickers are
+    Common Controls v6 dialogs. Replacing the default manifest without this
+    element is how a Tauri app loses its file dialogs.
+  -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+
+  <!--
+    The application itself never runs elevated. Privileged work is a separate
+    process launched per operation through the `runas` verb, with its own
+    consent prompt and its own tiny verb set (ADR-015). `asInvoker` is the
+    default in the absence of a `trustInfo` section, but stating it makes the
+    boundary an assertion in the shipped binary rather than a convention: a
+    build that started asking for `requireAdministrator` would be a visible
+    one-line diff here, and `tests/windows_manifest.rs` fails if it happens.
+  -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <!--
+    Windows 10 and Windows 11. PRD.md names those (and Windows Server desktop
+    sessions, which share the GUID) as the supported platform, and
+    `longPathAware` below is only honoured from Windows 10 1607 onwards, so
+    declaring an older target would be declaring support the manifest cannot
+    deliver.
+  -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!--
+        The scanner does not need this: `src/scan/windows/path.rs` holds every
+        path in extended-length form (`\\?\C:\...`, `\\?\UNC\server\share\...`),
+        which is exempt from MAX_PATH whatever the manifest says. Rust's `std`
+        does not need it either -- it prepends the same prefix internally.
+
+        The Shell does. `src/operations/windows.rs` reaches
+        `IFileOperation` through `SHCreateItemFromParsingName`, which parses a
+        *display* path and rejects the `\\?\` prefix outright, so copy, move,
+        rename and recycle have no extended-length escape hatch available. On a
+        process that is not long-path aware they fail at MAX_PATH -- on exactly
+        the deep trees this app exists to find.
+
+        This is half of the requirement. The other half is the machine's
+        `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`,
+        which is off by default on Windows and is not ours to set from a
+        per-user install. `docs/windows-release.md` states that limitation
+        instead of pretending it away.
+      -->
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
