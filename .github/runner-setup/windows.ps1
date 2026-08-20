@@ -177,7 +177,10 @@ if (Test-Path $pwshExe) {
   if (-not $asset) { Die 'could not find a win-x64 MSI in the latest PowerShell release' }
   $msi = Join-Path $tmp $asset.name
   Get-File -Uri $asset.browser_download_url -OutFile $msi
-  Invoke-Installer -Path 'msiexec.exe' -Arguments @('/i', "\"$msi\"", '/quiet', '/norestart', 'ADD_PATH=1')
+  # Quoted by concatenation, not by an escape: PowerShell escapes with a
+  # backtick, and the C-style \" that looks right here is a parse error.
+  $quotedMsi = '"' + $msi + '"'
+  Invoke-Installer -Path 'msiexec.exe' -Arguments @('/i', $quotedMsi, '/quiet', '/norestart', 'ADD_PATH=1')
   if (-not (Test-Path $pwshExe)) {
     Die "the PowerShell 7 MSI reported success but $pwshExe does not exist"
   }
