@@ -66,9 +66,29 @@ jobs:
       - name: Apply .gitattributes to this working tree
         shell: bash
         run: |
-          git add --renormalize .
-          git checkout-index --force --all
-          git reset --quiet
+          echo "--- what git thinks before ---"
+          git config --list --show-origin | grep -i -E 'autocrlf|core\.eol' || echo "(no autocrlf/eol setting)"
+          git check-attr text eol -- src/main.tsx
+          printf 'first line of src/main.tsx: '
+          head -1 src/main.tsx | od -c | head -2
+
+          # Force a full re-checkout under the current config and attributes.
+          # `--renormalize` alone was not enough: it rewrites the index, and
+          # `checkout-index` then declined to change files git already believed
+          # were correct. Emptying the index makes the reset write every file.
+          git config core.autocrlf false
+          git config core.eol lf
+          git rm --cached -r --quiet .
+          git reset --hard --quiet
+
+          echo "--- and after ---"
+          printf 'first line of src/main.tsx: '
+          head -1 src/main.tsx | od -c | head -2
+          if grep -rlU $'\r' --include='*.ts' --include='*.tsx' --include='*.json' src | head -5; then
+            echo "^ files above still contain CR"
+          else
+            echo "no CR found in src"
+          fi
           git status --porcelain
 
       - uses: pnpm/action-setup@v4
