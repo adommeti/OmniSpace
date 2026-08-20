@@ -54,7 +54,7 @@ fi
 . "$HOME/.cargo/env"
 
 say "Rust toolchain $rust_channel"
-rustup toolchain install "$rust_channel" --profile minimal --component rustfmt clippy
+rustup toolchain install "$rust_channel" --profile minimal --component rustfmt --component clippy
 rustup default "$rust_channel"
 
 say "cargo-audit"

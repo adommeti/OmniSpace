@@ -230,7 +230,7 @@ if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
 }
 $rustup = (Get-Command rustup -ErrorAction SilentlyContinue).Source
 if (-not $rustup) { $rustup = "$cargoBin\rustup.exe" }
-& $rustup toolchain install $rustChannel --profile minimal --component rustfmt clippy
+& $rustup toolchain install $rustChannel --profile minimal --component rustfmt --component clippy
 & $rustup default $rustChannel
 Add-MachinePath $cargoBin
 }
