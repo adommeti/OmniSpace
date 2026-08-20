@@ -85,8 +85,8 @@ code. No check it runs compiles a single `#[cfg(windows)]` line. See
 CI runs four jobs, defined in `.github/workflows/ci.yml`:
 
 - **Frontend** — lint, typecheck, format check, vitest, frontend build.
-- **Rust (ubuntu-latest)** and **Rust (macos-latest)** — the same matrix job
-  on two OSes: toolchain pin verification, `cargo fmt --all --check`,
+- **Rust (Linux)** and **Rust (macOS)** — the same matrix job on two OSes:
+  toolchain pin verification, `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`.
 - **Windows build** — the authoritative job for anything Windows-specific.
@@ -101,6 +101,17 @@ Neither the Frontend job nor either Rust matrix run compiles Windows-only
 code, so a fully green `pnpm check` on macOS or Linux says nothing about it.
 Do not describe Windows behaviour as verified until the Windows job has
 passed; label anything still awaiting it.
+
+All four jobs run on self-hosted runners — one machine per OS, labelled
+`Linux`, `macOS` and `Windows` alongside `self-hosted` and `X64`. Their
+toolchains and system libraries are machine state, established once by the
+scripts in `.github/runner-setup/`, not installed per run. Two consequences
+worth carrying: a job failing on a missing library is a provisioning problem
+rather than a workflow problem, and the Rust build directory persists between
+runs at `~/.cache/omnispace/cargo-target`, so a first run after a toolchain
+bump is slow and the ones after it are not. `.github/runner-setup/README.md`
+covers both, including why self-hosted runners would stop being safe if this
+repository were ever made public.
 
 One CI-only variable worth knowing: the Windows runner executes every test
 binary at once, and a single scan has taken past a minute there. Timing-

@@ -1,0 +1,113 @@
+# Self-hosted runner setup
+
+CI runs on three self-hosted runners, one per operating system:
+
+| Runner        | Labels                          | Jobs it carries            |
+| ------------- | ------------------------------- | -------------------------- |
+| `ghlinux01`   | `self-hosted`, `Linux`, `X64`   | `Frontend`, `Rust (Linux)` |
+| `ghmacbook01` | `self-hosted`, `macOS`, `X64`   | `Rust (macOS)`             |
+| `ghwindows01` | `self-hosted`, `Windows`, `X64` | `Windows build`            |
+
+Each script is run **once, on its own machine**, from a clone of this
+repository, as the account the runner service runs as:
+
+```bash
+./.github/runner-setup/linux.sh      # on ghlinux01
+./.github/runner-setup/macos.sh      # on ghmacbook01
+```
+
+```powershell
+# on ghwindows01, from an elevated PowerShell
+powershell -ExecutionPolicy Bypass -File .github\runner-setup\windows.ps1
+```
+
+All three are idempotent. Re-run one after a `rust-toolchain.toml` bump, a
+`packageManager` bump, or a CI failure that names a missing system library.
+Neither script hard-codes a version: both read the pins out of the repository,
+so they cannot drift away from what CI enforces.
+
+`windows.ps1` fetches everything by direct download rather than through
+winget: a plain Windows Server image has no winget at all, and where it does
+exist it behaves badly under a service account. It also runs standalone — save
+it anywhere on the runner and execute it, and it falls back to built-in pins
+when it cannot find a clone above itself. It installs no Node: the Windows job
+gets Node from `actions/setup-node` and pnpm from `pnpm/action-setup`, both of
+which ran green on the unprovisioned box.
+
+## Why run as the runner's own account
+
+Rust is installed per-user on every platform, not machine-wide. That is a
+deliberate trade. `dtolnay/rust-toolchain` needs write access to `RUSTUP_HOME`
+to install a toolchain, so a machine-wide install would need a directory that
+is both on the `PATH` and writable by the CI account — which is a standing
+privilege-escalation surface on a box that executes code from pull requests.
+
+The cost is that a per-user install under the wrong profile is invisible to the
+jobs. `windows.ps1` checks this explicitly and refuses to continue on a
+mismatch; if the Windows runner service still runs as the default
+`NT AUTHORITY\NetworkService`, reconfigure it to a dedicated local account
+before provisioning, because `NetworkService` cannot log in to run the script.
+
+### When the Windows service runs as NETWORK SERVICE
+
+That is the default the runner registers with, and there is no account to log
+in as, so the per-user Rust install cannot be performed for it. Run the
+machine-wide half instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows.ps1 -MachineOnly
+```
+
+That installs what the job actually fails on — bash, PowerShell 7, MSVC,
+WebView2, long paths — and leaves rustup to `dtolnay/rust-toolchain`, which
+installs it into `C:\Windows\ServiceProfiles\NetworkService` on the first run
+and finds it there on every run after. The cost is one slow first run.
+
+Repointing the service at a dedicated local account is the other option, and
+the better one if you want `cargo-audit` and a warm toolchain provisioned
+ahead of time. Do not repoint it at an interactive administrator account: the
+runner executes code from pull requests, and NETWORK SERVICE is the lower
+privilege of the two.
+
+## Why these runners are safe here, and when they would not be
+
+This repository is **private**. Self-hosted runners and public repositories are
+a bad combination: a pull request from a fork carries a workflow file that the
+fork's author controls, and it would execute on your hardware, with your
+network, against a disk these jobs deliberately keep warm between runs.
+
+If this repository is ever made public, move CI back to GitHub-hosted runners
+or gate `pull_request` runs behind an approval, before flipping the visibility.
+
+## What is provisioned, and what CI stopped doing because of it
+
+| Provisioned once                                                                         | Removed from every run                                                        |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Tauri's `-dev` libraries (`webkit2gtk-4.1`, `appindicator3`, `rsvg2`, `xdo`, `patchelf`) | `sudo apt-get update && apt-get install` of eight packages                    |
+| `cargo-audit`                                                                            | `cargo install cargo-audit --locked`, compiled from source every run          |
+| The pinned Rust toolchain plus `rustfmt` and `clippy`                                    | Most of what `dtolnay/rust-toolchain` did; it now finds the toolchain present |
+| A cargo target directory at `~/.cache/omnispace/cargo-target`                            | `Swatinem/rust-cache`, which round-tripped the build dir through GitHub       |
+| A warm pnpm store and cargo registry                                                     | `cache: pnpm`, which uploaded a store that never left the disk                |
+| Windows: MSVC build tools, WebView2, Git Bash, PowerShell 7                              | Nothing — none of this was ever installable per-run                           |
+
+The target directory lives outside the workspace on purpose. `actions/checkout`
+runs `git clean -ffdx` on a workspace it finds already there, which deletes a
+gitignored `target/` inside it; parked outside, it survives, and the Rust build
+is incremental from one run to the next.
+
+## Cost and scheduling notes
+
+Self-hosted runner minutes are not billed. That is the reason CI here is no
+longer subject to the Actions spending limit that blocked GitHub-hosted jobs.
+
+There is one runner per OS and a runner executes one job at a time, so the
+`Frontend` and `Rust (Linux)` jobs queue behind each other on `ghlinux01`
+rather than running side by side. The workflow's `cancel-in-progress`
+concurrency group is what keeps a busy branch from building a backlog.
+
+## Fallback
+
+Nothing in the workflow hard-fails on an unprovisioned box except the missing
+Tauri libraries, which cannot be recovered without `sudo`. `cargo-audit`
+installs itself for that run and says so in the log. If a machine is rebuilt,
+re-run its script rather than letting CI limp.
