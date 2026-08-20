@@ -1,0 +1,17 @@
+# Line endings are normalised to LF in the repository and checked out as LF on
+# every platform.
+#
+# This is not cosmetic. Git for Windows installs with `core.autocrlf=true`, so
+# without this file the Windows runner receives a CRLF copy of every source
+# file, and `prettier --check` -- whose `endOfLine` default is `lf` -- fails the
+# frontend quality gate on files that are correct on Linux and macOS. The
+# Windows release pipeline runs that gate, so the failure would be a release
+# blocker rather than a nuisance.
+* text=auto eol=lf
+
+# Binary assets. Marked explicitly so Git never inspects them for line endings
+# and never rewrites a byte of an icon.
+*.png binary
+*.ico binary
+*.icns binary
+*.zip binary
