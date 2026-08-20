@@ -48,6 +48,7 @@ export const COMMANDS = {
   // File operations (Phase 10)
   getOperationCapabilities: "get_operation_capabilities",
   previewOperation: "preview_operation",
+  discardOperationPreview: "discard_operation_preview",
   executeOperation: "execute_operation",
   cancelOperation: "cancel_operation",
   listOperations: "list_operations",

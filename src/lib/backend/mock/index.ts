@@ -845,6 +845,8 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     onOperationEvent: (listener) => operations.onEvent(listener),
     getOperationCapabilities: (forPath?: string) => delay(operations.capabilities(forPath)),
     previewOperation: (plan: OperationPlan) => runOperation(() => operations.preview(plan)),
+    discardOperationPreview: (operationId: string) =>
+      runOperation(() => operations.discard(operationId)),
     executeOperation: (operationId: string) =>
       runOperation(() => {
         const record = operations.execute(operationId);

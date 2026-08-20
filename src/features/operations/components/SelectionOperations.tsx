@@ -21,7 +21,12 @@ import type {
 } from "@/lib/tauri";
 import { DEFAULT_COLLISION_POLICY, OPERATION_LABELS } from "@/lib/tauri";
 
-import { useExecuteOperation, useOperationCapabilities, usePreviewOperation } from "../hooks";
+import {
+  useDiscardOperationPreview,
+  useExecuteOperation,
+  useOperationCapabilities,
+  usePreviewOperation,
+} from "../hooks";
 import { OperationPreviewDialog } from "./OperationPreviewDialog";
 
 /** Actions that need a destination path before they can be previewed. */
@@ -70,6 +75,7 @@ export function SelectionOperations({
   const capabilities = useOperationCapabilities(contextPath ?? null);
   const preview = usePreviewOperation();
   const execute = useExecuteOperation();
+  const discard = useDiscardOperationPreview();
   const [prompt, setPrompt] = useState<{ kind: OperationKindId; value: string } | null>(null);
   const [pending, setPending] = useState<OperationPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -250,7 +256,16 @@ export function SelectionOperations({
         preview={pending}
         open={pending !== null}
         pending={execute.isPending}
-        onOpenChange={(open) => !open && setPending(null)}
+        onOpenChange={(open) => {
+          // Radix only calls this for a user dismissal -- Escape, the close
+          // button, a click outside. Confirming and failing both clear
+          // `pending` through the mutation callbacks below, which closes the
+          // dialog by prop and does not come through here, so the preview
+          // `execute` has already consumed is never discarded twice.
+          if (open) return;
+          if (pending) discard.mutate(pending.operationId);
+          setPending(null);
+        }}
         onConfirm={(operationId) => {
           execute.mutate(operationId, {
             onSuccess: (record) => {

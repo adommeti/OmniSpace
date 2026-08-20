@@ -21,6 +21,13 @@ export function previewOperation(plan: OperationPlan): Promise<OperationPreview>
   });
 }
 
+/** Releases a preview the user dismissed without confirming. */
+export function discardOperationPreview(operationId: string): Promise<void> {
+  return invokeCommand<void, { operationId: string }>(COMMANDS.discardOperationPreview, {
+    operationId,
+  });
+}
+
 export function executeOperation(operationId: string): Promise<OperationRecord> {
   return invokeCommand<OperationRecord, { operationId: string }>(COMMANDS.executeOperation, {
     operationId,

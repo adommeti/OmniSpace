@@ -18,8 +18,22 @@ export const OPERATION_LIMITS = {
   itemsPageSize: 100,
 } as const;
 
-/** Refresh cadence while a batch is running. */
-const RUN_POLL_MS = 500;
+/**
+ * Backstop refresh while a batch is running.
+ *
+ * Not the primary path. `useOperationEvents` is mounted at the app root and
+ * writes each `operations://*` event straight into this query's cache entry,
+ * and the backend emits those on a 250ms throttle — so polling was fetching,
+ * twice a second, exactly what the event had just delivered, taking the
+ * catalog mutex in `OperationManager::get` each time against the running
+ * batch's own journal writes.
+ *
+ * It is not removed outright because the poll is also what recovers a dropped
+ * subscription, and a batch whose progress silently freezes is a worse failure
+ * than a redundant call. Fifteen seconds keeps that recovery while cutting the
+ * traffic thirtyfold.
+ */
+const RUN_BACKSTOP_POLL_MS = 15_000;
 
 export const operationKeys = {
   all: ["operations"] as const,
@@ -93,7 +107,7 @@ export function useOperation(operationId: string | null) {
     queryFn: () => backend.getOperation(operationId ?? ""),
     enabled: operationId !== null,
     refetchInterval: (q) =>
-      q.state.data && isActiveOperation(q.state.data.state) ? RUN_POLL_MS : false,
+      q.state.data && isActiveOperation(q.state.data.state) ? RUN_BACKSTOP_POLL_MS : false,
   });
 }
 
@@ -111,6 +125,23 @@ export function usePreviewOperation() {
   const backend = useBackend();
   return useMutation({
     mutationFn: (plan: OperationPlan) => backend.previewOperation(plan),
+  });
+}
+
+/**
+ * Releases a preview the user dismissed without confirming.
+ *
+ * Fire-and-forget by design: the preview it names is already gone from the
+ * user's screen, so there is nothing a failure here could ask them to do, and
+ * the backend keeps a TTL that reclaims it anyway. What this buys is the
+ * common case -- an abandoned confirmation stops holding up to
+ * `MAX_ITEMS_PER_OPERATION` resolved items the moment the dialog closes,
+ * rather than for the next thirty minutes.
+ */
+export function useDiscardOperationPreview() {
+  const backend = useBackend();
+  return useMutation({
+    mutationFn: (operationId: string) => backend.discardOperationPreview(operationId),
   });
 }
 

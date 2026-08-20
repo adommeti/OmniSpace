@@ -30,6 +30,15 @@ pub fn preview(state: &AppState, plan: OperationPlan) -> AppResult<OperationPrev
     state.operations.preview(plan)
 }
 
+/// Drop a preview the user dismissed without confirming.
+///
+/// Succeeds whether or not the preview was still held: the caller is a dialog
+/// close handler, and "it was already gone" is the same outcome it asked for.
+pub fn discard_preview(state: &AppState, operation_id: &OperationId) -> AppResult<()> {
+    state.operations.discard(operation_id);
+    Ok(())
+}
+
 pub fn execute(state: &AppState, operation_id: &OperationId) -> AppResult<OperationRecord> {
     state.operations.execute(operation_id)
 }
@@ -92,6 +101,14 @@ pub async fn preview_operation(
     plan: OperationPlan,
 ) -> AppResult<OperationPreview> {
     blocking(&state, move |s| preview(s, plan)).await
+}
+
+#[tauri::command]
+pub async fn discard_operation_preview(
+    state: State<'_, AppState>,
+    operation_id: OperationId,
+) -> AppResult<()> {
+    blocking(&state, move |s| discard_preview(s, &operation_id)).await
 }
 
 #[tauri::command]

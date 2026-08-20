@@ -19,8 +19,8 @@
 //!   `get_duplicate_group_files`, `get_duplicate_failures`); events
 //!   `duplicates://progress` and `duplicates://state`.
 //! * `operations` — manual file operations (`get_operation_capabilities`,
-//!   `preview_operation`, `execute_operation`, `cancel_operation`,
-//!   `list_operations`, `get_operation`, `get_operation_items`,
+//!   `preview_operation`, `discard_operation_preview`, `execute_operation`,
+//!   `cancel_operation`, `list_operations`, `get_operation`, `get_operation_items`,
 //!   `delete_operation`); events `operations://progress` and
 //!   `operations://state`.
 //! * `query` — read-only scan queries over managed [`crate::app_state::AppState`]
@@ -108,6 +108,7 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         duplicates::get_duplicate_failures,
         operations::get_operation_capabilities,
         operations::preview_operation,
+        operations::discard_operation_preview,
         operations::execute_operation,
         operations::cancel_operation,
         operations::list_operations,

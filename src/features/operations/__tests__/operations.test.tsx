@@ -83,6 +83,48 @@ describe("file operations", () => {
     backend.dispose();
   });
 
+  /**
+   * "Nothing was run" is the visible half. The other half is that dismissing
+   * the dialog releases the plan the backend resolved for it: a preview holds
+   * every resolved item, and a confirmation the user walked away from has no
+   * claim on that memory. Asserting the id is no longer executable is the only
+   * way to see it from here -- there is no UI for what the backend still holds.
+   */
+  it("releases the previewed plan when the confirmation is dismissed", async () => {
+    const backend = mock();
+    const items = await selection(backend);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /permanent delete/i }));
+    const dialog = await screen.findByRole("dialog");
+
+    const previews = await backend.listOperations();
+    expect(previews).toEqual([]);
+
+    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Preview again to learn the id the dismissed one would have had, then
+    // confirm the dismissed plan is gone rather than merely unreferenced.
+    const fresh = await backend.previewOperation({
+      kind: { kind: "permanentDelete" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test selection",
+    });
+    const dismissedId = `op-${NOW.getTime().toString(16)}-1`;
+    expect(fresh.operationId).not.toBe(dismissedId);
+    await expect(backend.executeOperation(dismissedId)).rejects.toMatchObject({
+      error: { code: "OPERATION_NOT_PREVIEWED" },
+    });
+    backend.dispose();
+  });
+
   it("keeps permanent delete separate from recycle and quarantine", async () => {
     const backend = mock();
     const items = await selection(backend);
