@@ -1,0 +1,224 @@
+# ADR-017: Two installers, one manifest setting that actually matters, and what "portable" is not allowed to mean
+
+- Status: accepted (install/uninstall verified only at the payload level; see decision 8)
+- Date: 2026-08-20
+- Phase: 17 (Windows CI, MSI/NSIS, portable artifact, release readiness)
+
+## Context
+
+Every phase up to here produced something that runs on a developer's machine
+under `pnpm tauri dev`, or a binary that CI linked with `--no-bundle` and then
+threw away. Nothing produced a file a person could double-click. Phase 17's job
+is to close that gap, and closing it turns out to be less about bundling —
+`tauri build` does that — than about four questions the bundler asks and that
+nobody had answered.
+
+**Where does the app install to?** The answer is not cosmetic. ADR-015's
+elevation design refuses to launch the privileged helper from `%LOCALAPPDATA%`,
+`%TEMP%`, `Downloads` or a removable volume, because an unsigned binary in a
+user-writable directory can be swapped before the UAC prompt is answered.
+NSIS's default install mode is per-user, into `%LOCALAPPDATA%`. Shipping that
+default would have installed the application into the one directory its own
+elevation policy is written to reject.
+
+**Does the shipped binary handle long paths?** The scanner does — every path in
+`src/scan/windows/path.rs` is extended-length (`\\?\C:\...`), which is exempt
+from `MAX_PATH` regardless of anything else. It was easy to assume that settled
+it. It does not. `src/operations/windows.rs` reaches `IFileOperation` through
+`SHCreateItemFromParsingName`, and the Shell parses _display_ paths: it rejects
+the `\\?\` prefix outright. Copy, move, rename and recycle therefore have no
+extended-length escape hatch, and on a process that is not declared long-path
+aware they fail at 260 characters — on precisely the deep trees this product
+exists to find. The manifest `tauri-build` embeds by default does not declare
+it.
+
+**What does the app need at runtime that the installer does not contain?** The
+WebView2 runtime renders the entire interface. On current Windows 10 and 11 it
+is an OS component; on Server images, LTSC images and policy-stripped machines
+it frequently is not.
+
+**And what is a release, procedurally?** CI's Windows job takes between 13 and
+36 minutes on the self-hosted runner without bundling at all. Adding WiX and
+NSIS to the pull-request gate would have made the slowest check slower still,
+for output nobody looks at on a pull request.
+
+## Decisions
+
+### 1. Two workflows: a fast gate and an authoritative build
+
+`ci.yml`'s `Windows build` job is unchanged in character. It remains the only
+job that compiles `#[cfg(windows)]` code, runs the Windows integration suite and
+type-checks the helper's `elevated-writes` configuration, and it still links
+with `--no-bundle` so a pull request fails in minutes rather than in an hour.
+
+`.github/workflows/windows-release.yml` is the authoritative build. It re-runs
+the entire gate from a clean checkout — the frontend quality gate, `cargo fmt`,
+clippy, the workspace tests, the Windows integration tests, the helper's
+feature-on compile — and only then bundles. It is triggered by `workflow_dispatch`
+and by a `v*` tag, never by a pull request.
+
+The duplication of the frontend gate is deliberate and is the one part of it
+that is not redundant: this is the only place `pnpm lint`, `typecheck`,
+`format:check` and `test` run against a _Windows_ checkout. That immediately
+found a real problem — Git for Windows checks out CRLF by default and Prettier's
+`endOfLine` default is `lf`, so `format:check` fails on Windows for files that
+are correct everywhere else. `.gitattributes` now normalises to LF, which is a
+fix the repository needed and had no way to discover before.
+
+What this split gives up: WiX and NSIS packaging is only exercised on a tag or
+a manual dispatch, so a packaging regression can sit undetected between
+releases. Compilation of the manifest into the binary is _not_ in that category
+— that happens on every pull request, in the `--no-bundle` link.
+
+### 2. The application manifest is ours, and it declares `longPathAware`
+
+`build.rs` now passes `windows/omnispace.manifest` to
+`tauri_build::WindowsAttributes::app_manifest` instead of accepting the default.
+The file carries four things: the Common Controls v6 dependency copied verbatim
+from Tauri's default (dropping it is how a Tauri app loses `tauri-plugin-dialog`'s
+native file pickers), an explicit `asInvoker` execution level, Windows 10/11
+compatibility, and `longPathAware`.
+
+`longPathAware` is the reason the file exists — see the Shell/`MAX_PATH` finding
+above. It is also only half of the requirement: the other half is the machine's
+`HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`, which
+Windows ships off and which the app has no business turning on. So the honest
+claim is "scanning is unaffected by `MAX_PATH`; file operations are unaffected
+on a machine where long paths are enabled", and that is what
+`docs/windows-release.md` says.
+
+`tests/windows_manifest.rs` asserts all four properties from the same
+`include_str!` the build script uses, and runs on every platform. That matters
+more than the usual test: the manifest is Windows-only configuration that a
+macOS or Linux developer can delete with no local signal (ADR-011), and its
+failure mode — the Shell refusing a path months later — is invisible in CI. The
+`include_str!` in `build.rs` is unconditional rather than `cfg(windows)`-gated
+for the same reason: a renamed manifest is a compile error everywhere, not a
+silently dropped setting on the one platform nobody builds locally.
+
+The `asInvoker` line deserves its own note. It is the default in the absence of
+a `trustInfo` section, so it changes no behaviour. It is there so that a build
+that started asking for `requireAdministrator` would be a one-line diff in a
+file with a test watching it, rather than an invisible collapse of ADR-015's
+entire premise.
+
+### 3. NSIS installs per-machine
+
+`bundle.windows.nsis.installMode` is `perMachine`. The installer now requires
+administrator rights and the application lands in `C:\Program Files`.
+
+This costs something real: a user without administrator rights on their own
+machine cannot use the setup executable. They can use the portable zip.
+
+It buys consistency with the MSI, which is per-machine, and — the deciding
+reason — it keeps the install location out of `%LOCALAPPDATA%`. A per-user
+install would put the application in a directory that `check_helper_path` in
+`src/elevation/launch.rs` refuses as a launch site, which would mean the default
+installation of the product could never, in any future phase, use the elevation
+path the product was designed around. That is not a trade-off worth making to
+save a UAC prompt at install time.
+
+### 4. WebView2: download the bootstrapper
+
+`webviewInstallMode` is `downloadBootstrapper` — Tauri's default, adopted
+explicitly rather than by omission. The installers check for the runtime and
+fetch it silently if it is missing, adding nothing to the download.
+
+`offlineInstaller` (+127 MB) and `fixedVersion` (+180 MB) were both considered
+and rejected for V1. `fixedVersion` in particular would move responsibility for
+WebView2 security patches from Windows Update to us, which for a project that
+does not yet sign its binaries is an obligation we would not meet. The cost of
+the choice is that an installer run on a machine with no internet access and no
+WebView2 present fails; `docs/windows-release.md` names that case, and the
+offline options are documented there as the answer for anyone who needs them.
+
+### 5. The portable artifact ships, and is not called zero-dependency
+
+`scripts/windows/package-release.ps1` zips the linked executable with a
+`README.txt`. The executable really is self-contained in the ways that usually
+matter: the frontend is compiled into it and the Visual C++ runtime is
+statically linked (`build.windows.staticVCRuntime`, Tauri's default), so the zip
+contains exactly one file plus its documentation.
+
+It is not zero-dependency and the README says so in a heading. It requires the
+WebView2 runtime, which it does not carry and will not install. It is also not
+stateless: scan databases and the catalog live in `%LOCALAPPDATA%\dev.omnispace.app`
+and the Synthetic API key lives in the Windows Credential Manager, neither of
+which is removed by deleting the executable. Both facts are in the README rather
+than discovered by a user wondering where 40 GB went.
+
+### 6. Checksums are generated; nothing is published automatically
+
+`SHA256SUMS.txt` covers every staged artifact, in `sha256sum -c` format —
+lowercase hex, two spaces, bare filename, LF endings, no BOM. Each of those
+details is load-bearing: a UTF-8 BOM or a CR ends up inside the first filename
+and makes every line fail to verify on Linux.
+
+The workflow uploads the directory as a run artifact and prints the checksums to
+the run summary. It does not create a GitHub release, does not push a tag and
+does not upload anything to a public URL. Publishing is a human action with a
+documented command, because an automated release is an outward-facing
+publication and this pipeline has never run to completion yet.
+
+### 7. Code signing is optional hardening — and the gate for `elevated-writes`
+
+No signing certificate is required to build, test or release from this
+repository, and none is configured. Unsigned artifacts trigger SmartScreen
+warnings, which are accurate: nothing about the file proves who produced it
+except the checksum and the commit it names.
+
+Tauri's signing configuration (`certificateThumbprint`, `digestAlgorithm`,
+`timestampUrl`, `signCommand`) is documented in `docs/windows-release.md` as
+what to set if a certificate ever exists. Signing is not merely cosmetic for
+this product: ADR-015 decision 5 gates the helper's privileged write verbs on
+the binary being signed _and_ installed machine-wide. Decision 3 above delivers
+the second half. Signing is the remaining precondition, which is why it is
+recorded here rather than in a wishlist.
+
+### 8. Smoke tests are tiered, and the skipped tier says what it did not cover
+
+`scripts/windows/smoke-install.ps1` has two tiers because they need different
+privileges.
+
+The first always runs and needs nothing: every artifact named in
+`SHA256SUMS.txt` is re-hashed, the MSI is unpacked with `msiexec /a` (an
+administrative extraction, which validates the package and its payload without
+installing or elevating), and the portable zip is opened and checked for a real
+PE image whose file version matches `tauri.conf.json` and a README with no
+unrendered placeholders.
+
+The second installs and uninstalls both installers for real, and is `-Full`
+only. The Windows runner service account is `NT AUTHORITY\NETWORK SERVICE`,
+which is not an administrator, so a per-machine install cannot succeed there.
+Rather than quietly test less than the name suggests, the script prints explicit
+SKIP lines naming what went unverified — the same convention
+`tests/windows_scanner.rs` already uses. `-Full` on a non-elevated process is a
+hard failure, not a silent downgrade.
+
+This is why this ADR's status says the install/uninstall path is verified only
+at the payload level. It is a stated gap, not an assumption.
+
+## Consequences
+
+- A tag or a manual dispatch produces three installable artifacts and a checksum
+  file from a clean Windows checkout. `.msi` generation happens on Windows and
+  can happen nowhere else, which is a WiX constraint, not a choice.
+- Pull-request feedback time is unchanged.
+- The default installation is per-machine, so the product's own elevation policy
+  can accept it. Users without administrator rights get the portable zip.
+- One machine-wide setting the app cannot control — `LongPathsEnabled` — bounds
+  what file operations can do, and is documented rather than papered over.
+- Packaging regressions can hide between releases. The mitigation is that
+  releases are dispatched, not accidental, and the dispatch runs the whole gate.
+- Nothing here is signed, so nothing here can enable `elevated-writes`.
+
+## What this does not decide
+
+- Whether to ship the privileged helper beside the application. It is still not
+  in any bundle: `tauri.conf.json` declares no `externalBin` and no helper
+  resource, so `check_helper_path` finds nothing and elevation reports itself
+  unavailable. That stays true until there is a certificate.
+- Auto-update. `createUpdaterArtifacts` is off and no update endpoint exists.
+- ARM64 Windows. Every artifact here is x64.
+- Whether `allowDowngrades` should stay at Tauri's permissive default. At 0.1.0
+  with no published release to downgrade from, there is nothing to decide yet.
