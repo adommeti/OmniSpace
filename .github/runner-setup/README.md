@@ -48,6 +48,27 @@ mismatch; if the Windows runner service still runs as the default
 `NT AUTHORITY\NetworkService`, reconfigure it to a dedicated local account
 before provisioning, because `NetworkService` cannot log in to run the script.
 
+### When the Windows service runs as NETWORK SERVICE
+
+That is the default the runner registers with, and there is no account to log
+in as, so the per-user Rust install cannot be performed for it. Run the
+machine-wide half instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows.ps1 -MachineOnly
+```
+
+That installs what the job actually fails on — bash, PowerShell 7, MSVC,
+WebView2, long paths — and leaves rustup to `dtolnay/rust-toolchain`, which
+installs it into `C:\Windows\ServiceProfiles\NetworkService` on the first run
+and finds it there on every run after. The cost is one slow first run.
+
+Repointing the service at a dedicated local account is the other option, and
+the better one if you want `cargo-audit` and a warm toolchain provisioned
+ahead of time. Do not repoint it at an interactive administrator account: the
+runner executes code from pull requests, and NETWORK SERVICE is the lower
+privilege of the two.
+
 ## Why these runners are safe here, and when they would not be
 
 This repository is **private**. Self-hosted runners and public repositories are

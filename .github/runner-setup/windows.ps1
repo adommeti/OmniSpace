@@ -24,7 +24,7 @@
   Proceed even when this session's account differs from the runner service's.
 #>
 [CmdletBinding()]
-param([switch]$Force)
+param([switch]$Force, [switch]$MachineOnly)
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -68,14 +68,28 @@ Say "Target: rust $rustChannel"
 # ---------------------------------------------------------------------------
 $svc = Get-CimInstance Win32_Service -Filter "Name LIKE 'actions.runner.%'" -ErrorAction SilentlyContinue |
        Select-Object -First 1
-if ($svc) {
+if ($MachineOnly) {
+  Say 'Machine-only run: installing the machine-wide half, skipping Rust'
+  Note 'CI will install rustup and the pinned toolchain itself on the first run'
+} elseif ($svc) {
   $runAs = $svc.StartName
   Say "Runner service '$($svc.Name)' runs as $runAs; this session is $env:USERDOMAIN\$env:USERNAME"
   if ($runAs -and ($runAs.Split('\')[-1] -ine $env:USERNAME) -and -not $Force) {
     Die @"
-this session is not the runner's account ($runAs), so a per-user Rust install
-here would be invisible to CI. Run this as $runAs, or reconfigure the service
-to run as this account, or re-run with -Force if Rust is already visible to it.
+this session ($env:USERDOMAIN\$env:USERNAME) is not the runner's account
+($runAs), so a per-user Rust install here would be invisible to CI.
+
+If that is NT AUTHORITY\NETWORK SERVICE there is nothing to log in as, and the
+straightforward answer is to skip the Rust half entirely:
+
+    powershell -ExecutionPolicy Bypass -File windows.ps1 -MachineOnly
+
+That installs everything the job is actually failing on -- bash, pwsh, the MSVC
+toolchain -- and leaves rustup to dtolnay/rust-toolchain, which installs it into
+the service profile on the first run and finds it there on every run after.
+
+The alternatives are to repoint the service at a real local account and re-run
+this as that account, or -Force if Rust is already visible to $runAs.
 "@
   }
 } else {
@@ -201,8 +215,12 @@ if (Test-Path $wv2Key) {
 # `dtolnay/rust-toolchain` would install this itself, but doing it here is what
 # turns that step into a one-second no-op on every future run.
 # ---------------------------------------------------------------------------
-Say "Rust toolchain $rustChannel"
 $cargoBin = "$env:USERPROFILE\.cargo\bin"
+if ($MachineOnly) {
+  Say 'Rust: skipped (-MachineOnly)'
+  Note 'dtolnay/rust-toolchain installs rustup into the runner account profile on first use'
+} else {
+Say "Rust toolchain $rustChannel"
 if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
   $init = Join-Path $tmp 'rustup-init.exe'
   Get-File -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
@@ -215,6 +233,7 @@ if (-not $rustup) { $rustup = "$cargoBin\rustup.exe" }
 & $rustup toolchain install $rustChannel --profile minimal --component rustfmt clippy
 & $rustup default $rustChannel
 Add-MachinePath $cargoBin
+}
 
 # ---------------------------------------------------------------------------
 # Long paths. Not cosmetic: node_modules plus a cargo target directory under
@@ -232,9 +251,14 @@ Ok 'enabled for Windows and for git'
 # workspace it finds already there, so an in-workspace target/ does not survive
 # to the next run; parked here it does, and the build goes incremental.
 # ---------------------------------------------------------------------------
-Say 'Persistent cargo target directory'
-New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.cache\omnispace\cargo-target" | Out-Null
-Ok "$env:USERPROFILE\.cache\omnispace\cargo-target"
+if ($MachineOnly) {
+  Say 'Persistent cargo target directory: skipped (-MachineOnly)'
+  Note 'the workflow step creates it under whichever profile the runner uses'
+} else {
+  Say 'Persistent cargo target directory'
+  New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.cache\omnispace\cargo-target" | Out-Null
+  Ok "$env:USERPROFILE\.cache\omnispace\cargo-target"
+}
 
 # ---------------------------------------------------------------------------
 # Verification. Checks the things the job actually failed on, not a version
@@ -243,23 +267,28 @@ Ok "$env:USERPROFILE\.cache\omnispace\cargo-target"
 # ---------------------------------------------------------------------------
 Say 'Verification'
 $fail = @()
-foreach ($t in @(
-  @{ Cmd = 'bash';   Why = 'the workflow shell: bash steps' },
-  @{ Cmd = 'pwsh';   Why = 'the default shell for every unqualified run: step' },
-  @{ Cmd = 'git';    Why = 'actions/checkout' },
-  @{ Cmd = 'rustc';  Why = 'the Rust build' },
-  @{ Cmd = 'cargo';  Why = 'the Rust build' }
-)) {
+$checks = @(
+  @{ Cmd = 'bash'; Why = 'the workflow shell: bash steps' },
+  @{ Cmd = 'pwsh'; Why = 'the default shell for every unqualified run: step' },
+  @{ Cmd = 'git';  Why = 'actions/checkout' }
+)
+if (-not $MachineOnly) {
+  $checks += @{ Cmd = 'rustc'; Why = 'the Rust build' }
+  $checks += @{ Cmd = 'cargo'; Why = 'the Rust build' }
+}
+foreach ($t in $checks) {
   $found = Get-Command $t.Cmd -ErrorAction SilentlyContinue
   if ($found) { Ok "$($t.Cmd) -> $($found.Source)" }
   else { $fail += "$($t.Cmd) is NOT on PATH (needed for $($t.Why))" }
 }
 
-$rustcPath = (Get-Command rustc -ErrorAction SilentlyContinue).Source
-if (-not $rustcPath) { $rustcPath = "$cargoBin\rustc.exe" }
-$rustcVersion = (& $rustcPath --version) -split ' ' | Select-Object -Index 1
-if ($rustcVersion -ne $rustChannel) { $fail += "rustc is $rustcVersion but the pin is $rustChannel" }
-else { Ok "rustc $rustcVersion matches the pin" }
+if (-not $MachineOnly) {
+  $rustcPath = (Get-Command rustc -ErrorAction SilentlyContinue).Source
+  if (-not $rustcPath) { $rustcPath = "$cargoBin\rustc.exe" }
+  $rustcVersion = (& $rustcPath --version) -split ' ' | Select-Object -Index 1
+  if ($rustcVersion -ne $rustChannel) { $fail += "rustc is $rustcVersion but the pin is $rustChannel" }
+  else { Ok "rustc $rustcVersion matches the pin" }
+}
 
 if ((Test-Path $vswhere) -and (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)) {
   Ok "MSVC $(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)"
