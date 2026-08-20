@@ -50,6 +50,27 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      # `actions/checkout` reuses the runner's existing working tree and only
+      # rewrites files whose blob changed, so a file checked out with CRLF
+      # before `.gitattributes` existed keeps its CRLF indefinitely — and
+      # `pnpm format:check` below then fails on every file in the repository,
+      # all of which are correct on Linux. `--renormalize` rebuilds the index
+      # using the current attributes and `checkout-index` writes the working
+      # tree back out from it.
+      #
+      # This touches every tracked file, so it invalidates cargo's mtime cache
+      # and a release build compiles from scratch. That is a fair price on a
+      # workflow that runs on a tag, where a clean build is what you want
+      # anyway.
+      - name: Apply .gitattributes to this working tree
+        shell: bash
+        run: |
+          git add --renormalize .
+          git checkout-index --force --all
+          git reset --quiet
+          git status --porcelain
+
       - uses: pnpm/action-setup@v4
       # No `cache: pnpm` -- the store persists on the runner's own disk. See the
       # comment in ci.yml.
