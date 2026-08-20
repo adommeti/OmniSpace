@@ -164,8 +164,15 @@ jobs:
       # WiX and NSIS are fetched by the Tauri CLI into the runner's own cache on
       # first use, so this step is slow once per machine and fast afterwards.
       # `.msi` generation only works here: WiX runs on Windows and nowhere else.
-      - name: Build the installers
-        run: pnpm tauri build --bundles msi,nsis
+      # Split, and verbose, on purpose. `--bundles msi,nsis` in one invocation
+      # reports `failed to run light.exe` and nothing else when WiX fails, and
+      # hides whether NSIS would have worked. Two steps name which packager
+      # broke, and `--verbose` is the only way to see the packager's own output.
+      # The second invocation re-links nothing: cargo has already built it.
+      - name: Build the NSIS setup executable
+        run: pnpm tauri build --bundles nsis --verbose
+      - name: Build the MSI package
+        run: pnpm tauri build --bundles msi --verbose
 
       - name: Stage the artifacts and write checksums
         shell: pwsh
