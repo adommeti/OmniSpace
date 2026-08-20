@@ -163,15 +163,27 @@ Add-MachinePath $gitBin
 # It is a second failure hiding behind the bash one, on the same job.
 # ---------------------------------------------------------------------------
 Say 'PowerShell 7 (the default shell for Windows jobs)'
-if (Get-Command pwsh -ErrorAction SilentlyContinue) {
-  Ok "already installed ($(pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))"
+$pwshExe = "$env:ProgramFiles\PowerShell\7\pwsh.exe"
+if (Test-Path $pwshExe) {
+  Ok "already installed ($(& $pwshExe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'))"
 } else {
-  $script = Join-Path $tmp 'install-powershell.ps1'
-  Get-File -Uri 'https://aka.ms/install-powershell.ps1' -OutFile $script
-  & $script -UseMSI -Quiet
-  Add-MachinePath "$env:ProgramFiles\PowerShell\7"
-  Ok 'installed'
+  # The MSI is fetched and run directly rather than through
+  # aka.ms/install-powershell.ps1. That bootstrapper reports success without
+  # waiting for msiexec to finish, which is how a box ends up with this script
+  # claiming PowerShell 7 is installed while the runner still cannot find pwsh.
+  # msiexec invoked this way is synchronous and returns a real exit code.
+  $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/PowerShell/releases/latest' -UseBasicParsing
+  $asset = $rel.assets | Where-Object { $_.name -match '^PowerShell-.*-win-x64\.msi$' } | Select-Object -First 1
+  if (-not $asset) { Die 'could not find a win-x64 MSI in the latest PowerShell release' }
+  $msi = Join-Path $tmp $asset.name
+  Get-File -Uri $asset.browser_download_url -OutFile $msi
+  Invoke-Installer -Path 'msiexec.exe' -Arguments @('/i', "\"$msi\"", '/quiet', '/norestart', 'ADD_PATH=1')
+  if (-not (Test-Path $pwshExe)) {
+    Die "the PowerShell 7 MSI reported success but $pwshExe does not exist"
+  }
+  Ok "installed $($rel.tag_name)"
 }
+Add-MachinePath "$env:ProgramFiles\PowerShell\7"
 
 # ---------------------------------------------------------------------------
 # MSVC build tools. The linker every Rust build on this box shells out to.
