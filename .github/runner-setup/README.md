@@ -26,6 +26,14 @@ All three are idempotent. Re-run one after a `rust-toolchain.toml` bump, a
 Neither script hard-codes a version: both read the pins out of the repository,
 so they cannot drift away from what CI enforces.
 
+`windows.ps1` fetches everything by direct download rather than through
+winget: a plain Windows Server image has no winget at all, and where it does
+exist it behaves badly under a service account. It also runs standalone — save
+it anywhere on the runner and execute it, and it falls back to built-in pins
+when it cannot find a clone above itself. It installs no Node: the Windows job
+gets Node from `actions/setup-node` and pnpm from `pnpm/action-setup`, both of
+which ran green on the unprovisioned box.
+
 ## Why run as the runner's own account
 
 Rust is installed per-user on every platform, not machine-wide. That is a
