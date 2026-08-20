@@ -169,14 +169,41 @@ jobs:
       # hides whether NSIS would have worked. Two steps name which packager
       # broke, and `--verbose` is the only way to see the packager's own output.
       # The second invocation re-links nothing: cargo has already built it.
+      # WiX's linker runs the MSI validation suite (ICE01..ICE09) through the
+      # Windows Installer service. A runner account that cannot reach that
+      # service cannot produce an MSI, and the failure arrives seventeen
+      # minutes in as `failed to run light.exe`. Report the state of that
+      # service up front so the log says which of the two it is.
+      - name: Report Windows Installer availability
+        shell: pwsh
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "runner identity: $($identity.Name)"
+          Write-Host "elevated: $elevated"
+          $svc = Get-CimInstance Win32_Service -Filter "Name='msiserver'" -ErrorAction SilentlyContinue
+          if ($null -eq $svc) {
+            Write-Host 'msiserver: not present on this machine'
+          } else {
+            Write-Host "msiserver: state=$($svc.State) startMode=$($svc.StartMode) account=$($svc.StartName)"
+          }
+
       - name: Build the NSIS setup executable
         run: pnpm tauri build --bundles nsis --verbose
+
+      # TEMPORARY, with the same lifetime as the branch trigger above. The MSI
+      # cannot be built on this runner yet (see the step above); letting the
+      # step fail without failing the job is what lets the packaging, checksum
+      # and verification steps below get exercised at all. The omission is not
+      # silent: `-AllowMissingMsi` makes both scripts say so in their output.
       - name: Build the MSI package
+        continue-on-error: true
         run: pnpm tauri build --bundles msi --verbose
 
       - name: Stage the artifacts and write checksums
         shell: pwsh
-        run: ./scripts/windows/package-release.ps1
+        run: ./scripts/windows/package-release.ps1 -AllowMissingMsi
 
       # Tier one always runs: checksums, MSI payload extraction, portable zip
       # contents. Tier two really installs the app machine-wide, so it is opt-in
@@ -186,9 +213,9 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ inputs.smoke }}' -eq 'true') {
-            ./scripts/windows/smoke-install.ps1 -Full
+            ./scripts/windows/smoke-install.ps1 -Full -AllowMissingMsi
           } else {
-            ./scripts/windows/smoke-install.ps1
+            ./scripts/windows/smoke-install.ps1 -AllowMissingMsi
           }
 
       - name: Record the checksums in the run summary

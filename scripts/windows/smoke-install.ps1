@@ -30,11 +30,16 @@
 
 .PARAMETER Full
     Also install and uninstall. Fails immediately if not elevated.
+
+.PARAMETER AllowMissingMsi
+    Accept a staged release with no `.msi`, reporting every MSI check as a SKIP
+    rather than a failure. See the same switch on package-release.ps1.
 #>
 [CmdletBinding()]
 param(
     [string]$Dir = 'dist-windows',
-    [switch]$Full
+    [switch]$Full,
+    [switch]$AllowMissingMsi
 )
 
 Set-StrictMode -Version Latest
@@ -219,7 +224,11 @@ if (-not (Test-Path $sumsPath)) {
 $msi = @(Get-ChildItem -Path $dirPath -Filter '*.msi' -File)
 $nsis = @(Get-ChildItem -Path $dirPath -Filter '*-setup.exe' -File)
 $zip = @(Get-ChildItem -Path $dirPath -Filter '*-portable.zip' -File)
-Check ($msi.Count -eq 1) 'exactly one .msi is staged'
+if ($AllowMissingMsi -and $msi.Count -eq 0) {
+    Skip 'no .msi is staged and -AllowMissingMsi was given; nothing about the MSI is verified here'
+} else {
+    Check ($msi.Count -eq 1) 'exactly one .msi is staged'
+}
 Check ($nsis.Count -eq 1) 'exactly one -setup.exe is staged'
 Check ($zip.Count -eq 1) 'exactly one -portable.zip is staged'
 

@@ -21,6 +21,14 @@
 .PARAMETER Configuration
     `release` (default) or `debug`, matching the `tauri build` invocation.
 
+.PARAMETER AllowMissingMsi
+    Package a release with no `.msi`. WiX's linker runs the MSI validation
+    suite through the Windows Installer service, and a runner account that
+    cannot reach that service cannot produce an MSI at all. This makes the
+    omission an explicit, logged decision instead of a silent one: the missing
+    artifact is named in the output and in SHA256SUMS.txt's absence of a line
+    for it. Do not use it for a published release.
+
 .EXAMPLE
     pnpm tauri build --bundles msi,nsis
     ./scripts/windows/package-release.ps1
@@ -29,7 +37,8 @@
 param(
     [string]$OutDir = 'dist-windows',
     [ValidateSet('release', 'debug')]
-    [string]$Configuration = 'release'
+    [string]$Configuration = 'release',
+    [switch]$AllowMissingMsi
 )
 
 Set-StrictMode -Version Latest
@@ -73,7 +82,16 @@ function Find-One([string]$dir, [string]$pattern, [string]$what) {
     return $found[0]
 }
 
-$msi = Find-One (Join-Path $bundleDir 'msi') '*.msi' 'MSI package'
+$msiDir = Join-Path $bundleDir 'msi'
+$msi = $null
+if ($AllowMissingMsi -and -not (Get-ChildItem -Path $msiDir -Filter '*.msi' -File -ErrorAction SilentlyContinue)) {
+    Write-Host ''
+    Write-Host '!! No MSI was produced, and -AllowMissingMsi permitted it.'
+    Write-Host '!! This release is incomplete. See docs/windows-release.md.'
+    Write-Host ''
+} else {
+    $msi = Find-One $msiDir '*.msi' 'MSI package'
+}
 $nsis = Find-One (Join-Path $bundleDir 'nsis') '*-setup.exe' 'NSIS setup executable'
 
 # The main binary is named from `productName` by the Tauri CLI, but a build that
@@ -104,7 +122,7 @@ if (Test-Path $outPath) {
 }
 New-Item -ItemType Directory -Path $outPath | Out-Null
 
-Copy-Item -LiteralPath $msi.FullName -Destination $outPath
+if ($null -ne $msi) { Copy-Item -LiteralPath $msi.FullName -Destination $outPath }
 Copy-Item -LiteralPath $nsis.FullName -Destination $outPath
 
 # --- portable zip ---------------------------------------------------------
