@@ -226,6 +226,33 @@ hard failure, not a silent downgrade.
 This is why this ADR's status says the install/uninstall path is verified only
 at the payload level. It is a stated gap, not an assumption.
 
+### 9. MSI packaging is a property of the runner account, not of this repository
+
+The first end-to-end run got as far as WiX and stopped there. `candle`
+succeeded; `light` failed every ICE action from ICE01 to ICE09 with "The
+Windows Installer Service could not be accessed", then Win32 `0x643`. WiX runs
+the MSI validation suite through the Windows Installer service, and
+`NT AUTHORITY\NETWORK SERVICE` — the account the GitHub runner registers with
+by default — cannot reach it. `tauri-bundler` hard-codes `light`'s arguments,
+so there is no `-sval` and no configuration in this repository that avoids the
+validation pass.
+
+That makes this machine state, and it is fixed the way every other provisioning
+problem here is fixed: with a script.
+`.github/runner-setup/windows-runner-account.ps1` moves the runner service onto
+a dedicated local account **in `Users` only**. Validation installs nothing, so
+the smallest identity that can talk to the installer service is the right one;
+putting the runner in `Administrators` would also have worked and would also
+have meant pull-request code running as an administrator, which is not a trade
+worth making for a packaging step.
+
+Until that runs, `-AllowMissingMsi` lets a release be built without an MSI.
+That switch exists so the omission is a decision with a name rather than an
+empty directory: it prints "This release is incomplete" in the packaging
+output, and every MSI check in the smoke script reports SKIP with its reason.
+The NSIS installer and the portable zip are unaffected and build under either
+account.
+
 ## Consequences
 
 - A tag or a manual dispatch produces three installable artifacts and a checksum
@@ -243,6 +270,9 @@ at the payload level. It is a stated gap, not an assumption.
   release workflow renormalises the tree explicitly, which touches every tracked
   file and therefore makes each release build a clean compile.
 - Nothing here is signed, so nothing here can enable `elevated-writes`.
+- MSI packaging depends on the runner's identity. A runner that cannot reach
+  the Windows Installer service produces a release that is missing an artifact,
+  loudly.
 
 ## What this does not decide
 

@@ -171,6 +171,19 @@ machine-wide half is done.
 
 ## Building a release
 
+### What the runner has to be
+
+The runner service must run as an account that can reach the **Windows
+Installer service**. WiX's linker runs the MSI validation suite through it, and
+`NT AUTHORITY\NETWORK SERVICE` — the account the GitHub runner registers with
+by default — cannot: every ICE action fails with "The Windows Installer Service
+could not be accessed" and no `.msi` is produced. `tauri-bundler` hard-codes
+`light`'s arguments, so nothing in this repository can work around it.
+
+`.github/runner-setup/windows-runner-account.ps1` moves the service to a
+dedicated non-administrator local account, which is enough: validation installs
+nothing. The NSIS installer and the portable zip build fine either way.
+
 ### In CI
 
 Run the **Windows Release** workflow — either push a `v*` tag or dispatch it
@@ -267,7 +280,13 @@ gh release create v0.1.0 --draft --title "OmniSpace AI 0.1.0" \
 
 - The install/uninstall tier has not yet run against an elevated runner, so
   "installs and uninstalls cleanly" is currently an untested claim rather than a
-  verified one. The payload-level tier does run.
+  verified one. The payload-level tier does run, and covers checksums, the MSI
+  payload and the portable zip.
+- Per the section above, the runner must run as a real user account or the MSI
+  cannot be built at all. Until that change is made on `ghwindows01`, the
+  workflow passes `-AllowMissingMsi` and releases carry only the NSIS installer
+  and the portable zip. Both scripts say so loudly in their output; nothing is
+  dropped quietly.
 - The repository has no `LICENSE` file, although `Cargo.toml` and the installer
   metadata both say MIT.
 - WiX and NSIS packaging is only exercised on a tag or a manual dispatch, so a
