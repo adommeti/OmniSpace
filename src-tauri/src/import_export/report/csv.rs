@@ -6,6 +6,15 @@
 //! names, paths, owner SIDs, error messages, and the disclosure values
 //! themselves -- passes through [`neutralise`], the single choke point for
 //! CSV's formula-injection defence, before RFC 4180 quoting is applied.
+//!
+//! The two halves of the file are protected differently, and the difference
+//! matters. A *data* cell is a field: it gets [`neutralise`] then
+//! [`quote_field`], and the quoting is what contains an embedded newline. A
+//! *disclosure* value is not a field -- it is text inside a comment line -- so
+//! quoting it would only add visible quote marks while leaving the newline to
+//! end the comment early. It gets [`single_line`] then [`neutralise`] instead.
+//! Applying the data path to the preamble would look correct and defend
+//! nothing.
 
 use std::fs;
 use std::io::{self, BufWriter, Write};
@@ -73,9 +82,34 @@ fn write_line<W: Write>(w: &mut W, fields: &[String]) -> io::Result<()> {
     w.write_all(b"\r\n")
 }
 
+/// Flattens a disclosure value onto a single physical line.
+///
+/// A preamble line is a `#` comment, and its protection against formula
+/// injection is that comment marker plus [`neutralise`]. Both are defeated by
+/// one embedded newline: the text after it starts a *fresh* line that carries
+/// no `#`, was never passed to `neutralise` as a first character, and is read
+/// by a spreadsheet as data. The disclosure block quotes values a spreadsheet
+/// never parses as fields, so RFC 4180 quoting is not the fix here — removing
+/// the line break is.
+///
+/// Two values in the block can carry one. `Scan root` is a filesystem path,
+/// and NTFS permits `\n` in a name (an SMB share exported by a non-Windows
+/// server permits more still); `Active filters` embeds the user's own search
+/// text verbatim. Any other control character is folded for the same reason:
+/// a `\r` alone moves the cursor to column zero in several viewers.
+fn single_line(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn write_preamble<W: Write>(w: &mut W, meta: &ReportMeta) -> io::Result<()> {
     for (key, value) in meta.disclosure_lines() {
-        w.write_all(format!("# {key}: {}\r\n", neutralise(&value)).as_bytes())?;
+        // `single_line` first: `neutralise` only inspects the first character,
+        // so folding afterwards could leave a formula opener at the start of
+        // what is now the only line.
+        w.write_all(format!("# {key}: {}\r\n", neutralise(&single_line(&value))).as_bytes())?;
     }
     w.write_all(b"\r\n")
 }
@@ -172,6 +206,44 @@ mod tests {
         // comma is still there.
         let cell = ReportCell::Text("=A1,B1".to_string());
         assert_eq!(render_cell(&cell), "\"'=A1,B1\"");
+    }
+
+    #[test]
+    fn a_disclosure_value_cannot_break_out_of_its_comment_line() {
+        // A scan root containing a newline (legal on NTFS, and trivial on a
+        // share exported by a non-Windows server) followed by a formula.
+        let hostile = "D:\\Data\r\n=cmd|' /C calc'!A0";
+        let mut out = Vec::new();
+        write_preamble(
+            &mut out,
+            &ReportMeta {
+                dataset: crate::import_export::report::ReportDataset::Files,
+                scope_label: hostile.to_string(),
+                generated_at_ms: 0,
+                partial: false,
+                size_mode: crate::import_export::report::SizeMode::Logical,
+                filters: vec!["name contains \"a\r\n=1+1\"".to_string()],
+                allocated_unknown_count: None,
+                row_limit_note: None,
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // Every line the preamble produced is a comment. Nothing escaped onto
+        // a line of its own, so nothing can be read as a formula.
+        for line in text.lines().filter(|l| !l.is_empty()) {
+            assert!(line.starts_with('#'), "escaped the comment block: {line:?}");
+        }
+        assert!(!text.contains("\r\n=cmd"), "payload still starts a line");
+        // The text is still legible, just flattened onto one line.
+        assert!(text.contains("=cmd|' /C calc'!A0"));
+    }
+
+    #[test]
+    fn single_line_folds_every_control_character_and_leaves_the_rest_alone() {
+        assert_eq!(single_line("a\r\nb"), "a  b");
+        assert_eq!(single_line("a\tb"), "a b");
+        assert_eq!(single_line("D:\\Data (2024)"), "D:\\Data (2024)");
     }
 
     #[test]
