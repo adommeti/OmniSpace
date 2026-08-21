@@ -131,6 +131,7 @@ or gate `pull_request` runs behind an approval, before flipping the visibility.
 | A cargo target directory at `~/.cache/omnispace/cargo-target`                            | `Swatinem/rust-cache`, which round-tripped the build dir through GitHub       |
 | A warm pnpm store and cargo registry                                                     | `cache: pnpm`, which uploaded a store that never left the disk                |
 | Windows: MSVC build tools, WebView2, Git Bash, PowerShell 7                              | Nothing — none of this was ever installable per-run                           |
+| `nsis`, for the `makensis` syntax gate on the installer hook                             | Nothing — the hook was never parsed on a pull request at all                  |
 
 The target directory lives outside the workspace on purpose. `actions/checkout`
 runs `git clean -ffdx` on a workspace it finds already there, which deletes a
@@ -150,6 +151,10 @@ concurrency group is what keeps a busy branch from building a backlog.
 ## Fallback
 
 Nothing in the workflow hard-fails on an unprovisioned box except the missing
-Tauri libraries, which cannot be recovered without `sudo`. `cargo-audit`
-installs itself for that run and says so in the log. If a machine is rebuilt,
-re-run its script rather than letting CI limp.
+Tauri libraries and `nsis`, neither of which can be recovered without `sudo`.
+`cargo-audit` installs itself for that run and says so in the log. If a machine
+is rebuilt, re-run its script rather than letting CI limp.
+
+The NSIS gate fails loudly by design rather than skipping itself. A check that
+quietly disappears when its compiler is absent is worse than no check, because
+the job still goes green and the hook still ships unparsed.

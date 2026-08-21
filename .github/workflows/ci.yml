@@ -123,6 +123,33 @@ jobs:
           }
           cargo audit
         working-directory: src-tauri
+      # The NSIS uninstall hook is Windows packaging, but this is the job that
+      # checks it, and on Linux. Nothing else in the pull-request path parses
+      # that file at all: the `Windows build` job runs `tauri build --no-bundle`,
+      # which never invokes NSIS, so until now the first thing to read it was
+      # the bundler -- twenty minutes into a tagged release, after the signing
+      # certificate had already been imported. `makensis` is a cross-platform
+      # compiler and emits a real Windows PE from a unix host, so a syntax gate
+      # does not need the Windows runner, which is the one machine in this
+      # matrix that everything else queues behind.
+      #
+      # This is a syntax and symbol-resolution gate only. It does not run an
+      # installer and says nothing about whether the uninstaller does the right
+      # thing; `check-installer-hooks.nsi` documents exactly what it does and
+      # does not catch. `-WX` is not optional -- see the WriteUninstaller note
+      # in that file.
+      - name: Syntax-check the NSIS uninstall hook
+        if: runner.os == 'Linux'
+        run: |
+          command -v makensis >/dev/null || {
+            echo "makensis is missing on this runner." >&2
+            echo "Run .github/runner-setup/linux.sh on it, then re-run this job." >&2
+            exit 1
+          }
+          makensis -V2 -WX \
+            -DHOOKFILE="$PWD/src-tauri/windows/installer-hooks.nsh" \
+            -DOUTFILE="$RUNNER_TEMP/hookcheck.exe" \
+            src-tauri/windows/check-installer-hooks.nsi
 
   windows:
     # The only job that compiles `#[cfg(windows)]` code at all. The Linux and
