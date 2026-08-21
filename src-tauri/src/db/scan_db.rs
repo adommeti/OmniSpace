@@ -396,6 +396,21 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
 }
 
 fn apply_pragmas(conn: &Connection, read_only: bool) -> AppResult<()> {
+    // A scan database is not always ours. `.omniscan` import opens a file that
+    // arrived from outside the machine (ADR-012), and SQLite's own guidance for
+    // that case is that the *schema* of an untrusted file is attacker-supplied
+    // data: a view or trigger stored in it runs with the application's
+    // privileges the first time a statement touches the object it hangs off.
+    // `trusted_schema=OFF` is the documented switch that stops schema-resident
+    // objects from invoking anything not marked innocuous, and it costs nothing
+    // here because our own schema is plain tables and indexes -- no views, no
+    // triggers, no expression indexes over application functions.
+    //
+    // This is a second lock on a door `check_core_tables` already bolts (it
+    // rejects a file that defines `nodes` or `scan_meta` as a view). That check
+    // names the objects it knows about; this one covers the schema entries it
+    // does not.
+    conn.pragma_update(None, "trusted_schema", false)?;
     if !read_only {
         // WAL lets the UI read a scan while its writer commits batches.
         conn.pragma_update(None, "journal_mode", "WAL")?;

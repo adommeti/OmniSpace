@@ -174,9 +174,17 @@ jobs:
       # service cannot produce an MSI, and the failure arrives seventeen
       # minutes in as `failed to run light.exe`. Report the state of that
       # service up front so the log says which of the two it is.
-      - name: Report Windows Installer availability
+      - name: Report the build environment and Windows Installer availability
         shell: pwsh
         run: |
+          # The release notes have to be able to say which Windows this was
+          # built and verified on. Nothing else in this workflow records it,
+          # so "tested on Windows ..." was previously a claim with no evidence
+          # behind it anywhere in CI. Printed into the log and the job summary.
+          $os = Get-CimInstance Win32_OperatingSystem
+          $line = "windows: $($os.Caption) $($os.Version) (build $($os.BuildNumber)), $($os.OSArchitecture)"
+          Write-Host $line
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- ``$line``"
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
           $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
             [Security.Principal.WindowsBuiltInRole]::Administrator)

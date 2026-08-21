@@ -1055,3 +1055,132 @@ fn discarding_a_preview_that_is_already_gone_is_harmless() {
     fx.wait(&keep);
     assert!(!fx.root.join("alpha.txt").exists());
 }
+
+// ---------------------------------------------------------------------------
+// Terminal-state / session-retirement ordering (Phase 18 audit, finding F-1)
+// ---------------------------------------------------------------------------
+
+/// Subscriber that acts on the terminal event the way the UI does: the moment
+/// it is told a batch finished, it tries to remove that batch from the journal.
+///
+/// This is the whole point of the test. `OperationManager::run` used to emit
+/// the terminal `State` event *before* retiring the in-memory session, and
+/// `delete`/`cancel` key off exactly that session map — so a subscriber acting
+/// on the event it had just received could be told `OPERATION_RUNNING` about an
+/// operation the same event described as `Completed`. Polling `get()` in a loop
+/// (which is what the older test did) only reproduces it when the scheduler
+/// cooperates; reaching in from inside `emit` closes the window deterministically
+/// and fails 100% of the time when the ordering regresses.
+struct DeleteOnTerminal {
+    manager: std::sync::OnceLock<std::sync::Weak<omnispace_lib::operations::OperationManager>>,
+    outcome: std::sync::Mutex<Option<Result<(), String>>>,
+}
+
+impl DeleteOnTerminal {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            manager: std::sync::OnceLock::new(),
+            outcome: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn outcome(&self) -> Option<Result<(), String>> {
+        self.outcome.lock().expect("outcome lock").clone()
+    }
+}
+
+impl omnispace_lib::operations::OperationEventSink for DeleteOnTerminal {
+    fn emit(&self, event: omnispace_lib::operations::OperationEvent) {
+        if !matches!(
+            event.kind,
+            omnispace_lib::operations::OperationEventKind::State
+        ) || !event.operation.state.is_terminal()
+        {
+            return;
+        }
+        let Some(manager) = self.manager.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let result = manager
+            .delete(&event.operation.operation_id)
+            .map_err(|e| e.code);
+        *self.outcome.lock().expect("outcome lock") = Some(result);
+    }
+}
+
+#[test]
+fn a_finished_operation_is_deletable_the_instant_its_terminal_event_is_delivered() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let events = DeleteOnTerminal::new();
+    let state = AppState::with_events(
+        tmp.path().join("OmniSpace"),
+        std::sync::Arc::new(omnispace_lib::scan::NoopEvents),
+        std::sync::Arc::new(omnispace_lib::duplicates::NoopDuplicateEvents),
+        std::sync::Arc::clone(&events)
+            as std::sync::Arc<dyn omnispace_lib::operations::OperationEventSink>,
+        std::sync::Arc::new(omnispace_lib::import_export::NoopImportExportEvents),
+        std::sync::Arc::new(omnispace_lib::ai::NoopAiEvents),
+        std::sync::Arc::new(omnispace_lib::elevation::NoopElevationEvents),
+    )
+    .expect("app state");
+    assert!(
+        events
+            .manager
+            .set(std::sync::Arc::downgrade(&state.operations))
+            .is_ok(),
+        "the sink is wired to the manager exactly once"
+    );
+
+    let root = tmp.path().join("data");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&root).expect("root");
+    fs::create_dir_all(&out).expect("out");
+    write_file(&root, "alpha.txt", b"alpha");
+    let scan_id = index_tree(&state, "scan-terminal", &root);
+
+    let node = {
+        let db = ScanDb::open_read_only(state.dirs.scan_db(&scan_id).unwrap()).expect("scan db");
+        let target = root.join("alpha.txt").to_string_lossy().into_owned();
+        let id: i64 = db
+            .connection()
+            .query_row(
+                "SELECT id FROM nodes WHERE display_path = ?1",
+                [&target],
+                |row| row.get(0),
+            )
+            .expect("node row");
+        NodeId(id)
+    };
+
+    let preview = state
+        .operations
+        .preview(OperationPlan {
+            kind: OperationKind::Copy {
+                destination: out.to_string_lossy().into_owned(),
+            },
+            items: vec![OperationItemRef {
+                scan_id: scan_id.clone(),
+                node_id: node,
+            }],
+            collision_policy: CollisionPolicy::Skip,
+            initiated_by: "test".into(),
+        })
+        .expect("preview");
+    let id = preview.operation_id.clone();
+    state.operations.execute(&id).expect("execute");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = loop {
+        if let Some(outcome) = events.outcome() {
+            break outcome;
+        }
+        assert!(Instant::now() < deadline, "no terminal event was delivered");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(
+        outcome,
+        Ok(()),
+        "a subscriber acting on the terminal event must not be told the batch is still running"
+    );
+}
