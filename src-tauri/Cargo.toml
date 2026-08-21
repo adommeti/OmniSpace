@@ -98,4 +98,12 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkMana
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
-tauri-plugin-updater = "2.10.1"
+# `default-features = false` on purpose. The plugin defaults to rustls,
+# which pulls rustls + ring into a build that ADR-013 deliberately kept on
+# the platform TLS stack (schannel on Windows). Feature unification meant
+# both ended up in the lockfile.
+tauri-plugin-updater = { version = "2.10.1", default-features = false, features = [
+    "native-tls",
+    # The updater payload is a .nsis.zip; extraction is gated on this.
+    "zip",
+] }

@@ -121,11 +121,16 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Build the Tauri application. Kept separate from `run` so tests and future
 /// integration harnesses can construct the builder without starting the loop.
 pub fn build_app() -> tauri::Builder<tauri::Wry> {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        // Desktop only: the updater plugin does not build for mobile targets,
-        // and this application has no mobile target to build for.
-        .plugin(tauri_plugin_updater::Builder::new().build())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+
+    // Gated to match the dependency, which is declared for the same targets.
+    // Registering it unconditionally would fail to compile on mobile -- the
+    // crate would not be there -- and would also leave the capability file
+    // referencing permissions the ACL could not resolve.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    builder
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             let events = Arc::new(TauriScanEvents(app.handle().clone()));

@@ -46,13 +46,28 @@ function describe(update: Update): AvailableUpdate {
  */
 export async function checkForUpdate(): Promise<AvailableUpdate | null> {
   if (!isBackendAvailable()) return null;
+  // Each check registers a resource on the Rust side. Dropping the reference
+  // without closing it leaks the handle for the life of the window, and a
+  // settings page is somewhere people press a button repeatedly.
+  await release();
   try {
     const update = await check();
     pending = update ?? undefined;
     return update ? describe(update) : null;
   } catch (raw) {
-    pending = undefined;
+    await release();
     throw toAppError(raw);
+  }
+}
+
+async function release(): Promise<void> {
+  const held = pending;
+  pending = undefined;
+  if (!held) return;
+  try {
+    await held.close();
+  } catch {
+    // A handle that is already gone is the state we wanted.
   }
 }
 
@@ -74,6 +89,8 @@ export async function installUpdate(
   let downloaded = 0;
   let total: number | undefined;
   try {
+    // On Windows the installer terminates this process, so this call does not
+    // return and nothing below it runs. It does return on other platforms.
     await update.downloadAndInstall((event) => {
       if (event.event === "Started") {
         total = event.data.contentLength;
@@ -85,5 +102,9 @@ export async function installUpdate(
     });
   } catch (raw) {
     throw toAppError(raw);
+  } finally {
+    // Consumed either way: an update that installed must not be installable a
+    // second time from the same handle.
+    await release();
   }
 }
