@@ -47,6 +47,12 @@ jobs:
   bundle:
     name: Build, verify and package
     runs-on: [self-hosted, Windows, X64]
+    # Drafting a release needs write. Without an explicit block the token
+    # inherits the repository's default, which for anything created since
+    # February 2023 is read-only -- and `gh release create` then 403s after a
+    # twenty-minute build.
+    permissions:
+      contents: write
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -197,21 +203,148 @@ jobs:
             Write-Host "msiserver: state=$($svc.State) startMode=$($svc.StartMode) account=$($svc.StartName)"
           }
 
-      - name: Build the NSIS setup executable
-        run: pnpm tauri build --bundles nsis --verbose
-
-      # TEMPORARY, with the same lifetime as the branch trigger above. The MSI
-      # cannot be built on this runner yet (see the step above); letting the
-      # step fail without failing the job is what lets the packaging, checksum
-      # and verification steps below get exercised at all. The omission is not
-      # silent: `-AllowMissingMsi` makes both scripts say so in their output.
-      - name: Build the MSI package
-        continue-on-error: true
-        run: pnpm tauri build --bundles msi --verbose
-
-      - name: Stage the artifacts and write checksums
+      # Authenticode signing. The certificate arrives as a base64 PFX in a
+      # secret, is imported into the runner's store for the length of the job,
+      # and is removed again in a later step -- this runner is self-hosted, so
+      # its user profile outlives the job and a certificate left behind is a
+      # signing oracle for the project's publisher identity.
+      #
+      # When the secret is absent the job builds unsigned and says so, rather
+      # than failing: unsigned is the documented state of this project until a
+      # certificate exists, and a contributor without access to one must still
+      # be able to produce a release.
+      - name: Import the code-signing certificate
+        id: signing
         shell: pwsh
-        run: ./scripts/windows/package-release.ps1 -AllowMissingMsi
+        env:
+          CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PFX_BASE64)) {
+            Write-Host 'no WINDOWS_CERT_PFX_BASE64 secret; this build will be unsigned'
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'thumbprint='
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '- signing: **unsigned** (no certificate secret)'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PASSWORD)) {
+            Write-Error 'WINDOWS_CERT_PFX_BASE64 is set but WINDOWS_CERT_PASSWORD is not'
+            exit 1
+          }
+          if (-not (Get-Command signtool -ErrorAction SilentlyContinue)) {
+            Write-Error 'signtool.exe is not on PATH; the Windows SDK signing tools are required to sign'
+            exit 1
+          }
+          # Unique name, and always removed -- `$ErrorActionPreference` is
+          # `stop` here, so a throw from Import-PfxCertificate would otherwise
+          # skip the cleanup and leave a decryptable PFX on a persistent disk.
+          $pfx = Join-Path $env:RUNNER_TEMP "signing-$([guid]::NewGuid()).pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_BASE64))
+            $password = ConvertTo-SecureString -String $env:CERT_PASSWORD -AsPlainText -Force
+            $imported = Import-PfxCertificate -FilePath $pfx `
+              -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            # A commercial PFX usually carries its chain, and Import-PfxCertificate
+            # returns one object per certificate. Interpolating the array would
+            # write two space-joined thumbprints into GITHUB_OUTPUT and signtool
+            # would then match nothing.
+            $cert = @($imported | Where-Object { $_.HasPrivateKey })[0]
+            if (-not $cert) { Write-Error 'the PFX contained no certificate with a private key'; exit 1 }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "thumbprint=$($cert.Thumbprint)"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- signing: **enabled**, subject ``$($cert.Subject)``"
+
+      # Overrides are written to a FILE and named by path. They must not be
+      # passed as inline JSON: the default shell on Windows is PowerShell, and
+      # in argument mode a bare `{` opens a ScriptBlock rather than starting a
+      # string -- `--config {"bundle":...}` is a parse error, and the step dies
+      # before it runs. It would fail only when a certificate is present, which
+      # is to say only on the real release path.
+      - name: Write the bundler config overrides
+        id: bundleconf
+        shell: pwsh
+        env:
+          THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+          HAVE_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $windows = [ordered]@{}
+          $bundle = [ordered]@{}
+          if (-not [string]::IsNullOrWhiteSpace($env:THUMBPRINT)) {
+            # Machine-specific rather than secret, which is why it is merged in
+            # here instead of committed. Tauri deep-merges, so digestAlgorithm
+            # and timestampUrl from tauri.conf.json survive.
+            $windows.certificateThumbprint = $env:THUMBPRINT
+          }
+          if ($env:HAVE_UPDATER_KEY -ne 'true') {
+            # Tauri hard-errors when createUpdaterArtifacts is on, a public key
+            # is configured and no private key is supplied. Turning it off is
+            # what lets a contributor without the secret build at all.
+            $bundle.createUpdaterArtifacts = $false
+            Write-Host 'no TAURI_SIGNING_PRIVATE_KEY; updater artifacts disabled for this build'
+          }
+          if ($windows.Count -gt 0) { $bundle.windows = $windows }
+          if ($bundle.Count -eq 0) {
+            Write-Host 'no bundler overrides needed'
+            exit 0
+          }
+          $path = Join-Path $env:RUNNER_TEMP 'bundle-override.json'
+          $json = [ordered]@{ bundle = $bundle } | ConvertTo-Json -Compress -Depth 6
+          [IO.File]::WriteAllText($path, $json, [Text.UTF8Encoding]::new($false))
+          Write-Host "bundler overrides: $json"
+          Add-Content -Path $env:GITHUB_ENV -Value "TAURI_CONFIG_OVERRIDE=$path"
+
+      - name: Build the NSIS setup executable
+        shell: pwsh
+        env:
+          # Signs the updater payload. Without it the bundler emits no updater
+          # artifacts, and installed copies never see this release.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $extra = if ($env:TAURI_CONFIG_OVERRIDE) { @('--config', $env:TAURI_CONFIG_OVERRIDE) } else { @() }
+          pnpm tauri build --bundles nsis --verbose @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the MSI package
+        # Tolerated on a dispatch, where the point is to exercise the rest of
+        # the pipeline. On a tag the failure is still tolerated -- issue #46
+        # means no MSI can be built at all right now -- but the draft release
+        # step below says so in the release body rather than quietly shipping
+        # an artifact set with a hole in it.
+        continue-on-error: true
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $extra = if ($env:TAURI_CONFIG_OVERRIDE) { @('--config', $env:TAURI_CONFIG_OVERRIDE) } else { @() }
+          pnpm tauri build --bundles msi --verbose @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # `latest.json` must name absolute download URLs, so the tag has to be
+      # known here. On a dispatch there is no tag yet, so the script falls back
+      # to the version's expected tag and the artifacts only become fetchable
+      # once that tag is published.
+      - name: Stage the artifacts, write latest.json and checksums
+        shell: pwsh
+        env:
+          HAVE_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          # A HASHTABLE splat, not an array. Array splatting is positional
+          # only: PowerShell does not re-parse '-AllowMissingMsi' inside an
+          # array as a parameter name, it binds it to -OutDir, and the next
+          # element then fails -Configuration's ValidateSet. Named binding for
+          # a script requires a hashtable.
+          #
+          # Not `$args` either -- that is an automatic variable.
+          $pkgArgs = @{ AllowMissingMsi = $true }
+          if ($env:REF_TYPE -eq 'tag') { $pkgArgs.ReleaseTag = $env:REF_NAME }
+          if ($env:HAVE_UPDATER_KEY -ne 'true') { $pkgArgs.AllowMissingUpdater = $true }
+          ./scripts/windows/package-release.ps1 @pkgArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Tier one always runs: checksums, MSI payload extraction, portable zip
       # contents. Tier two really installs the app machine-wide, so it is opt-in
@@ -236,9 +369,100 @@ jobs:
             (Get-Content $sums) + @('```')
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $body
 
+      # Remove the signing certificate from the runner's store. This machine
+      # is self-hosted, so its user profile outlives the job: a certificate
+      # left behind lets any later job on this runner sign anything by
+      # thumbprint, with no access to the secret required.
+      - name: Remove the code-signing certificate
+        if: always() && steps.signing.outputs.thumbprint != ''
+        shell: pwsh
+        env:
+          THUMBPRINT: ${{ steps.signing.outputs.thumbprint }}
+        run: |
+          Get-ChildItem Cert:\CurrentUser\My |
+            Where-Object { $_.Thumbprint -eq $env:THUMBPRINT } |
+            Remove-Item -Force
+          Write-Host "removed $env:THUMBPRINT from Cert:\CurrentUser\My"
+
+      # Uploaded before the release step, and on any non-cancelled outcome, so
+      # a `gh` failure cannot throw away a two-hour build.
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: omnispace-windows-${{ github.sha }}
           path: dist-windows/
           if-no-files-found: error
           retention-days: 30
+
+      # ADR-017 decision 6 says nothing is published automatically, and that
+      # still holds: this creates a DRAFT. The draft's assets are not reachable
+      # at `releases/latest/download/...`, so no installed copy can see the
+      # release until a human presses publish. What it removes is the manual
+      # asset upload, which is where a release most easily ends up missing the
+      # one file -- latest.json -- that makes updating work at all.
+      #
+      # A tag carrying a semver prerelease (`v1.0.0-rc.1`) is marked as a
+      # prerelease, and GitHub excludes prereleases from `releases/latest`.
+      # That is the behaviour we want: an RC is published and installable, but
+      # existing installations are not offered it as an update.
+      - name: Draft a GitHub release with the artifacts
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = $env:REF_NAME
+          $files = @(Get-ChildItem -Path 'dist-windows' -File | ForEach-Object { $_.FullName })
+          if ($files.Count -eq 0) { Write-Error 'nothing staged in dist-windows'; exit 1 }
+
+          # Say what is missing in the release body rather than letting a
+          # publisher discover it after the fact.
+          $caveats = @()
+          if (-not ($files | Where-Object { $_ -like '*.msi' })) {
+            $caveats += '- **No MSI.** WiX could not run on the build agent (issue #46).'
+          }
+          if (-not ($files | Where-Object { $_ -like '*latest.json' })) {
+            $caveats += '- **No update manifest.** Existing installations will not see this release.'
+          }
+          if ('${{ steps.signing.outputs.thumbprint }}' -eq '') {
+            $caveats += '- **Unsigned.** Every install begins with a SmartScreen warning.'
+          }
+          $body = "Artifacts built from $env:GITHUB_SHA. See RELEASE_NOTES.md."
+          if ($caveats.Count -gt 0) {
+            $body = $body + "`n`n## Incomplete artifact set`n`n" + ($caveats -join "`n")
+          }
+
+          # `2>&1 | Out-Null` rather than `2>$null`: under Windows PowerShell a
+          # native command's stderr can raise a terminating NativeCommandError
+          # while ErrorActionPreference is Stop, turning this probe into a
+          # step failure.
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          $existingJson = (gh release view $tag --json isDraft 2>&1 | Out-String)
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prev
+
+          if ($exists) {
+            # Re-running a tag build must never rewrite a release someone has
+            # already published -- that is exactly the case the draft-only
+            # guarantee above is meant to cover.
+            if (($existingJson | ConvertFrom-Json).isDraft -ne $true) {
+              Write-Error "release $tag is already published; refusing to overwrite its assets"
+              exit 1
+            }
+            Write-Host "draft $tag already exists; replacing its assets"
+            gh release upload $tag @files --clobber
+          } else {
+            $createArgs = @('release', 'create', $tag) + $files + @(
+              '--draft',
+              '--title', "OmniSpace AI $($tag.TrimStart('v'))",
+              '--notes', $body)
+            # An empty string would be passed as a real, empty argv element and
+            # `gh` would read it as an asset path.
+            if ($tag -match '-') { $createArgs += '--prerelease' }
+            gh @createArgs
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- drafted release ``$tag`` with $($files.Count) assets"

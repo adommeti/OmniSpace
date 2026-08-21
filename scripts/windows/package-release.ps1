@@ -38,7 +38,22 @@ param(
     [string]$OutDir = 'dist-windows',
     [ValidateSet('release', 'debug')]
     [string]$Configuration = 'release',
-    [switch]$AllowMissingMsi
+    [switch]$AllowMissingMsi,
+
+    # Tag the artifacts will be published under. The updater's `latest.json`
+    # has to name absolute download URLs, and those cannot be known from the
+    # bundle alone. Defaults to `v<version>`, which is what the release
+    # workflow tags.
+    [string]$ReleaseTag,
+
+    # Repository the release assets live under. Public, because the updater
+    # fetches them with no credentials.
+    [string]$RepoUrl = 'https://github.com/adommeti/OmniSpace',
+
+    # Package a release with no updater artifacts. They are produced only when
+    # `bundle.createUpdaterArtifacts` is on and a signing key is present, so a
+    # local unsigned build legitimately has none.
+    [switch]$AllowMissingUpdater
 )
 
 Set-StrictMode -Version Latest
@@ -47,7 +62,9 @@ $ErrorActionPreference = 'Stop'
 function Say([string]$message) { Write-Host "==> $message" }
 function Die([string]$message) { Write-Error $message; exit 1 }
 
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..' '..')).Path
+# Nested rather than three-argument: -AdditionalChildPath arrived in
+# PowerShell 6, so the three-arg form fails on Windows PowerShell 5.1.
+$repoRoot = (Resolve-Path (Join-Path (Join-Path $PSScriptRoot '..') '..')).Path
 $confPath = Join-Path $repoRoot 'src-tauri/tauri.conf.json'
 if (-not (Test-Path $confPath)) { Die "not a checkout of this repository: $confPath is missing" }
 
@@ -122,8 +139,23 @@ if (Test-Path $outPath) {
 }
 New-Item -ItemType Directory -Path $outPath | Out-Null
 
-if ($null -ne $msi) { Copy-Item -LiteralPath $msi.FullName -Destination $outPath }
-Copy-Item -LiteralPath $nsis.FullName -Destination $outPath
+# GitHub's release API sanitises asset names on upload, replacing whitespace
+# with dots. "OmniSpace AI_1.0.0_x64-setup.exe" is published as
+# "OmniSpace.AI_1.0.0_x64-setup.exe" -- which would make every URL in
+# latest.json a 404 and every line of SHA256SUMS.txt unverifiable against what
+# a user actually downloaded. Staging the space-free name here means the file
+# on disk, the checksum line and the published asset all agree, and the
+# sanitiser has nothing left to rewrite.
+function Publish-Name([string]$name) { return ($name -replace '\s', '.') }
+
+function Stage-Artifact($file, [string]$dir) {
+    $staged = Join-Path $dir (Publish-Name $file.Name)
+    Copy-Item -LiteralPath $file.FullName -Destination $staged
+    return $staged
+}
+
+if ($null -ne $msi) { Stage-Artifact $msi $outPath | Out-Null }
+Stage-Artifact $nsis $outPath | Out-Null
 
 # --- portable zip ---------------------------------------------------------
 
@@ -145,10 +177,81 @@ $readme = ($readme -replace "`r`n", "`n") -replace "`n", "`r`n"
 [System.IO.File]::WriteAllText(
     (Join-Path $staging 'README.txt'), $readme, [System.Text.UTF8Encoding]::new($false))
 
-$portableName = "${productName}_${version}_x64-portable.zip"
+$portableName = Publish-Name "${productName}_${version}_x64-portable.zip"
 $portablePath = Join-Path $outPath $portableName
 Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $portablePath -CompressionLevel Optimal
 Remove-Item -LiteralPath $staging -Recurse -Force
+
+# --- updater artifacts and latest.json -------------------------------------
+
+# `bundle.createUpdaterArtifacts` makes Tauri emit a zipped copy of the NSIS
+# installer plus a detached minisign signature. The updater plugin does not
+# read the bundle directory, though -- it reads one JSON document from a URL,
+# and that document has to name absolute download URLs. Nothing in the bundle
+# knows what tag it will be published under, so the tag comes in as a
+# parameter and the manifest is written here rather than by the bundler.
+
+if ([string]::IsNullOrWhiteSpace($ReleaseTag)) { $ReleaseTag = "v$version" }
+
+$nsisDir = Join-Path $bundleDir 'nsis'
+$updaterZips = @(Get-ChildItem -Path $nsisDir -Filter '*-setup.nsis.zip' -File -ErrorAction SilentlyContinue)
+if ($updaterZips.Count -gt 1) {
+    Die ("more than one updater payload in $nsisDir. Shipping the wrong one is worse than " +
+         'failing here: clear the bundle directory and rebuild.')
+}
+$updaterZip = $updaterZips | Select-Object -First 1
+# Derived from the chosen zip, never globbed independently. Two globs can pair
+# this version's payload with a stale signature from a previous build, and that
+# mismatch only surfaces as a failed verification on a user's machine.
+$updaterSig = $null
+if ($null -ne $updaterZip) {
+    $sigPath = "$($updaterZip.FullName).sig"
+    if (Test-Path -LiteralPath $sigPath) { $updaterSig = Get-Item -LiteralPath $sigPath }
+}
+
+if ($null -eq $updaterZip -or $null -eq $updaterSig) {
+    if (-not $AllowMissingUpdater) {
+        $what = if ($null -eq $updaterZip) { 'no updater payload (*-setup.nsis.zip)' }
+                else { "a payload but no signature beside it ($($updaterZip.Name).sig)" }
+        Die ("found $what in $nsisDir. bundle.createUpdaterArtifacts is on, so this usually " +
+             'means TAURI_SIGNING_PRIVATE_KEY was not set for the build. Pass ' +
+             '-AllowMissingUpdater to package a release that cannot be auto-updated to.')
+    }
+    Write-Host ''
+    Write-Host '!! No updater artifacts were produced, and -AllowMissingUpdater permitted it.'
+    Write-Host '!! Installed copies of this application will not see this release.'
+    Write-Host ''
+} else {
+    Stage-Artifact $updaterZip $outPath | Out-Null
+    Stage-Artifact $updaterSig $outPath | Out-Null
+
+    # Trimmed deliberately: the signature is base64-decoded by a strict Rust
+    # engine, and a trailing newline from the file fails the decode.
+    $signature = (Get-Content -LiteralPath $updaterSig.FullName -Raw).Trim()
+
+    # The staged name is already space-free, so it needs no percent-encoding
+    # and GitHub will not rewrite it.
+    $assetName = Publish-Name $updaterZip.Name
+    $downloadUrl = "$RepoUrl/releases/download/$ReleaseTag/$assetName"
+
+    $manifestObj = [ordered]@{
+        version   = $version
+        notes     = "See the release notes for $version."
+        pub_date  = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        platforms = [ordered]@{
+            'windows-x86_64' = [ordered]@{
+                signature = $signature
+                url       = $downloadUrl
+            }
+        }
+    }
+    $latestPath = Join-Path $outPath 'latest.json'
+    [System.IO.File]::WriteAllText(
+        $latestPath,
+        ($manifestObj | ConvertTo-Json -Depth 5) + "`n",
+        [System.Text.UTF8Encoding]::new($false))
+    Say "wrote latest.json pointing at $downloadUrl"
+}
 
 # --- checksums ------------------------------------------------------------
 
