@@ -527,13 +527,21 @@ impl OperationManager {
                 let _ = catalog.mark_scans_stale(&stale, completed_at);
             }
         }
-        if let Ok(record) = self.get(&operation_id) {
-            self.emit(OperationEventKind::State, &record);
-        }
+        // Retire the session *before* announcing the terminal state. The
+        // catalog row above already carries the final state and counters, so
+        // `get`/`list` read the same answer with or without the session; but
+        // `delete` and `cancel` key off this map, and an observer that acts on
+        // the event it is about to receive must not find a finished operation
+        // still described as running. Emitting first left exactly that window:
+        // the UI enabled "remove from journal" on a Completed batch and
+        // `delete` answered OPERATION_RUNNING.
         self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&operation_id);
+        if let Ok(record) = self.get(&operation_id) {
+            self.emit(OperationEventKind::State, &record);
+        }
     }
 
     /// The item loop. Returns `Err` only when the *batch* could not run;
