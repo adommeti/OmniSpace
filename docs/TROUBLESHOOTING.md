@@ -44,6 +44,14 @@ The installer downloads WebView2 when it is missing, which needs a connection.
 Pre-stage the runtime with the Evergreen Standalone Installer or the Fixed
 Version runtime, then install OmniSpace AI.
 
+### Will uninstalling delete my scans?
+
+Not unless you tick **Delete application data** on the uninstaller's
+confirmation page, which is unticked by default. An update never removes data
+regardless of that checkbox. Ticking it removes scan databases for every user
+profile on the machine; it does not remove API keys, which are per-user in
+Windows Credential Manager.
+
 ### The installer refuses to run without administrator rights
 
 By design. Installation is per-machine into `C:\Program Files`. Use the
@@ -59,12 +67,14 @@ it still requires WebView2.
 **The application is not scanning your disks.** It is bound to the in-process
 demo backend, and every volume, scan, size and owner shown is fabricated.
 
-This is the state of the 1.0.0-rc.1 packaged build and is a known release
-blocker, not a configuration error on your side. There is no in-application
-setting that changes it; the binding is fixed when the application is built.
-See the [Release Notes](../RELEASE_NOTES.md).
+An installed application should read **Rust core**. The binding is fixed when
+the application is built and no setting changes it at runtime, so this means
+the build itself was produced without the Tauri build mode — most likely a
+frontend-only preview, or a build that ran `pnpm build` instead of
+`pnpm build:tauri`.
 
-When correctly built, the badge reads **Rust core**.
+Reinstall from an official release artifact. If you built it yourself, build
+through `pnpm tauri build`, which selects the correct mode on its own.
 
 ---
 
@@ -267,6 +277,48 @@ A package produced by a different format version is refused rather than
 guessed at. Re-export from the source machine.
 
 ---
+
+## Updates
+
+### "Check for updates" reports a failure
+
+The updater fetches one document from `https://github.com`. A proxy or firewall
+that blocks it will fail the check. Nothing else in the application is affected.
+
+### An update is available but installing it fails
+
+Installing requires administrator approval, because the application is
+installed per machine. Declining the elevation prompt cancels the update.
+
+If the payload fails verification, the update is refused deliberately — an
+installation only accepts an update signed by the key built into it. Download
+the installer from the releases page instead and verify its checksum by hand.
+
+### The update check never offers a release candidate
+
+Working as intended. Prereleases are published and can be installed
+deliberately, but are not offered through the update check, so nobody is moved
+onto one unintentionally.
+
+### Installing an older version fails
+
+Downgrades are refused. Scan database migrations are forward-only, so an older
+binary cannot safely open a catalog a newer one has written. Uninstall first,
+then install the older version — and note that if you keep your data, the older
+build will still refuse to open the newer catalog.
+
+### I updated the portable build and nothing changed
+
+Installing an update runs the machine-wide setup executable. From a portable
+copy that installs the application into `C:\Program Files` rather than
+updating the folder you launched. Replace the portable folder with a newer zip
+instead.
+
+### A scan was interrupted by an update
+
+The update replaces the running process directly, so a scan in progress does
+not get to flush its state and is recovered as interrupted. Finish or cancel
+scans before updating — the Install button is disabled while a scan is active.
 
 ## AI analyst
 

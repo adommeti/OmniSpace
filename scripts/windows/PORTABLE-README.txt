@@ -80,6 +80,20 @@ removable drive is refused outright. See docs/windows-release.md in the
 repository.
 
 
+Updates
+-------
+
+Settings has an update check, and it works here -- but installing an update
+runs the machine-wide setup executable. Doing that from a portable copy does
+not update this folder; it installs OmniSpace AI into C:\Program Files, asks
+for administrator rights to do it, and leaves the file you are running
+untouched and out of date.
+
+If you are using the portable build on purpose, update it the way you got it:
+download the newer portable zip and replace this folder. Your scan data lives
+outside it and is picked up again automatically.
+
+
 Verify what you downloaded
 --------------------------
 

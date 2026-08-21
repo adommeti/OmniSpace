@@ -6,8 +6,8 @@ itself, see the [User Guide](USER_GUIDE.md). For problems during or after
 installation, see [Troubleshooting](TROUBLESHOOTING.md).
 
 > **Release candidate.** 1.0.0-rc.1 has open packaging gaps that affect
-> installation directly: artifacts are unsigned, no MSI is produced, and the
-> packaged build currently binds to the simulated backend. Read
+> installation directly: no MSI is produced, and artifacts are unsigned unless
+> the build agent holds a certificate. Read
 > [Release Notes](../RELEASE_NOTES.md) before deploying.
 
 ---
@@ -129,12 +129,57 @@ Open **Settings** and check the **Backend** card.
 | **Rust core**         | Correct. The application is bound to the real scanning engine.                                        |
 | **Simulated backend** | The build is bound to the in-process demo backend. Every volume, scan and figure shown is fabricated. |
 
-> **In 1.0.0-rc.1 this badge reads `Simulated backend`.** The release build does
-> not set the environment variable that selects the real backend, so the
-> packaged application presents sample data rather than scanning your disks.
-> This is a known release blocker, documented in the
-> [Release Notes](../RELEASE_NOTES.md). Do not evaluate scanning accuracy or
-> performance against this build.
+A packaged installer binds to the Rust core at build time, so this should read
+**Rust core**. If it reads `Simulated backend`, the build was produced without
+the Tauri build mode — see [Troubleshooting](TROUBLESHOOTING.md) — and every
+figure in the application is sample data rather than a measurement of your
+disks.
+
+---
+
+## Updating
+
+**Settings → Updates** checks for a newer version and installs it in place.
+
+The check is manual. Nothing contacts the network on launch, on a timer, or in
+the background, so an installation that never has the button pressed and never
+enables the AI analyst makes no outbound connection at all.
+
+What an update does:
+
+1. Downloads a signed payload from the project's public releases.
+2. Verifies it against a public key compiled into the installed application. A
+   payload that does not verify is refused, so a compromised endpoint cannot
+   serve a malicious installer to an existing installation.
+3. Runs the installer, which requires **administrator approval** because the
+   application is installed per machine.
+4. Closes the application and reopens it on the new version. Your scan data is
+   untouched.
+
+Two behaviours worth knowing before you plan a rollout:
+
+- **Release candidates are not offered as updates.** They are published and can
+  be installed deliberately, but the update check does not surface them, so
+  nobody is moved onto a prerelease by pressing the button.
+- **Downgrades are refused.** Installing an older build over a newer one fails,
+  because scan database migrations are forward-only and an older binary cannot
+  safely open a newer catalog. Roll back by uninstalling first.
+
+For a managed fleet, updates can be applied by deploying the new setup
+executable exactly as the original was deployed; the in-application updater is
+a convenience, not the only path.
+
+> **The portable build cannot update itself.** The check works, but installing
+> runs the machine-wide setup executable — which installs into
+> `C:\Program Files` and leaves the portable copy you launched untouched and
+> out of date. Update a portable installation by downloading the newer zip and
+> replacing the folder; scan data lives outside it and is picked up again.
+
+### Blocking the update check
+
+The updater contacts `https://github.com` and nothing else. If outbound access
+to it is blocked, the check reports a failure and the rest of the application
+is unaffected.
 
 ---
 
@@ -188,9 +233,16 @@ every artifact.
 no outbound network connections whatsoever.** Scanning, indexing, querying,
 duplicate detection and report export are entirely local.
 
-There is no telemetry, no analytics, no crash reporting and **no auto-updater**
-anywhere in the product. The only network crate in the codebase is used at
-exactly two call sites, both in the AI provider client.
+There is no telemetry, no analytics and no crash reporting anywhere in the
+product, and nothing is contacted automatically. Two things can reach the
+network, and only when a person asks:
+
+| Trigger                                            | Destination             |
+| -------------------------------------------------- | ----------------------- |
+| **Settings → Updates**, when the button is pressed | `https://github.com`    |
+| The AI analyst, when enabled and asked a question  | The configured provider |
+
+Neither runs on a schedule or at launch.
 
 When the AI analyst is enabled, the application talks to one destination:
 
@@ -223,7 +275,10 @@ analyst, and the API key never leaves the credential store.
       at a self-hosted gateway
 - [ ] Size local disk for scan databases (see below)
 - [ ] Establish a checksum verification step, since artifacts are unsigned
-- [ ] Plan for data removal at decommission — uninstall does not remove it
+- [ ] Decide whether the in-application update check is permitted, or whether
+      updates are pushed as installer deployments
+- [ ] Plan for data removal at decommission — the uninstaller's checkbox is
+      unticked by default and cannot clear per-user credentials
 
 ---
 
@@ -265,7 +320,17 @@ Remove the application through **Settings → Apps → Installed apps**, or by
 running `uninstall.exe` from the installation directory. For the portable
 build, delete the extracted folder.
 
-**Uninstalling does not remove your data.** Two things survive, by design:
+The uninstaller's confirmation page carries a **Delete application data**
+checkbox. It is **unticked by default**, so uninstalling keeps your scan data
+unless you ask otherwise — and an update, which uninstalls the previous version
+before installing the new one, never removes data regardless of the checkbox.
+
+Ticking it removes `dev.omnispace.app` for **every user profile on the
+machine**, not just the account running the uninstaller. That is deliberate: a
+per-machine uninstall runs elevated, so the invoking profile is usually an
+administrator's rather than the people who actually used the application.
+
+If you leave it unticked, two things survive:
 
 1. `%LOCALAPPDATA%\dev.omnispace.app` in its entirety — including every scan
    database, which may amount to many gigabytes.
@@ -273,7 +338,8 @@ build, delete the extracted folder.
    configured. Note that this is **per user**, so it survives a per-machine
    uninstall.
 
-To remove both:
+To remove them by hand afterwards, or to clear the credential the uninstaller
+cannot reach:
 
 ```powershell
 Remove-Item -Recurse -Force "$env:LOCALAPPDATA\dev.omnispace.app"
@@ -285,4 +351,5 @@ Run these for every user profile that used the application.
 > The uninstall path has been verified at the payload level only. A full
 > install-and-uninstall cycle has not yet run against an elevated build agent,
 > so "uninstalls cleanly" is currently a reasoned expectation rather than a
-> verified result.
+> verified result. The data-removal prompt in particular has never executed on
+> Windows.

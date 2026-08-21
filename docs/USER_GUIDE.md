@@ -23,7 +23,7 @@ A walkthrough of OmniSpace AI, feature by feature. For installation see the
 9. [File operations](#file-operations)
 10. [The AI analyst](#the-ai-analyst)
 11. [Exporting, sharing and importing](#exporting-sharing-and-importing)
-12. [Settings](#settings)
+12. [Settings and updates](#settings-and-updates)
 13. [Keyboard shortcuts](#keyboard-shortcuts)
 
 ---
@@ -437,7 +437,7 @@ Limitations worth knowing before you rely on an export:
 
 ---
 
-## Settings
+## Settings and updates
 
 ![Scan defaults and performance budgets](images/settings.png)
 
@@ -445,8 +445,20 @@ Limitations worth knowing before you rely on an export:
 new scans. **Performance** governs worker budgets and concurrency.
 
 **Backend** reports which engine is live — `Rust core` or `Simulated backend`.
-If it reads `Simulated backend`, the data throughout the application is sample
-data. See the [Release Notes](../RELEASE_NOTES.md).
+An installed application should read `Rust core`; `Simulated backend` means the
+data throughout the application is sample data.
+
+**Updates** checks for a newer version and installs it. The check happens only
+when you press the button — nothing contacts the network on launch, on a timer,
+or in the background. An update is verified against a key built into the
+application before it is run, needs administrator approval to install, and
+closes and reopens the application. Release candidates are not offered as
+updates, and installing an older version over a newer one is refused.
+
+> Finish or cancel a running scan before updating. The update replaces the
+> running process directly, so a scan in progress is recovered as interrupted
+> rather than completing. The Install button is disabled while a scan is
+> active for exactly this reason.
 
 ![AI provider configuration](images/settings-ai.png)
 

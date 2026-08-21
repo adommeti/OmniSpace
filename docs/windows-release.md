@@ -23,8 +23,48 @@ and what they deliberately do not do. Decisions and their reasoning are in
 | `OmniSpace AI_<version>_x64-setup.exe`    | Setup executable (NSIS), installs machine-wide | Yes                       | Yes            |
 | `OmniSpace AI_<version>_x64-portable.zip` | The linked executable plus a README            | No — nothing is installed | Yes            |
 | `SHA256SUMS.txt`                          | SHA-256 of each artifact produced              | —                         | Yes            |
+| `*-setup.nsis.zip` + `.sig`               | The update payload and its minisign signature  | n/a — fetched by the app  | With a key     |
+| `latest.json`                             | The update manifest the app polls              | n/a                       | With a key     |
 
 All are x64. There is no ARM64 build.
+
+### Secrets the release depends on
+
+| Secret                               | Effect when absent                                                                                                                              |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TAURI_SIGNING_PRIVATE_KEY`          | No updater artifacts. `package-release.ps1` refuses unless `-AllowMissingUpdater` is passed. Existing installations will never see the release. |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Only needed if the key was generated with one.                                                                                                  |
+| `WINDOWS_CERT_PFX_BASE64`            | Build is unsigned; the run summary says so. SmartScreen warns on every install.                                                                 |
+| `WINDOWS_CERT_PASSWORD`              | Required alongside the PFX.                                                                                                                     |
+
+The updater private key **cannot be rotated** without stranding every
+installation that already exists: the public half is compiled into every
+shipped copy, and a replacement key will not verify against it. Back it up
+somewhere that outlives the CI configuration.
+
+Generating a new one, for a project that has never published:
+
+```sh
+pnpm tauri signer generate -w omnispace-updater.key
+```
+
+The public half goes in `tauri.conf.json` under `plugins.updater.pubkey`; the
+private half becomes the secret and is never committed.
+
+### Publishing
+
+A tag build drafts a GitHub release with every artifact attached. It is a
+**draft**: its assets are not reachable at `releases/latest/download/...`, so
+no installed copy can see it until a person publishes it. That is the human
+gate ADR-017 decision 6 asked for, minus the manual asset upload.
+
+A tag carrying a semver prerelease (`v1.0.0-rc.1`) is marked as a prerelease,
+and GitHub excludes prereleases from `releases/latest` — so an RC is
+installable but is never offered as an update.
+
+Publishing a release whose `latest.json` is missing or wrong is the failure
+mode to watch for: it does not break the release, it breaks the _next_ one,
+and nobody discovers it until an update silently never arrives.
 
 ### The MSI blocker
 
@@ -148,7 +188,8 @@ everything else keeps working.
   in any artifact. The application looks for it beside its own executable, does
   not find it, and reports elevated operations as unavailable. This is by design
   until the binary is signed — see ADR-015 decision 5 and ADR-017 decision 7.
-- **Automatic updates.** No updater artifacts, no update endpoint.
+- **Automatic update checks.** The application checks only when asked; there is
+  no launch-time or scheduled check.
 - **ARM64.**
 - **A code signature.** See below.
 

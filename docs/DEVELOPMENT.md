@@ -45,10 +45,17 @@ and two implementations exist:
 `isBackendAvailable()` reports a Tauri runtime. The Settings page shows which
 one is live: a `Simulated backend` or `Rust core` badge.
 
-> **This variable is not currently set by the release build.** A packaged
-> installer therefore runs against the mock. See
-> [`RELEASE_NOTES.md`](../RELEASE_NOTES.md) — this is a known release blocker,
-> not intended behaviour.
+The variable comes from `.env.tauri`, which Vite loads for `--mode tauri` and
+for no other mode. `pnpm build:tauri` selects that mode, and
+`tauri.conf.json`'s `beforeBuildCommand` runs it — so any `tauri build`
+produces an application bound to the Rust core, whether it runs here or on the
+build agent.
+
+That chain is asserted by
+`src/lib/backend/__tests__/packaged-build-binding.test.ts`. It exists because
+the chain once had a hole in it and nothing failed: releases shipped bound to
+the simulation, and the only visible symptom was a badge. See
+[`ADR-018`](adr/ADR-018-update-channel-signing-and-what-uninstall-owns.md).
 
 The mock persists only non-secret data (saved locations, scan defaults, worker
 budgets) under `omnispace.mock.*` keys in `localStorage`; it never stores
@@ -188,6 +195,27 @@ There is no benchmark job in CI, and nothing compares two reports (issue #48).
 pnpm tauri build --no-bundle          # binary only, any platform
 pnpm tauri build --bundles nsis       # Windows only
 ```
+
+`bundle.createUpdaterArtifacts` is on, so a bundling build signs the update
+payload and needs the updater's private key:
+
+```powershell
+$env:TAURI_SIGNING_PRIVATE_KEY = Get-Content path\to\omnispace-updater.key -Raw
+pnpm tauri build --bundles nsis
+```
+
+Without it the bundler refuses to produce updater artifacts. To build an
+installer locally without the key — for a smoke test that will never be
+published — turn the artifacts off for that invocation:
+
+```sh
+pnpm tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+Do not commit that override. A release built without updater artifacts is one
+that no installed copy can ever update to, which is why
+`scripts/windows/package-release.ps1` refuses to package it unless
+`-AllowMissingUpdater` says so out loud.
 
 Installer generation is only authoritative from Windows CI. Read
 [`windows-release.md`](windows-release.md) before shipping or describing any of

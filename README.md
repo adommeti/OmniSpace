@@ -15,10 +15,9 @@ read the index but cannot touch a single file.
 ![The scan workspace: directory tree, summary cards, treemap and largest files](docs/images/scan-workspace-overview.png)
 
 > **This is a release candidate.** 1.0.0-rc.1 is feature-complete and has passed
-> a full adversarial security audit, but it has open packaging gaps — including
-> one that means **the packaged build currently presents sample data rather than
-> scanning real disks**. Read the [Release Notes](RELEASE_NOTES.md) before
-> deploying it anywhere that matters.
+> a full adversarial security audit, but packaging gaps remain open and no
+> performance figure in this project has been measured on Windows. Read the
+> [Release Notes](RELEASE_NOTES.md) before deploying it anywhere that matters.
 
 ---
 
@@ -142,6 +141,15 @@ incomplete data.
 
 ---
 
+### Stay current
+
+**Settings → Updates** checks for a newer version and installs it in place.
+The check is manual — nothing contacts the network on launch, on a timer, or in
+the background. Updates are cryptographically signed, and an installation only
+accepts a payload signed by the key compiled into it.
+
+---
+
 ## Installation
 
 Download the setup executable or portable ZIP, verify it against
@@ -182,14 +190,13 @@ Stated plainly here because a storage tool that overstates itself is worse than
 one that does less. The complete list is in the
 [Release Notes](RELEASE_NOTES.md).
 
-- **The packaged build binds to the simulated backend.** Check **Settings →
-  Backend**: if it reads `Simulated backend`, the data on screen is sample data.
 - **In-application elevation does not work.** The privileged helper is not
   bundled, so folders the scanning account cannot read stay unread. Scan with an
   account that already has access.
 - **No MSI**, so no Group Policy software installation or MSI-based SCCM and
   Intune deployment.
-- **Nothing is code signed.**
+- **Signing depends on the build agent holding a certificate.** An unsigned
+  build warns through SmartScreen on every install.
 - **File operations have no undo** and no protected-path guard. The preview and
   the typed confirmation are the safeguards.
 - **Windows performance is unmeasured.** Every published benchmark figure comes
