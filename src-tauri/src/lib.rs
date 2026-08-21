@@ -123,6 +123,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 pub fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Desktop only: the updater plugin does not build for mobile targets,
+        // and this application has no mobile target to build for.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let root = app.path().app_local_data_dir()?;
             let events = Arc::new(TauriScanEvents(app.handle().clone()));

@@ -1,255 +1,206 @@
 # OmniSpace AI
 
-Open-source Windows storage analysis for power users and infrastructure
-administrators. Tauri 2 desktop app: React + TypeScript frontend, Rust core,
-one SQLite database per scan, read-only AI analyst.
+**Windows storage intelligence for infrastructure teams.**
 
-Product and engineering specs: `PRD.md`, `ARCHITECTURE.md`, `UX_SPEC.md`,
-`SECURITY_AND_PRIVACY.md`, `TEST_STRATEGY.md`. Decisions: `docs/adr/`.
+OmniSpace AI scans local volumes and SMB shares, indexes every file into a
+per-scan SQLite database, and answers size, age, ownership and duplication
+questions over the result. It is a desktop application: a Rust core doing the
+enumeration and indexing, a React interface over it, and an AI analyst that can
+read the index but cannot touch a single file.
 
-## Status
+[![Release](https://img.shields.io/badge/release-1.0.0--rc.1-blue)](RELEASE_NOTES.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)](docs/INSTALLATION.md)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Phases 00–08 done: shell and design system, add-location wizard against a
-simulated backend, the Rust data foundation (catalog + per-scan SQLite, batch
-writer, query service, typed query commands), the scan orchestrator (bounded
-producer→writer pipeline, per-scan sessions, global worker budget, throttled
-`scan://*` events, crash recovery, `start_scans`/`cancel_scan` commands), the
-native Windows enumerator (`FindFirstFileExW`-based, long-path/UNC/Unicode
-safe, bounded worker pool, reparse-aware, per-path Win32 errors) and metadata
-enrichment (per-file allocated size, 128-bit file identity and link count via
-`GetFileInformationByHandleEx`; hard-link entry-vs-physical accounting; an
-asynchronous owner-SID pass with cached SID→account resolution for the Admin
-profile), and the query-backed scan workspace (lazy folder tree, breadcrumb
-scope, global logical/allocated toggle, summary cards, virtualized files grid
-with server-side sort/filter/paging, squarified treemap with "Other", extension
-/ age / owner / error views, all restorable from the URL — every request is a
-bounded page or breakdown, proven against a synthetic 2M-row backend in
-`src/features/explorer/__tests__`), and multi-scan governance (a global
-resource manager with separate admission, enumeration, network and owner
-budgets; extra scans queue instead of being refused; every running scan is
-guaranteed a worker so one SMB scan cannot starve a local one; pause/resume
-that really hands the workers and the scan slot back; a disconnect watchdog
-that keeps and labels partial results; lifecycle heartbeats for honest crash
-recovery; and a `get_scan_diagnostics` command behind the active-scan
-dashboard with worker meters, throughput and queue/backpressure metrics).
-Phases 05–06 are implemented and unit-tested on every platform
-against fake adapters, but their Windows integration suite
-(`src-tauri/tests/windows_scanner.rs`) still has to pass on Windows before
-they are called complete; see `docs/windows-filesystem-semantics.md` for the
-NTFS/ReFS/SMB behaviours that need observing there. Duplicates, file
-operations, import/export and AI arrive in later phases. On macOS/Linux the
-app scans deterministic mock trees.
+![The scan workspace: directory tree, summary cards, treemap and largest files](docs/images/scan-workspace-overview.png)
 
-## Prerequisites
+> **This is a release candidate.** 1.0.0-rc.1 is feature-complete and has passed
+> a full adversarial security audit, but it has open packaging gaps — including
+> one that means **the packaged build currently presents sample data rather than
+> scanning real disks**. Read the [Release Notes](RELEASE_NOTES.md) before
+> deploying it anywhere that matters.
 
-- Node.js ≥ 22 and pnpm 9 (`corepack enable`)
-- Rust via rustup — not a Homebrew or distro `cargo`, which cannot read
-  `/rust-toolchain.toml`. The exact pinned version is in that file; rustup
-  installs it automatically.
-- Tauri 2 platform prerequisites: https://tauri.app/start/prerequisites/
-  - Windows: Microsoft C++ Build Tools + WebView2 (preinstalled on Win 10/11).
-    `.github/runner-setup/windows.ps1` installs the whole set unattended, and
-    `docs/windows-release.md` covers building installers.
-  - macOS: Xcode command line tools
-  - Linux: `libwebkit2gtk-4.1-dev` and friends (see CI workflow)
+---
 
-## Local development
+## Why it exists
 
-```sh
-pnpm install
-pnpm tauri dev          # desktop app with hot reload
-pnpm dev                # frontend only in a browser (backend shows "not connected")
-```
+Disk-usage tools tend to answer one question — what is big — and stop. On a
+file server the questions that actually drive a cleanup are harder: what is
+big _and_ stale, who owns it, how much of it is duplicated, and what can be
+removed without breaking someone's Monday.
 
-`pnpm dev` runs against the in-process mock backend (deterministic seeded scans
-and a bounded synthetic query engine). To exercise the workspace against a real
-multi-million-row per-scan database on macOS/Linux, run the desktop app with
-the mock scanner told to generate ~2M rows, start a scan, then open it:
+OmniSpace AI is built around three commitments:
 
-```sh
-OMNISPACE_MOCK_FILES=1920000 VITE_OMNISPACE_BACKEND=tauri pnpm tauri dev
-```
+**It does not guess.** Where the filesystem declines to report allocated size,
+the interface says `Unavailable` or gives a `≥` lower bound rather than
+substituting logical size. Hard links are disclosed and counted, not silently
+deduplicated. Directories that could not be read appear as errors, never as
+empty folders. A number you can read off the screen is a number the filesystem
+actually reported.
 
-The Rust benchmark that replays the workspace's exact request set against the
-2M-row fixture (and prints per-request timings) is
-`cargo test --release --test query_service two_million -- --ignored --nocapture`.
-See [Benchmarks](#benchmarks) below and `docs/BENCHMARKS.md` for measured
-results and what they do not cover.
+**Destructive work is rehearsed before it runs.** Every file operation is
+previewed against the live filesystem, journalled before it starts, and
+re-validated per item on file identity immediately before anything is touched.
+Recoverability is stated up front. Recycling refuses rather than quietly
+downgrading to a permanent delete on a volume with no Recycle Bin.
 
-## Checks
+**The AI cannot change anything.** Not by policy or prompt instruction, but
+because the analyst holds three read-only interfaces and eleven query tools.
+There is no mutation tool for it to call, and one cannot be written without
+changing the type signature first.
 
-```sh
-pnpm lint
-pnpm typecheck
-pnpm test               # vitest (jsdom, Testing Library)
-pnpm format:check
-pnpm build              # frontend production build
+---
 
-pnpm rust:toolchain     # verify local rustc matches rust-toolchain.toml
-pnpm rust:fmt           # cargo fmt --check
-pnpm rust:clippy        # cargo clippy -D warnings
-pnpm rust:test          # cargo test
+## What it does
 
-pnpm check              # all of the above
-```
+### Scan local volumes and network shares
 
-`pnpm check` now refuses to run any cargo command until `pnpm rust:toolchain`
-confirms the active `rustc` matches the pin in `/rust-toolchain.toml`. A
-non-rustup `cargo` ignores that pin silently and keeps compiling with
-whatever version it shipped with, so its clippy output is not evidence about
-what CI's pinned clippy will say; this is what let a locally-clean run pass
-here and then fail CI (issue #5). Even a fully green `pnpm check` says
-nothing about `#[cfg(windows)]` code — no job it runs compiles a single line
-of it. The Windows CI job is the only thing that does. See CONTRIBUTING.md
-and `docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
+![The add-location wizard](docs/images/add-location-wizard.png)
 
-## Windows installers and releases
+Point it at a drive letter, a folder or a UNC path. Scans run concurrently
+under a global worker budget, so a slow SMB scan cannot starve a local one.
+Long paths, Unicode names and reparse points are handled natively. Scans can be
+paused during enumeration and genuinely hand their workers back.
 
-`pnpm tauri build --bundles msi,nsis` on Windows produces an MSI and an NSIS
-setup executable; `scripts/windows/package-release.ps1` collects those, adds a
-portable zip and writes `SHA256SUMS.txt`. The **Windows Release** workflow
-(`.github/workflows/windows-release.yml`) does all of it from a clean checkout
-on a `v*` tag or a manual dispatch.
+Four profiles — Quick, Standard, Admin and Custom — trade collection depth
+against time. Owner SIDs are collected by the Admin profile.
 
-Read [`docs/windows-release.md`](docs/windows-release.md) before shipping or
-describing any of it. Two things there are easy to get wrong: the artifacts
-require the WebView2 runtime and do not all carry it, so the portable zip is
-portable but **not** zero-dependency; and long paths work for scanning
-unconditionally while file operations additionally need the machine's
-`LongPathsEnabled` setting, which Windows ships off.
+### Explore the result
 
-## Benchmarks
+![The files grid with server-side sorting and filtering](docs/images/scan-workspace-files.png)
 
-Measured results, the machine they came from, and — importantly — what they do
-**not** cover are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md). Read that
-before quoting a number: the benchmarks run on macOS against an in-process
-synthetic generator, so no figure here describes NTFS, Win32 enumeration or SMB.
+A virtualized grid over the whole index, with server-side sort, filter and
+paging — a two-million-row scan browses at the same speed as a small one.
+Filter by name, extension, size band, age band, type or error state. Every view
+is addressable by URL, so a finding can be sent to a colleague as a link.
 
-All three benchmarks share one fixture definition — seed, batch size and cache
-path live in `src-tauri/src/fixtures/bench.rs`, so they describe the _same_
-2,000,001-row database rather than three different ones.
+### See where the space went
 
-Main benchmark: write throughput, per-query p50/p95, RSS, owner-enrichment
-throughput, hashing throughput and `EXPLAIN QUERY PLAN` for every statement
-shape. The database is built once into `src-tauri/target/fixtures/` (~600 MiB,
-git-ignored) and reused; pass a file count to shrink it.
+![Squarified treemap coloured by folder](docs/images/treemap.png)
 
-```sh
-cd src-tauri && cargo run --release --example query_bench            # 2M rows
-cd src-tauri && cargo run --release --example query_bench -- 100000  # ~104k rows
-```
+A squarified treemap of the current scope, colourable by folder or extension,
+with smaller entries grouped into a single "Other" tile rather than rendered as
+unreadable slivers. Click a folder to drill in.
 
-Always `--release`. A debug build reorders which queries are slowest, so its
-numbers are not merely scaled-down — the benchmark prints a loud warning.
+### Break it down by extension, age and owner
 
-Environment variables (all optional):
+![Breakdown by file age with stale-data thresholds](docs/images/breakdown-age.png)
 
-| Variable                  | Default                     | Effect                                             |
-| ------------------------- | --------------------------- | -------------------------------------------------- |
-| `OMNISPACE_BENCH_DIR`     | `src-tauri/target/fixtures` | Where the ~600 MiB fixture lives                   |
-| `OMNISPACE_BENCH_SAMPLES` | `20`                        | Measured runs per query, after one excluded warmup |
-| `OMNISPACE_BENCH_JSON`    | unset                       | Write a machine-readable report to this path       |
+Where the space is by file type, how much of it has not been touched in a
+configurable number of days, and who owns it. Every breakdown clicks through to
+a filtered file list, so an aggregate is always one step from the files behind
+it.
 
-The JSON report carries the environment block plus p50/p95/min/max/n per
-measurement, so a benchmark job can diff two runs instead of a human reading
-stdout. Percentiles use the nearest-rank method; at the default 20 samples a
-p95 is the second-slowest run, not a converged tail estimate.
+### Find duplicates
 
-The workspace's exact request set against the same fixture, and streaming 2M
-records through the bounded pipeline with no SQLite at all:
+![Confirmed duplicate groups ordered by recoverable bytes](docs/images/duplicates-results.png)
 
-```sh
-cd src-tauri && cargo test --release --test query_service two_million -- --ignored --nocapture
-cd src-tauri && cargo test --release --test scan_pipeline -- --ignored --nocapture
-```
+A staged pipeline — size candidates, optional head/tail fingerprint, full
+SHA-256, optional byte-for-byte verification. Every read revalidates size and
+modification time before and after; a file that drifts becomes a reported
+failure, never a match.
 
-Neither asserts a wall-clock time — absolute speed assertions are brittle across
-machines. The pipeline test asserts the _memory_ bound (peak queue depth) and
-prints its throughput for a human to read.
+Groups are ordered by recoverable bytes, counting distinct physical files, so
+hard links are not presented as reclaimable space. Nothing is preselected and
+no copy is nominated as the one to keep — duplicate detection reports, and the
+decision stays with you.
 
-Index decisions are recorded in `docs/adr/ADR-003`.
+### Act on what you find
 
-Scan resource bounds (batch size, queue depth, worker budget, progress event
-interval) live in `ScanResourceConfig` (`src-tauri/src/scan/config.rs`) and can
-be overridden through the catalog setting `scan.resources`; see `ADR-004`.
-The enumerator's own bounds (chunk size, worker↔scan-thread channel depth,
-worker ceiling, depth limit) are `EnumeratorConfig` in
-`src-tauri/src/scan/windows/enumerate.rs`; see `ADR-005`. Owner enrichment
-runs after enumeration with the scan's own worker permits
-(`OwnerEnrichmentConfig`, `src-tauri/src/enrichment/engine.rs`); see `ADR-006`.
+![Operation preview showing counts, recoverability and warnings](docs/images/operation-preview.png)
 
-Windows-only scanner integration tests (sandbox trees under `%TEMP%`; the
-permission test uses `icacls`, the junction test `mklink /J`, the sparse and
-compressed fixtures `fsutil sparse` / `compact /C`, symlinks need developer
-mode or `SeCreateSymbolicLinkPrivilege` (skipped otherwise), and the UNC test
-reads `OMNISPACE_TEST_UNC_ROOT` or tries `\\localhost\<drive>$`):
+Copy, move, rename, archive to ZIP, recycle, quarantine or permanently delete.
+The preview resolves items from the index without opening or modifying
+anything, and reports counts, bytes, collisions, missing items and how
+recoverable the result will be. Permanent deletion requires typing the word.
 
-```powershell
-cd src-tauri; cargo test --test windows_scanner
-```
+Quarantine moves files to a dated folder, preferring the same share so an SMB
+quarantine is a server-side rename rather than a copy across the wire.
 
-This suite only runs on the Windows CI job or a Windows machine; no macOS or
-Linux job in this repository compiles it.
+### Ask questions in plain language
 
-Build the desktop binary without an installer: `pnpm tauri build --no-bundle`.
-Installer (MSI/NSIS) generation is only authoritative from Windows CI.
+![The AI analyst answering a question grounded in scan data](docs/images/ai-analyst.png)
 
-## UI development notes
+An optional analyst that queries the scan index through eleven read-only tools
+and cites what it used, with each tool call producing a chip that deep-links
+into the matching view. It is grounded: every figure must come from a tool
+result, partial and imported scans must be declared as such, and truncated
+results report their dropped count so a cut-off list is never presented as
+complete.
 
-- Routes are hash-based (`#/home`, `#/scans`, …). In dev builds a **Design system**
-  route (`#/design`) catalogues shared components and every mock scan state; it
-  stands in for Storybook, which the repo does not use.
-- Shortcuts: `Ctrl/Cmd+B` toggles the navigation rail, `Ctrl/Cmd+J` toggles the AI panel.
-- Breakpoints (UX_SPEC §3): rail is icon-only below 1280px; the AI panel docks
-  inline at ≥1600px and is a slide-over below. Test layouts at 1024×768 first.
-- Scan detail lives at `#/scans/<scanId>` and can be opened while a scan runs.
+**File contents never leave the machine — nothing is ever opened or read.**
+Filenames, paths, sizes, dates and owner names are sent to the configured
+provider when the analyst is enabled. The application discloses this before
+first use, and the endpoint can be pointed at a self-hosted gateway.
 
-## Backend selection (mock vs Rust)
+### Share and archive results
 
-Features talk to one typed interface, `OmniSpaceBackend` (`src/lib/backend`).
-Two implementations exist:
+Export a scan as a self-contained `.omniscan` package that another machine can
+import as a read-only snapshot, or produce CSV and XLSX reports with a
+disclosure preamble recording the scan root, the filters in effect and any
+incomplete data.
 
-- `createTauriBackend()` maps every method onto a Tauri command / event
-  (`src/lib/tauri/commands/*`). The Rust handlers land with the Windows scanner.
-- `createMockBackend()` simulates volumes, path probing, saved locations,
-  settings and concurrent scans in-process. It is the default everywhere until
-  the Rust commands exist, so `pnpm dev`, `pnpm tauri dev` and tests all show
-  the same behaviour on macOS/Linux/Windows.
+---
 
-Set `VITE_OMNISPACE_BACKEND=tauri` to opt into the real IPC early. The mock
-persists only non-secret data (saved locations, scan defaults, worker budgets)
-under `omnispace.mock.*` keys in `localStorage`; it never stores credentials.
-Mock rules worth knowing: `\\nas-old\…`/`\\offline*` are unreachable,
-`\\fs02…\home$` and any share containing `denied` are access-denied,
-`Y:` is a disconnected mapped drive and `F:` has no media.
+## Installation
 
-## Repository layout
+Download the setup executable or portable ZIP, verify it against
+`SHA256SUMS.txt`, and run it. Windows 10 1607 or later, x64, with the WebView2
+runtime.
 
-```
-src/                 React frontend
-  app/               shell, providers, routing
-  components/ui/     shadcn/ui-compatible primitives
-  features/*/        feature-owned components, hooks, query keys, tests
-  lib/tauri/         the ONLY place that talks to the Tauri runtime (DTOs, commands, events)
-  lib/backend/       OmniSpaceBackend interface + Tauri and mock implementations
-  lib/validation/    pure validators (Windows path syntax, exclusions)
-src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
-  src/db/            catalog.db + per-scan SQLite: migrations, ScanWriter, codec
-  src/query/         QueryService trait + SQLite implementation (sole read path)
-  src/scan/          ScanManager/sessions, bounded pipeline, worker budget, recovery, mock scanner
-  src/scan/windows/  Windows enumerator: path adapter, walker, reparse policy; win32.rs/win32_owner.rs hold all unsafe/FFI code
-  src/enrichment/    owner-SID enrichment engine (bounded workers, cached SID→account), mock providers
-  src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
-  src/commands/      thin Tauri commands (app info, scans, query)
-  examples/          query_bench (2M-row fixture + timings + query plans)
-  tests/             database, scan pipeline and owner-enrichment integration tests; windows_scanner.rs (Windows only)
-  windows/           the application manifest embedded into the Windows binary (long paths, Common Controls, asInvoker)
-docs/adr/            architecture decision records
-scripts/windows/     release packaging, checksums and install/uninstall smoke tests (PowerShell)
-.github/workflows/   ci.yml (4 jobs, self-hosted) + windows-release.yml (tag/dispatch: MSI, NSIS, portable, checksums)
-.github/runner-setup/ one-time provisioning for the self-hosted Linux, macOS and Windows runners
-```
+**Artifacts in this release are unsigned**, so installation begins with a
+SmartScreen warning and a UAC prompt reading "Unknown publisher". The checksum
+file is the only provenance available.
 
-Frontend code must call the backend through typed wrappers in `src/lib/tauri`
-(enforced by ESLint). Tauri commands are thin; business logic lives in Rust
-service modules.
+Full requirements, silent installation, Group Policy considerations, air-gapped
+deployment, capacity planning and removal are in the
+**[Installation Guide](docs/INSTALLATION.md)**.
+
+---
+
+## Documentation
+
+|                                                   |                                                                |
+| ------------------------------------------------- | -------------------------------------------------------------- |
+| **[Installation Guide](docs/INSTALLATION.md)**    | Requirements, deployment, enterprise considerations, uninstall |
+| **[User Guide](docs/USER_GUIDE.md)**              | Walkthrough of every feature                                   |
+| **[Troubleshooting](docs/TROUBLESHOOTING.md)**    | Symptoms, causes and workarounds                               |
+| **[Release Notes](RELEASE_NOTES.md)**             | What ships, what does not, and every known limitation          |
+| **[Security & Privacy](SECURITY_AND_PRIVACY.md)** | Data handling and the AI boundary                              |
+| **[Accessibility](docs/ACCESSIBILITY.md)**        | What was verified, and what was not                            |
+| **[V1 Release Audit](V1_RELEASE_AUDIT.md)**       | The adversarial pre-release review, in full                    |
+
+For contributors: **[Development Guide](docs/DEVELOPMENT.md)**,
+[Contributing](CONTRIBUTING.md), [Architecture](ARCHITECTURE.md), and the
+[decision records](docs/adr/).
+
+---
+
+## What this release does not do
+
+Stated plainly here because a storage tool that overstates itself is worse than
+one that does less. The complete list is in the
+[Release Notes](RELEASE_NOTES.md).
+
+- **The packaged build binds to the simulated backend.** Check **Settings →
+  Backend**: if it reads `Simulated backend`, the data on screen is sample data.
+- **In-application elevation does not work.** The privileged helper is not
+  bundled, so folders the scanning account cannot read stay unread. Scan with an
+  account that already has access.
+- **No MSI**, so no Group Policy software installation or MSI-based SCCM and
+  Intune deployment.
+- **Nothing is code signed.**
+- **File operations have no undo** and no protected-path guard. The preview and
+  the typed confirmation are the safeguards.
+- **Windows performance is unmeasured.** Every published benchmark figure comes
+  from a synthetic fixture on macOS. No number in this project describes NTFS,
+  Win32 enumeration or SMB.
+- **One Windows environment has been tested.** There is no differential coverage
+  of Windows 10 versus 11 versus Server, of a domain-joined host, or of a real
+  SMB share.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).

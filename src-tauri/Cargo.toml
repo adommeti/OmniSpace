@@ -10,7 +10,7 @@ resolver = "2"
 
 [package]
 name = "omnispace"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 description = "OmniSpace AI — Windows storage analysis for power users and infrastructure administrators"
 authors = ["OmniSpace contributors"]
 license = "MIT"
@@ -96,3 +96,6 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_NetworkMana
 [target.'cfg(target_os = "macos")'.dependencies]
 # Keychain backing for `keyring-core` on developer machines (ADR-013).
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = "2.10.1"

@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "OmniSpace AI",
-  "version": "0.1.0",
+  "version": "1.0.0-rc.1",
   "identifier": "dev.omnispace.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build:tauri",
     "frontendDist": "../dist"
   },
   "app": {
@@ -47,7 +47,21 @@
       "nsis": {
         "installMode": "perMachine",
         "compression": "lzma",
-        "languages": ["English"]
+        "languages": ["English"],
+        "installerHooks": "windows/installer-hooks.nsh"
+      },
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com",
+      "allowDowngrades": false
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJFRDVBQTAxQ0U4MjRGRjMKUldUelQ0TE9BYXJWdnB3Q2RyYk5sRmRtVWF3V2N6eEYvSTg1ajk3aWNWU2t6anJONDVDTURHeUEK",
+      "endpoints": ["https://github.com/adommeti/OmniSpace/releases/latest/download/latest.json"],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

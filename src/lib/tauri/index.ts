@@ -179,6 +179,12 @@ export {
   UNSIGNED_PUBLISHER_WARNING,
   isActiveElevationTask,
 } from "./dto/elevation";
+export {
+  checkForUpdate,
+  installUpdate,
+  type AvailableUpdate,
+  type UpdateProgress,
+} from "./updates";
 export { getAppInfo } from "./commands/app";
 export * as aiCommands from "./commands/ai";
 export * as diagnosticsCommands from "./commands/diagnostics";

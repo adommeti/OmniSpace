@@ -18,11 +18,14 @@
   xmlns:asmv3="urn:schemas-microsoft-com:asm.v3"
   manifestVersion="1.0"
 >
-  <!-- Must be first. `version` tracks the crate version; a test asserts it. -->
+  <!-- Must be first. `version` tracks the crate version's numeric core; a test
+       asserts it. A Windows assembly version is four numeric parts, so a
+       prerelease tag such as `-rc.1` is deliberately not represented here:
+       1.0.0-rc.1 and 1.0.0 both identify as 1.0.0.0. -->
   <assemblyIdentity
     type="win32"
     name="dev.omnispace.app"
-    version="0.1.0.0"
+    version="1.0.0.0"
     processorArchitecture="*"
   />
 
