@@ -210,13 +210,14 @@ pub fn import_package(
     }
 
     // 7. Validate the database: header magic first (fails fast on a
-    // non-database file), then full schema validation on the staged copy.
+    // non-database file), then structural integrity, then full schema
+    // validation on the staged copy.
     let scan_db_staged = staging_dir.join("scan.db");
     check_sqlite_header(&scan_db_staged)?;
-    let staged_meta = ScanDb::open_read_only(&scan_db_staged)
-        .map_err(to_import_error)?
-        .metadata()
-        .map_err(to_import_error)?;
+    let staged = ScanDb::open_read_only(&scan_db_staged).map_err(to_import_error)?;
+    check_structural_integrity(staged.connection(), &scan_db_staged)?;
+    let staged_meta = staged.metadata().map_err(to_import_error)?;
+    drop(staged);
 
     // 8. Mint a NEW local id. `manifest.scanId` is provenance only.
     let new_scan_id = mint_scan_id(dirs)?;
@@ -408,6 +409,44 @@ fn check_sqlite_header(path: &Path) -> AppResult<()> {
 
 /// Recategorise a `ScanDb::open_read_only` failure as an import refusal
 /// (ADR-012 decision 5) while keeping its code, message, details and path.
+/// Reject a staged database whose page structure is damaged, before anything
+/// installs it or queries it.
+///
+/// Header magic proves the first sixteen bytes; it proves nothing about the
+/// b-trees behind them. A package assembled by hand -- or one that a bad
+/// transfer truncated -- can carry a well-formed header over pages that point
+/// at each other in a loop or off the end of the file, and SQLite discovers
+/// that lazily, mid-query, long after the import reported success. The user
+/// then has a scan in their list that errors every time they open it and no
+/// obvious way to connect it back to the file they imported.
+///
+/// `quick_check` is the bounded form: it verifies page structure and index
+/// consistency without the full `integrity_check` row scan, so the cost stays
+/// proportional to a check rather than to a second import. The first row it
+/// returns is `ok` for a sound database and a description of the damage
+/// otherwise.
+fn check_structural_integrity(conn: &rusqlite::Connection, path: &Path) -> AppResult<()> {
+    let verdict: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| {
+            AppError::validation(
+                "IMPORT_DB_UNREADABLE",
+                "The scan database in this package could not be checked",
+            )
+            .with_details(e.to_string())
+            .with_path(path.to_string_lossy().into_owned())
+        })?;
+    if verdict != "ok" {
+        return Err(AppError::validation(
+            "IMPORT_DB_CORRUPT",
+            "The scan database in this package is damaged and was not imported",
+        )
+        .with_details(verdict)
+        .with_path(path.to_string_lossy().into_owned()));
+    }
+    Ok(())
+}
+
 fn to_import_error(err: AppError) -> AppError {
     AppError {
         category: ErrorCategory::Import,

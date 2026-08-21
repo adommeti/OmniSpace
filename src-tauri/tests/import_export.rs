@@ -939,3 +939,101 @@ fn a_failed_import_leaves_nothing_installed_or_staged() {
     }
     assert!(catalog.list_recent_imports(10).unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Structural integrity of the packaged database (Phase 18 audit, finding F-3)
+// ---------------------------------------------------------------------------
+
+/// A database whose header and schema are intact but whose page structure is
+/// not: the bytes of a data page are overwritten, leaving page 1 (the schema)
+/// untouched so the file still opens, still reports the current
+/// `user_version`, and still passes `check_core_tables`.
+///
+/// That combination is the point. Header magic and schema validation both pass
+/// on this file; only a structural check rejects it.
+fn corrupt_page_scan_db(scratch: &Path) -> Vec<u8> {
+    // A database large enough that its `nodes` pages are nowhere near the
+    // schema. With the one-directory fixture the file is only a few pages
+    // long, every one of them is read while validating the schema, and the
+    // damage surfaces as the generic "database disk image is malformed"
+    // before any structural check runs -- which is a rejection, but not one
+    // that tells the user their package is the problem.
+    let path = scratch.join("large.db");
+    let db = ScanDb::create(
+        &path,
+        &NewScan {
+            scan_id: ScanId::new("large"),
+            root_display_path: "D:\\Data".into(),
+            root_internal_path: "\\\\?\\D:\\Data".into(),
+            target_kind: TargetKind::LocalFolder,
+            profile: ScanProfile::Standard,
+            started_at: 1,
+            filesystem_type: None,
+            volume_identity: None,
+        },
+    )
+    .expect("create large scan db");
+    let mut writer = ScanWriter::new(db).expect("writer");
+    writer
+        .write_records(&[dir_record(1, None, 0, "Data", "D:\\Data")])
+        .expect("write root");
+    let records: Vec<FileRecord> = (2..4_000i64)
+        .map(|id| {
+            file_record(
+                id,
+                1,
+                1,
+                &format!("file-{id}.bin"),
+                &format!("D:\\Data\\file-{id}.bin"),
+                1_024,
+            )
+        })
+        .collect();
+    writer.write_records(&records).expect("write records");
+    writer.finalize(ScanState::Completed, 2).expect("finalize");
+    let mut bytes = fs::read(&path).expect("read large scan db");
+    let page_size = u32::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let page_size = if page_size == 1 { 65_536 } else { page_size } as usize;
+    assert!(
+        bytes.len() > page_size * 2,
+        "fixture database is too small to corrupt a non-schema page"
+    );
+    // One page in the middle of the node data. Narrow enough that the schema
+    // layer above it still reads cleanly, so the file opens, reports the
+    // current `user_version` and passes `check_core_tables`.
+    let victim = (bytes.len() / page_size / 2) * page_size;
+    for byte in bytes.iter_mut().skip(victim).take(page_size) {
+        *byte = 0x5A;
+    }
+    bytes
+}
+
+#[test]
+fn a_package_whose_database_is_structurally_damaged_is_rejected_before_installation() {
+    let (tmp, dirs, catalog) = setup();
+    let scan_db = corrupt_page_scan_db(tmp.path());
+    let manifest = manifest_json("s", "D:\\Data", "completed", 1);
+    let path = tmp.path().join("corrupt.omniscan");
+    write_zip(
+        &path,
+        &[
+            ("manifest.json", &manifest),
+            ("scan.db", &scan_db),
+            ("checksums.json", &correct_checksums(&manifest, &scan_db)),
+        ],
+    );
+
+    let cancel = CancellationToken::new();
+    let err = import_package(&dirs, &catalog, &path, &cancel, &mut |_, _| {}).unwrap_err();
+    assert_eq!(
+        err.code, "IMPORT_DB_CORRUPT",
+        "expected a structural rejection, got {err:?}"
+    );
+
+    // Nothing was installed and nothing was registered: a rejected package
+    // must not leave a scan the user can open.
+    assert!(
+        catalog.list_scans().expect("list scans").is_empty(),
+        "a rejected package registered a scan anyway"
+    );
+}
