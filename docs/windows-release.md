@@ -7,16 +7,66 @@ and what they deliberately do not do. Decisions and their reasoning are in
 
 ## What a release contains
 
-`.github/workflows/windows-release.yml` produces four files:
+> **Read this before the table.** The MSI row below describes what the
+> workflow is designed to produce, not what it currently produces. The build
+> runner's service account cannot reach the Windows Installer service that
+> WiX's validation suite requires, so MSI generation fails and the step is
+> marked `continue-on-error` (issue #46). **Releases today carry the NSIS
+> installer, the portable zip and the checksum file — there is no MSI.** The
+> full explanation is under [The MSI blocker](#the-msi-blocker) below.
 
-| File                                      | What it is                                     | Needs admin to install    |
-| ----------------------------------------- | ---------------------------------------------- | ------------------------- |
-| `OmniSpace AI_<version>_x64_en-US.msi`    | Microsoft Installer package (WiX)              | Yes                       |
-| `OmniSpace AI_<version>_x64-setup.exe`    | Setup executable (NSIS), installs machine-wide | Yes                       |
-| `OmniSpace AI_<version>_x64-portable.zip` | The linked executable plus a README            | No — nothing is installed |
-| `SHA256SUMS.txt`                          | SHA-256 of each of the above                   | —                         |
+`.github/workflows/windows-release.yml` is designed to produce four files:
 
-All three are x64. There is no ARM64 build.
+| File                                      | What it is                                     | Needs admin to install    | Produced today |
+| ----------------------------------------- | ---------------------------------------------- | ------------------------- | -------------- |
+| `OmniSpace AI_<version>_x64_en-US.msi`    | Microsoft Installer package (WiX)              | Yes                       | **No** (#46)   |
+| `OmniSpace AI_<version>_x64-setup.exe`    | Setup executable (NSIS), installs machine-wide | Yes                       | Yes            |
+| `OmniSpace AI_<version>_x64-portable.zip` | The linked executable plus a README            | No — nothing is installed | Yes            |
+| `SHA256SUMS.txt`                          | SHA-256 of each artifact produced              | —                         | Yes            |
+| `*-setup.nsis.zip` + `.sig`               | The update payload and its minisign signature  | n/a — fetched by the app  | With a key     |
+| `latest.json`                             | The update manifest the app polls              | n/a                       | With a key     |
+
+All are x64. There is no ARM64 build.
+
+### Secrets the release depends on
+
+| Secret                               | Effect when absent                                                                                                                              |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TAURI_SIGNING_PRIVATE_KEY`          | No updater artifacts. `package-release.ps1` refuses unless `-AllowMissingUpdater` is passed. Existing installations will never see the release. |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Only needed if the key was generated with one.                                                                                                  |
+| `WINDOWS_CERT_PFX_BASE64`            | Build is unsigned; the run summary says so. SmartScreen warns on every install.                                                                 |
+| `WINDOWS_CERT_PASSWORD`              | Required alongside the PFX.                                                                                                                     |
+
+The updater private key **cannot be rotated** without stranding every
+installation that already exists: the public half is compiled into every
+shipped copy, and a replacement key will not verify against it. Back it up
+somewhere that outlives the CI configuration.
+
+Generating a new one, for a project that has never published:
+
+```sh
+pnpm tauri signer generate -w omnispace-updater.key
+```
+
+The public half goes in `tauri.conf.json` under `plugins.updater.pubkey`; the
+private half becomes the secret and is never committed.
+
+### Publishing
+
+A tag build drafts a GitHub release with every artifact attached. It is a
+**draft**: its assets are not reachable at `releases/latest/download/...`, so
+no installed copy can see it until a person publishes it. That is the human
+gate ADR-017 decision 6 asked for, minus the manual asset upload.
+
+A tag carrying a semver prerelease (`v1.0.0-rc.1`) is marked as a prerelease,
+and GitHub excludes prereleases from `releases/latest` — so an RC is
+installable but is never offered as an update.
+
+Publishing a release whose `latest.json` is missing or wrong is the failure
+mode to watch for: it does not break the release, it breaks the _next_ one,
+and nobody discovers it until an update silently never arrives.
+
+### The MSI blocker
 
 The `.msi` can only be produced on Windows: WiX runs nowhere else. The NSIS
 installer is cross-compilable in principle, but this project does not do that —
@@ -73,9 +123,9 @@ Both install per-machine into `C:\Program Files`, and both require
 administrator rights. Silent install:
 
 ```powershell
-msiexec /i "OmniSpace AI_0.1.0_x64_en-US.msi" /qn /norestart
+msiexec /i "OmniSpace AI_<version>_x64_en-US.msi" /qn /norestart
 # or
-Start-Process ".\OmniSpace AI_0.1.0_x64-setup.exe" -ArgumentList "/S" -Wait
+Start-Process ".\OmniSpace AI_<version>_x64-setup.exe" -ArgumentList "/S" -Wait
 ```
 
 Uninstall through Settings → Apps, or `msiexec /x` with the same package, or the
@@ -138,7 +188,8 @@ everything else keeps working.
   in any artifact. The application looks for it beside its own executable, does
   not find it, and reports elevated operations as unavailable. This is by design
   until the binary is signed — see ADR-015 decision 5 and ADR-017 decision 7.
-- **Automatic updates.** No updater artifacts, no update endpoint.
+- **Automatic update checks.** The application checks only when asked; there is
+  no launch-time or scheduled check.
 - **ARM64.**
 - **A code signature.** See below.
 
@@ -253,7 +304,7 @@ default CI run is the first tier only.
 ### Checking a downloaded file by hand
 
 ```powershell
-Get-FileHash .\"OmniSpace AI_0.1.0_x64_en-US.msi" -Algorithm SHA256
+Get-FileHash .\"OmniSpace AI_<version>_x64_en-US.msi" -Algorithm SHA256
 ```
 
 Compare against the matching line in `SHA256SUMS.txt`. On Linux or macOS the
@@ -269,7 +320,7 @@ The workflow deliberately does not create a GitHub release. Download the run
 artifact, then, when you have looked at what is in it:
 
 ```sh
-gh release create v0.1.0 --draft --title "OmniSpace AI 0.1.0" \
+gh release create "v$VERSION" --draft --title "OmniSpace AI $VERSION" \
   dist-windows/*.msi dist-windows/*-setup.exe \
   dist-windows/*-portable.zip dist-windows/SHA256SUMS.txt
 ```
@@ -287,8 +338,8 @@ gh release create v0.1.0 --draft --title "OmniSpace AI 0.1.0" \
   workflow passes `-AllowMissingMsi` and releases carry only the NSIS installer
   and the portable zip. Both scripts say so loudly in their output; nothing is
   dropped quietly.
-- The repository has no `LICENSE` file, although `Cargo.toml` and the installer
-  metadata both say MIT.
+- The repository carries an MIT `LICENSE` file matching the declaration in
+  `Cargo.toml`, `package.json` and the installer's copyright metadata.
 - WiX and NSIS packaging is only exercised on a tag or a manual dispatch, so a
   packaging regression can sit undetected between releases. Compilation of the
   manifest into the binary is exercised on every pull request.

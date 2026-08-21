@@ -121,8 +121,12 @@ A fifth workflow, `.github/workflows/windows-release.yml`, does not run on
 pull requests. It is triggered by a `v*` tag or a manual dispatch, re-runs the
 whole gate above from a clean Windows checkout — including the frontend
 quality gate, which runs nowhere else against a Windows checkout — and then
-produces the MSI, the NSIS setup executable, a portable zip and a checksum
-file. Packaging is kept out of the pull-request path because WiX and NSIS add
+produces the NSIS setup executable, a portable zip and a checksum file. It is
+_meant_ to produce an MSI as well; it currently cannot, because the build
+runner's service account cannot reach the Windows Installer service that WiX
+validation requires (issue #46). Until that is fixed the MSI step is
+`continue-on-error` and releases ship without one.
+Packaging is kept out of the pull-request path because WiX and NSIS add
 tens of minutes to the slowest job in the matrix. `docs/windows-release.md`
 covers what it produces and how to build the same thing by hand.
 

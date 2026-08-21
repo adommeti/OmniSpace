@@ -10,6 +10,7 @@ import { getAppInfo, isBackendAvailable, toAppError } from "@/lib/tauri";
 import { AiProviderCard } from "./components/AiProviderCard";
 import { PerformanceCard } from "./components/PerformanceCard";
 import { ScanDefaultsCard } from "./components/ScanDefaultsCard";
+import { UpdatesCard } from "./components/UpdatesCard";
 
 const appInfoQueryKey = ["app", "info"] as const;
 
@@ -79,6 +80,7 @@ export function SettingsPage() {
           )}
         </CardContent>
       </Card>
+      <UpdatesCard />
       <AiProviderCard />
     </div>
   );

@@ -136,10 +136,22 @@ fn the_first_subelement_of_assembly_is_the_assembly_identity() {
 #[test]
 fn the_assembly_identity_tracks_the_crate_version() {
     // The manifest version is a four-part Windows version; the crate version is
-    // three-part. They drift silently otherwise, and a shipped binary that
-    // identifies itself as a different version than it is is a support problem
-    // nobody can diagnose from the outside.
-    let expected = format!(r#"version="{}.0""#, env!("CARGO_PKG_VERSION"));
+    // three-part, optionally with a prerelease or build suffix. They drift
+    // silently otherwise, and a shipped binary that identifies itself as a
+    // different version than it is is a support problem nobody can diagnose
+    // from the outside.
+    //
+    // Only the numeric core is comparable. A Windows assembly version is four
+    // numeric parts, so `1.0.0-rc.1` cannot be represented and identifies as
+    // `1.0.0.0` -- the same as the release it precedes. That is a real and
+    // accepted limitation of the format, not an oversight: the manifest is not
+    // where a release candidate is distinguished from its release.
+    let full = env!("CARGO_PKG_VERSION");
+    let core = match full.find(['-', '+']) {
+        Some(cut) => &full[..cut],
+        None => full,
+    };
+    let expected = format!(r#"version="{core}.0""#);
     let xml = flattened(MANIFEST);
     let identity_end = xml
         .find("</assembly")
@@ -153,8 +165,7 @@ fn the_assembly_identity_tracks_the_crate_version() {
     assert!(
         identity.contains(&expected),
         "the manifest's own assemblyIdentity does not carry {expected} \
-         (crate version is {}); found: {identity}",
-        env!("CARGO_PKG_VERSION")
+         (crate version is {full}, numeric core {core}); found: {identity}"
     );
 }
 

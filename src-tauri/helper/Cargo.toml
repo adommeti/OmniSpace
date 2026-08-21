@@ -1,6 +1,6 @@
 [package]
 name = "omnispace-helper"
-version = "0.1.0"
+version = "1.0.0-rc.1"
 description = "OmniSpace privileged helper — one root, one operation class, per UAC prompt"
 authors = ["OmniSpace contributors"]
 license = "MIT"

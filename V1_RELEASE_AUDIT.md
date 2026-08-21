@@ -1,5 +1,14 @@
 # V1 Release Audit
 
+> **This is a point-in-time record, not a description of the current build.**
+> It reports what was true at `c1df0dc` on 2026-08-20 and is kept unedited so
+> the review can be audited against what it actually reviewed. Findings have
+> been acted on since — notably the packaged build's backend binding, update
+> channel, signing and uninstall behaviour, recorded in
+> [ADR-018](docs/adr/ADR-018-update-channel-signing-and-what-uninstall-owns.md).
+> For the state of the current release, read
+> [RELEASE_NOTES.md](RELEASE_NOTES.md).
+
 Adversarial review of OmniSpace AI before declaring V1 complete. The brief was
 to act as a hostile reviewer across 22 categories, fix what is Critical or
 High, fix Medium findings that are low-risk and clearly correct, and write the
