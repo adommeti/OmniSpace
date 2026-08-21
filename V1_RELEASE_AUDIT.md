@@ -5,23 +5,25 @@ to act as a hostile reviewer across 22 categories, fix what is Critical or
 High, fix Medium findings that are low-risk and clearly correct, and write the
 rest down rather than quietly carrying them.
 
-|                         |                                                                                                       |
-| ----------------------- | ----------------------------------------------------------------------------------------------------- |
-| Date                    | 2026-08-20                                                                                            |
-| Branch                  | `feat/phase-18-v1-audit` (stacked on `feat/windows-release-pipeline`, PR #45)                         |
-| Base reviewed           | `c1df0dc`                                                                                             |
-| Rust reviewed           | ~48,000 lines across `src-tauri/src` and `src-tauri/helper/src`                                       |
-| Frontend reviewed       | ~29,000 lines across `src/`                                                                           |
-| Findings                | 3 fixed (1 High, 2 Medium), 5 recorded as accepted risk                                               |
-| Gate at time of writing | Rust fmt/clippy/test green, frontend lint/typecheck/format/test green, Windows unverified (see below) |
+|                         |                                                                                                                       |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Date                    | 2026-08-20                                                                                                            |
+| Branch                  | `feat/phase-18-v1-audit` (stacked on `feat/windows-release-pipeline`, PR #45)                                         |
+| Base reviewed           | `c1df0dc`                                                                                                             |
+| Rust reviewed           | ~48,000 lines across `src-tauri/src` and `src-tauri/helper/src`                                                       |
+| Frontend reviewed       | ~29,000 lines across `src/`                                                                                           |
+| Findings                | 3 fixed (1 High, 2 Medium), 5 recorded as accepted risk                                                               |
+| Gate at time of writing | Rust fmt/clippy/test green, frontend lint/typecheck/format/test green, Windows build job green (CI run `32441643563`) |
 
-**A word on what this audit is worth.** Everything below was checked on macOS.
-No `#[cfg(windows)]` line in this repository compiles on this machine, so every
-Windows-specific claim here is a claim about _code read_, not code run. The
-Windows CI job is the only gate that executes any of it (ADR-011), and the
-Windows Release workflow has not yet run against this branch. Category 20
-exists precisely to keep that distinction honest, and it is the reason the
-final recommendation is not an unqualified yes.
+**A word on what this audit is worth.** The _reading_ below was all done on
+macOS. No `#[cfg(windows)]` line in this repository compiles on this machine, so
+every Windows-specific judgement here started as a claim about _code read_, not
+code run. The Windows CI job is the only gate that executes any of it (ADR-011);
+it has since passed on this branch, which promotes the fixes from reviewed to
+verified but does not promote the wider Windows surface — one self-hosted
+machine is the whole of the coverage. Category 20 exists to keep that
+distinction honest, and it is why the final recommendation is still not an
+unqualified yes.
 
 ---
 
@@ -51,7 +53,7 @@ this phase. **RISK** — finding accepted and documented, not fixed.
 | 17  | API-key leakage                                    | PASS               | Key lives in the OS credential store, is wrapped in `SecretString`, travels as a bearer header, and is asserted absent from status payloads and provider messages. Base URLs reject embedded credentials, query strings and non-HTTP(S) schemes.                                                                        |
 | 18  | Prompt injection through filenames / paths         | PASS               | Rule 8 of the system prompt names the vector explicitly; context is delivered as a JSON _value_, not interpolated prose, with a test that a hostile folder name lands quoted. The prompt is documented as not being the security boundary — category 19 is.                                                             |
 | 19  | AI accidental access to mutation service           | PASS               | The strongest structural guarantee in the codebase. `AiToolContext` holds three narrow read traits and has no field through which `OperationManager` is reachable, so a mutating tool cannot be _written_ without changing the type first.                                                                              |
-| 20  | Windows behaviour claimed only from mocks          | **RISK-1**         | Correctly disclosed in `CONTRIBUTING.md`, `docs/BENCHMARKS.md` and ADR-011 — but this branch has not yet had a Windows run, and the pipeline did not record which Windows it built on. Partially addressed (below).                                                                                                     |
+| 20  | Windows behaviour claimed only from mocks          | PASS · RISK-1      | Correctly disclosed in `CONTRIBUTING.md`, `docs/BENCHMARKS.md` and ADR-011. The Windows build job has now passed on this branch, so this phase's changes are gate-verified, and the pipeline now records which Windows it built on. One machine is still the whole of the coverage (RISK-1).                            |
 | 21  | Accessibility / responsive regressions             | PASS               | 249 frontend tests pass, including axe scans over each surface.                                                                                                                                                                                                                                                         |
 | 22  | Installer / runtime assumptions                    | **RISK-2, RISK-3** | Honest about WebView2 and about "portable ≠ zero-dependency". Still incomplete: no MSI is produced yet, and nothing is code signed.                                                                                                                                                                                     |
 
@@ -188,16 +190,23 @@ retroactively.**
 These are not fixed. They are listed here rather than in a commit message
 because they should be visible in the release notes.
 
-### RISK-1 · High · No Windows verification exists for this branch
+### RISK-1 · Low · Windows coverage is one job on one machine — RESOLVED for this branch
 
-Every finding above was verified on macOS. `cargo test --workspace` compiles
-zero `#[cfg(windows)]` lines here. The two fixes that touch platform-independent
-code (F-1, F-2) are fully covered; F-3's `trusted_schema` change touches every
-scan-database open on every platform and is covered by the full suite, but has
-not run on Windows.
+**Cleared 2026-08-21.** The Windows build job passed on this branch (CI run
+`32441643563`, completed 03:18 UTC), alongside Rust (Linux), Rust (macOS) and
+the frontend job. That is the gate ADR-011 names, so this phase's changes are
+Windows-verified: F-3's `trusted_schema` and `quick_check` changes touch every
+scan-database open on every platform, and they compiled and ran there.
 
-**Nothing in this audit should be read as verified on Windows until the Windows
-build job has passed on this branch.** That job is the only gate (ADR-011).
+What this does _not_ clear, and what keeps the risk open at Low: the job
+compiles and tests Windows code on a single self-hosted machine. It is not
+coverage of Windows 10 vs 11 vs Server, of a domain-joined host, of a real SMB
+share, or of a volume without a Recycle Bin. Those paths are written and
+reviewed; they are not exercised anywhere.
+
+The original wording of this risk — that the audit was a code review rather than
+a validation — was accurate when written and is no longer. It is kept here
+rather than deleted so the sequence stays legible.
 
 ### RISK-2 · High · No MSI is produced, and the runner is still `NETWORK SERVICE`
 
@@ -302,7 +311,7 @@ before quoting them for Windows at all.
 | Runner service account    | `NT AUTHORITY\NETWORK SERVICE`, not elevated (as of `c1df0dc`)                                                   |
 | OS caption / build        | **Not recorded.** Instrumentation added in this phase; first data point arrives on the next Windows Release run. |
 | Windows Installer service | `msiserver` present, `state=Stopped startMode=Manual account=LocalSystem`                                        |
-| Verified on this branch   | **Nothing yet.** No Windows run has executed against `feat/phase-18-v1-audit`.                                   |
+| Verified on this branch   | Windows build job **passed** — CI run `32441643563`, 2026-08-21 03:18 UTC.                                       |
 
 There is exactly one Windows machine in the loop, and no coverage of Windows 10
 vs 11 vs Server, of a domain-joined machine, of a real SMB share, or of a
@@ -371,20 +380,21 @@ allocated sizes are disclosed rather than quietly rounded away (6, 7). The three
 defects found were real but narrow, and all three are fixed with tests that were
 each verified to fail when the bug is put back.
 
-What blocks a V1 tag is not code quality. It is that **the release cannot yet
-produce its own release artifacts, and no Windows machine has run any of this**:
+What blocks a V1 tag is not code quality. It is that **the release still cannot
+produce its own release artifacts**. One of the two original blockers has since
+cleared:
 
 1. **Run `.github/runner-setup/windows-runner-account.ps1` on ghwindows01**, then
    re-run the Windows Release workflow and confirm the MSI builds. Until then
-   RISK-2 stands and the artifact set is incomplete.
-2. **Get a green Windows build job on this branch.** RISK-1 is the reason no
-   claim in this audit is Windows-verified. This is cheap — it is one job — and
-   without it the audit is a code review, not a validation.
+   RISK-2 stands and the artifact set is incomplete. **Still open — this is the
+   one thing standing between here and a taggable release.**
+2. ~~Get a green Windows build job on this branch.~~ **Done** — CI run
+   `32441643563`. The fixes in this phase are gate-verified on Windows.
 
-After those, the temporary scaffolding from Phase 17 comes out (the branch
+After the first, the temporary scaffolding from Phase 17 comes out (the branch
 `push` trigger, `continue-on-error` on the MSI step, and the `-AllowMissingMsi`
 arguments in the workflow — the switches themselves are documented behaviour and
-stay), and this document's Windows sections get filled in with real values.
+stay), and this document's installer table gets an MSI row with a real size.
 
 Code signing (RISK-3) and Windows performance measurement (RISK-5) are real
 gaps, but they are **known, documented, and reasonable to ship a 0.1 with** —
