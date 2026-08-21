@@ -201,6 +201,8 @@ build job has passed on this branch.** That job is the only gate (ADR-011).
 
 ### RISK-2 · High · No MSI is produced, and the runner is still `NETWORK SERVICE`
 
+_Tracked as [#46](https://github.com/adommeti/OmniSpace/issues/46)._
+
 The most recent Windows Release run (`c1df0dc`, 2026-08-21) reports:
 
 ```
@@ -219,6 +221,8 @@ MSI packaging is a property of the runner account, not of this repository.
 
 ### RISK-3 · Medium · Nothing is code signed
 
+_Tracked as [#47](https://github.com/adommeti/OmniSpace/issues/47), with [#26](https://github.com/adommeti/OmniSpace/issues/26) for the helper consequence._
+
 Both the NSIS installer and the portable executable are unsigned. Users get a
 SmartScreen warning. This is a deliberate, documented choice for open-source
 local development (ADR-017 decision 7), not an oversight — but it is a real
@@ -226,6 +230,8 @@ first-run experience cost and it is also the gate on the `elevated-writes`
 helper configuration ever shipping.
 
 ### RISK-4 · Low · Two unbounded-in-principle caches
+
+_Tracked as [#49](https://github.com/adommeti/OmniSpace/issues/49)._
 
 `Win32SidResolver`'s SID→name map and the process-wide followed-reparse-target
 set both grow without eviction for the life of a scan. Neither is a practical
@@ -236,6 +242,8 @@ makes either key unbounded (per-file rather than per-principal) is recognised as
 a regression rather than a tuning question.
 
 ### RISK-5 · Low · Windows performance is entirely unmeasured
+
+_Tracked as [#48](https://github.com/adommeti/OmniSpace/issues/48)._
 
 Restating what `docs/BENCHMARKS.md` already says, because it belongs in a
 release audit: no number anywhere in this project describes Windows. No NTFS, no
