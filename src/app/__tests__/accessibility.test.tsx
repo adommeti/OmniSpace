@@ -88,8 +88,15 @@ describe("accessibility: major routes at 1280px", () => {
  * axe then walks that whole subtree, which measures 5.5-5.8s on an idle machine
  * and more under parallel load. The work is genuine, not a hang — a tighter
  * limit just makes the suite fail based on how busy the CPU is.
+ *
+ * Raised again, from 20s, once the suite moved to the self-hosted Linux runner.
+ * The measurement that forced it: the same 249 tests take 16.5s on a developer
+ * Mac and 183s there, an order of magnitude apart, and "workspace errors" — the
+ * single heaviest scan — was the one test that crossed 20s. It failed that way
+ * on main before this branch existed. 60s is still nowhere near a hang: the
+ * test completes in under 10s even on the slow machine.
  */
-const WORKSPACE_TIMEOUT_MS = 20_000;
+const WORKSPACE_TIMEOUT_MS = 60_000;
 
 describe("accessibility: scan workspace views", () => {
   for (const [hash, label] of WORKSPACE_CASES) {

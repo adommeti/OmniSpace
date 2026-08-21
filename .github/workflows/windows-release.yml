@@ -1,0 +1,236 @@
+# The authoritative Windows build. CI's `Windows build` job is the fast gate on
+# every pull request: it compiles the `#[cfg(windows)]` code, runs the Windows
+# integration tests and links the app with `--no-bundle`. It deliberately stops
+# short of packaging, because WiX and NSIS add tens of minutes to a job whose
+# job is to fail fast.
+#
+# This workflow is the other half. It runs the whole gate again from a clean
+# checkout -- frontend, Rust, Windows integration tests, the helper's
+# feature-on configuration -- and only then produces the artifacts a person can
+# actually install: an MSI, an NSIS setup executable, and a portable zip, with
+# a checksum file covering all three.
+#
+# It does not publish anything. Artifacts are attached to the run; creating a
+# GitHub release from them is a human step, documented in
+# `docs/windows-release.md`.
+name: Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: Install and uninstall the artifacts (requires an elevated runner)
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+    # TEMPORARY, to be removed before this branch merges. `workflow_dispatch`
+    # only becomes available once the workflow file is on the default branch,
+    # so running it from the branch is the only way to prove the packaging path
+    # works before merging an untested pipeline.
+    branches:
+      - feat/windows-release-pipeline
+
+# One at a time. Every job here shares a single self-hosted machine and a single
+# CARGO_TARGET_DIR, and a cancelled bundle can leave a half-written installer
+# behind for the next run to find.
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  bundle:
+    name: Build, verify and package
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # `actions/checkout` reuses the runner's existing working tree and only
+      # rewrites files whose blob changed, so a file checked out with CRLF
+      # before `.gitattributes` existed keeps its CRLF indefinitely — and
+      # `pnpm format:check` below then fails on every file in the repository,
+      # all of which are correct on Linux. `--renormalize` rebuilds the index
+      # using the current attributes and `checkout-index` writes the working
+      # tree back out from it.
+      #
+      # This touches every tracked file, so it invalidates cargo's mtime cache
+      # and a release build compiles from scratch. That is a fair price on a
+      # workflow that runs on a tag, where a clean build is what you want
+      # anyway.
+      - name: Apply .gitattributes to this working tree
+        shell: bash
+        run: |
+          echo "--- what git thinks before ---"
+          git config --list --show-origin | grep -i -E 'autocrlf|core\.eol' || echo "(no autocrlf/eol setting)"
+          git check-attr text eol -- src/main.tsx
+          printf 'first line of src/main.tsx: '
+          head -1 src/main.tsx | od -c | head -2
+
+          # Force a full re-checkout under the current config and attributes.
+          # `--renormalize` alone was not enough: it rewrites the index, and
+          # `checkout-index` then declined to change files git already believed
+          # were correct. Emptying the index makes the reset write every file.
+          git config core.autocrlf false
+          git config core.eol lf
+          git rm --cached -r --quiet .
+          git reset --hard --quiet
+
+          echo "--- and after ---"
+          printf 'first line of src/main.tsx: '
+          head -1 src/main.tsx | od -c | head -2
+          if grep -rlU $'\r' --include='*.ts' --include='*.tsx' --include='*.json' src | head -5; then
+            echo "^ files above still contain CR"
+          else
+            echo "no CR found in src"
+          fi
+          git status --porcelain
+
+      - uses: pnpm/action-setup@v4
+      # No `cache: pnpm` -- the store persists on the runner's own disk. See the
+      # comment in ci.yml.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(grep -E '^[[:space:]]*channel[[:space:]]*=' rust-toolchain.toml \
+            | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml has no channel entry" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Park the Rust build cache outside the workspace
+        shell: pwsh
+        run: |
+          $dir = "$env:USERPROFILE\.cache\omnispace\cargo-target"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$dir"
+
+      - name: Confirm the pinned toolchain is the one running
+        shell: bash
+        run: |
+          expected='${{ steps.rust-toolchain.outputs.channel }}'
+          actual=$(rustc --version | cut -d' ' -f2)
+          if [ "$actual" != "$expected" ]; then
+            echo "rust-toolchain.toml pins $expected but rustc is $actual" >&2
+            exit 1
+          fi
+          echo "rustc $actual (pinned $expected)"
+
+      - run: pnpm install --frozen-lockfile
+
+      # The frontend gate runs here as well as in CI's Linux job, and the
+      # duplication is the point: this is the only place it runs against a
+      # Windows checkout, where path separators, case sensitivity and line
+      # endings differ. `.gitattributes` exists because of this step.
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm format:check
+      - run: pnpm test
+      - run: pnpm audit --audit-level=high
+
+      - run: cargo fmt --all --check
+        working-directory: src-tauri
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+        working-directory: src-tauri
+      - run: cargo test --workspace
+        working-directory: src-tauri
+
+      - name: Helper with privileged write verbs enabled (compile-check only, never shipped)
+        run: |
+          cargo clippy -p omnispace-helper --features elevated-writes --all-targets -- -D warnings
+          cargo test -p omnispace-helper --features elevated-writes
+        working-directory: src-tauri
+
+      - name: Windows scanner integration tests (verbose so SKIP notes are visible)
+        run: cargo test --test windows_scanner -- --nocapture
+        working-directory: src-tauri
+
+      # WiX and NSIS are fetched by the Tauri CLI into the runner's own cache on
+      # first use, so this step is slow once per machine and fast afterwards.
+      # `.msi` generation only works here: WiX runs on Windows and nowhere else.
+      # Split, and verbose, on purpose. `--bundles msi,nsis` in one invocation
+      # reports `failed to run light.exe` and nothing else when WiX fails, and
+      # hides whether NSIS would have worked. Two steps name which packager
+      # broke, and `--verbose` is the only way to see the packager's own output.
+      # The second invocation re-links nothing: cargo has already built it.
+      # WiX's linker runs the MSI validation suite (ICE01..ICE09) through the
+      # Windows Installer service. A runner account that cannot reach that
+      # service cannot produce an MSI, and the failure arrives seventeen
+      # minutes in as `failed to run light.exe`. Report the state of that
+      # service up front so the log says which of the two it is.
+      - name: Report Windows Installer availability
+        shell: pwsh
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $elevated = ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Host "runner identity: $($identity.Name)"
+          Write-Host "elevated: $elevated"
+          $svc = Get-CimInstance Win32_Service -Filter "Name='msiserver'" -ErrorAction SilentlyContinue
+          if ($null -eq $svc) {
+            Write-Host 'msiserver: not present on this machine'
+          } else {
+            Write-Host "msiserver: state=$($svc.State) startMode=$($svc.StartMode) account=$($svc.StartName)"
+          }
+
+      - name: Build the NSIS setup executable
+        run: pnpm tauri build --bundles nsis --verbose
+
+      # TEMPORARY, with the same lifetime as the branch trigger above. The MSI
+      # cannot be built on this runner yet (see the step above); letting the
+      # step fail without failing the job is what lets the packaging, checksum
+      # and verification steps below get exercised at all. The omission is not
+      # silent: `-AllowMissingMsi` makes both scripts say so in their output.
+      - name: Build the MSI package
+        continue-on-error: true
+        run: pnpm tauri build --bundles msi --verbose
+
+      - name: Stage the artifacts and write checksums
+        shell: pwsh
+        run: ./scripts/windows/package-release.ps1 -AllowMissingMsi
+
+      # Tier one always runs: checksums, MSI payload extraction, portable zip
+      # contents. Tier two really installs the app machine-wide, so it is opt-in
+      # and needs an elevated runner; the script prints SKIP lines naming what
+      # it did not cover.
+      - name: Verify the artifacts
+        shell: pwsh
+        run: |
+          if ('${{ inputs.smoke }}' -eq 'true') {
+            ./scripts/windows/smoke-install.ps1 -Full -AllowMissingMsi
+          } else {
+            ./scripts/windows/smoke-install.ps1 -AllowMissingMsi
+          }
+
+      - name: Record the checksums in the run summary
+        if: always()
+        shell: pwsh
+        run: |
+          $sums = 'dist-windows/SHA256SUMS.txt'
+          if (-not (Test-Path $sums)) { return }
+          $body = @('## Windows artifacts', '', '```') +
+            (Get-Content $sums) + @('```')
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $body
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omnispace-windows-${{ github.sha }}
+          path: dist-windows/
+          if-no-files-found: error
+          retention-days: 30

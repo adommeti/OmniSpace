@@ -27,12 +27,28 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "OmniSpace contributors",
+    "copyright": "MIT licensed. See the repository for terms.",
+    "category": "Utility",
+    "shortDescription": "Windows storage analysis for power users and administrators",
+    "longDescription": "OmniSpace AI scans Windows volumes and network shares, indexes every file into a per-scan SQLite database, and answers size, age, owner and duplicate questions over the result. The AI analyst is read-only and never sees file contents.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "perMachine",
+        "compression": "lzma",
+        "languages": ["English"]
+      }
+    }
   }
 }

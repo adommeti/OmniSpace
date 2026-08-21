@@ -117,6 +117,15 @@ One CI-only variable worth knowing: the Windows runner executes every test
 binary at once, and a single scan has taken past a minute there. Timing-
 sensitive tests carry generous deadlines for this reason (issue #6).
 
+A fifth workflow, `.github/workflows/windows-release.yml`, does not run on
+pull requests. It is triggered by a `v*` tag or a manual dispatch, re-runs the
+whole gate above from a clean Windows checkout — including the frontend
+quality gate, which runs nowhere else against a Windows checkout — and then
+produces the MSI, the NSIS setup executable, a portable zip and a checksum
+file. Packaging is kept out of the pull-request path because WiX and NSIS add
+tens of minutes to the slowest job in the matrix. `docs/windows-release.md`
+covers what it produces and how to build the same thing by hand.
+
 ## Windows-specific code
 
 The Windows-only surface is roughly 1,099 lines, concentrated in:
@@ -139,6 +148,16 @@ only while macOS stayed green.
 When you add or move a `#[cfg(windows)]` module, its file must resolve to
 `<parent_dir>/<parent_mod>/<name>.rs` — check this by hand; nothing local
 will catch a mismatch.
+
+One piece of Windows-only configuration does have a local signal, on purpose.
+`src-tauri/windows/omnispace.manifest` is the application manifest embedded
+into the shipped executable, and it carries `longPathAware`, the Common
+Controls v6 dependency the native file dialogs need, and an explicit
+`asInvoker` execution level. `src-tauri/tests/windows_manifest.rs` asserts all
+of it on every platform, because the failure modes — the Shell refusing paths
+past 260 characters, file pickers not opening, the app quietly asking for
+administrator — are all invisible in CI and all appear only on a user's
+machine. See ADR-017.
 
 Cross-compiling to type-check Windows code from a unix host was evaluated
 and rejected: `tauri-build` compiles the Windows icon resource whenever the

@@ -69,6 +69,48 @@ ahead of time. Do not repoint it at an interactive administrator account: the
 runner executes code from pull requests, and NETWORK SERVICE is the lower
 privilege of the two.
 
+### MSI packaging needs a real user account
+
+`NETWORK SERVICE` is not merely inconvenient for the Windows Release workflow —
+it makes half of it impossible. WiX's linker runs the MSI validation suite
+(ICE01..ICE09) through the Windows Installer service, and `NETWORK SERVICE`
+cannot reach it:
+
+```
+light.exe : error LGHT0217 : Error executing ICE action 'ICE01' ...
+"The Windows Installer Service could not be accessed."
+light.exe : error LGHT0216 : Win32 error 0x643 — Action 'ICE09' Fatal error
+```
+
+`tauri-bundler` hard-codes `light`'s arguments, so there is no `-sval` to pass
+and no configuration that avoids it. No `.msi` can be produced under that
+account, full stop. `msiserver` being `Stopped` with `StartMode=Manual` is
+normal and is not the problem — the account is.
+
+```powershell
+# on ghwindows01, from an elevated PowerShell
+powershell -ExecutionPolicy Bypass -File windows-runner-account.ps1
+```
+
+That creates a local `ghrunner` account **in `Users` only**, grants it "Log on
+as a service" (which `sc.exe config` does not do for you, and whose absence
+shows up as a bare error 1069), grants it Modify on the runner directory, and
+repoints the service. MSI validation installs nothing, so administrator rights
+are not required for it and are deliberately not granted.
+
+Machine-wide state from `windows.ps1 -MachineOnly` — Git, PowerShell 7, MSVC,
+WebView2, the system PATH, the long-path registry value — survives the change.
+Per-user state does not: rustup, the cargo registry, the pnpm store, the parked
+`cargo-target` directory and Tauri's downloaded WiX tools are all rebuilt in
+the new profile. That costs one slow run and nothing else; every one of them is
+fetched automatically.
+
+What still will not work is the `-Full` tier of
+`scripts/windows/smoke-install.ps1`, which installs and uninstalls per-machine
+and needs administrator rights. That is the accepted trade: a runner that
+executes pull-request code should not be an administrator, and payload-level
+verification runs either way.
+
 ## Why these runners are safe here, and when they would not be
 
 This repository is **private**. Self-hosted runners and public repositories are

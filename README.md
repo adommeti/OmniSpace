@@ -47,7 +47,9 @@ app scans deterministic mock trees.
   `/rust-toolchain.toml`. The exact pinned version is in that file; rustup
   installs it automatically.
 - Tauri 2 platform prerequisites: https://tauri.app/start/prerequisites/
-  - Windows: Microsoft C++ Build Tools + WebView2 (preinstalled on Win 10/11)
+  - Windows: Microsoft C++ Build Tools + WebView2 (preinstalled on Win 10/11).
+    `.github/runner-setup/windows.ps1` installs the whole set unattended, and
+    `docs/windows-release.md` covers building installers.
   - macOS: Xcode command line tools
   - Linux: `libwebkit2gtk-4.1-dev` and friends (see CI workflow)
 
@@ -100,6 +102,21 @@ here and then fail CI (issue #5). Even a fully green `pnpm check` says
 nothing about `#[cfg(windows)]` code — no job it runs compiles a single line
 of it. The Windows CI job is the only thing that does. See CONTRIBUTING.md
 and `docs/adr/ADR-011-toolchain-pin-and-windows-verification.md`.
+
+## Windows installers and releases
+
+`pnpm tauri build --bundles msi,nsis` on Windows produces an MSI and an NSIS
+setup executable; `scripts/windows/package-release.ps1` collects those, adds a
+portable zip and writes `SHA256SUMS.txt`. The **Windows Release** workflow
+(`.github/workflows/windows-release.yml`) does all of it from a clean checkout
+on a `v*` tag or a manual dispatch.
+
+Read [`docs/windows-release.md`](docs/windows-release.md) before shipping or
+describing any of it. Two things there are easy to get wrong: the artifacts
+require the WebView2 runtime and do not all carry it, so the portable zip is
+portable but **not** zero-dependency; and long paths work for scanning
+unconditionally while file operations additionally need the machine's
+`LongPathsEnabled` setting, which Windows ships off.
 
 ## Benchmarks
 
@@ -226,8 +243,11 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for module map)
   src/commands/      thin Tauri commands (app info, scans, query)
   examples/          query_bench (2M-row fixture + timings + query plans)
   tests/             database, scan pipeline and owner-enrichment integration tests; windows_scanner.rs (Windows only)
+  windows/           the application manifest embedded into the Windows binary (long paths, Common Controls, asInvoker)
 docs/adr/            architecture decision records
-.github/workflows/   CI: ubuntu/macOS checks + Windows build job
+scripts/windows/     release packaging, checksums and install/uninstall smoke tests (PowerShell)
+.github/workflows/   ci.yml (4 jobs, self-hosted) + windows-release.yml (tag/dispatch: MSI, NSIS, portable, checksums)
+.github/runner-setup/ one-time provisioning for the self-hosted Linux, macOS and Windows runners
 ```
 
 Frontend code must call the backend through typed wrappers in `src/lib/tauri`

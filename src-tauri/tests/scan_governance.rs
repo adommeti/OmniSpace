@@ -442,7 +442,21 @@ fn cancelling_a_paused_scan_keeps_what_it_had_already_committed() {
         2,
     )
     .scan_id;
-    assert!(wait_for(|| h.manager.snapshot(&scan).unwrap().pausable));
+    // Wait for a committed batch, not merely for `pausable`. The two are not
+    // the same instant: a session becomes pausable as soon as it is running,
+    // which can be before the writer has flushed its first batch. Pausing in
+    // that window leaves nothing on disk, and the `file_count > 0` assertion at
+    // the end of this test -- the assertion the test is named after -- fails on
+    // a scan that behaved perfectly. That is exactly how it failed
+    // intermittently on the Linux runner.
+    assert!(wait_for(|| h
+        .manager
+        .snapshot(&scan)
+        .unwrap()
+        .progress
+        .records_committed
+        > 0));
+    assert!(h.manager.snapshot(&scan).unwrap().pausable);
     h.manager.pause(&scan).unwrap();
     assert!(wait_for(
         || h.manager.snapshot(&scan).unwrap().state == ScanState::Paused
