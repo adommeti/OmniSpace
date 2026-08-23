@@ -15,6 +15,10 @@ dist-ssr
 dist-windows
 *.local
 
+# Throwaway installer built by src-tauri/windows/check-installer-hooks.nsi.
+# CI writes it to $RUNNER_TEMP; a local run without -DOUTFILE drops it here.
+hookcheck.exe
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

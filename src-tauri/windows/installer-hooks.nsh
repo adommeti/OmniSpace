@@ -61,7 +61,10 @@
       ExpandEnvStrings $0 $0
       StrCmp $0 "" omnispace_profile_enum
 
-    omnispace_local:
+    ; No label here on purpose. Control only ever reaches the Local branch by
+    ; falling through from the line above, and a label nothing jumps to is
+    ; `warning 6012` -- which `check-installer-hooks.nsi` compiles with
+    ; warnings fatal, so a decorative label would fail CI.
       StrCpy $3 "$0\AppData\Local\${BUNDLEID}"
       IfFileExists "$3\*.*" 0 omnispace_roaming
       ; RMDir /r is plain recursion with no reparse-point check, so it would

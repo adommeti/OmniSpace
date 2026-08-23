@@ -42,13 +42,19 @@ say "Provisioning for rust $rust_channel, $pnpm_spec, node $node_major"
 # --workspace` links against; without it the Rust job fails at link time with a
 # pkg-config error rather than anything that names Tauri. `patchelf` and `file`
 # are used by the bundler, `pkg-config`/`libssl-dev` by native crates.
+#
+# `nsis` is here for a Windows artifact, which reads oddly on a Linux box. It
+# is the compiler for `src-tauri/windows/installer-hooks.nsh`, and makensis is
+# cross-platform -- it emits a real Windows PE from here. Checking the hook's
+# syntax on this runner keeps it off the Windows one, which every Windows job
+# already queues behind.
 # ---------------------------------------------------------------------------
 say "System libraries"
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl wget file git pkg-config unzip \
   libssl-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev \
-  libxdo-dev patchelf
+  libxdo-dev patchelf nsis
 
 # ---------------------------------------------------------------------------
 # Node and pnpm.
@@ -128,3 +134,6 @@ rustc --version
 cargo clippy --version
 cargo audit --version
 pkg-config --modversion webkit2gtk-4.1
+# -VERSION, not a bare invocation: makensis with no arguments prints usage and
+# exits non-zero, which `set -e` would take as a failed provision.
+makensis -VERSION
