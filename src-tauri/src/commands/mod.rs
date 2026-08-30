@@ -21,7 +21,9 @@
 //! * `operations` — manual file operations (`get_operation_capabilities`,
 //!   `preview_operation`, `discard_operation_preview`, `execute_operation`,
 //!   `cancel_operation`, `list_operations`, `get_operation`, `get_operation_items`,
-//!   `delete_operation`); events `operations://progress` and
+//!   `delete_operation`), the per-share quarantine resolver
+//!   (`resolve_quarantine_roots`) and the native destination picker
+//!   (`pick_destination`); events `operations://progress` and
 //!   `operations://state`.
 //! * `query` — read-only scan queries over managed [`crate::app_state::AppState`]
 //!   (`get_scope_summary`, `list_children`, `get_largest_files`, `search_nodes`,
@@ -115,6 +117,8 @@ pub fn handler<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + 
         operations::get_operation,
         operations::get_operation_items,
         operations::delete_operation,
+        operations::resolve_quarantine_roots,
+        operations::pick_destination,
         elevation::get_elevation_capabilities,
         elevation::get_denied_paths,
         elevation::start_elevated_scan,

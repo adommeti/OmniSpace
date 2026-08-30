@@ -409,3 +409,38 @@ Key flows:
 - AI drawer;
 - operation preview;
 - import/export.
+
+## 18. Settings
+
+Cards, in page order: Scan defaults; Performance; File operations; SMB
+quarantine; Backend; Updates; AI provider. Scan defaults, Performance, File
+operations and SMB quarantine each save their own slice of the one
+`AppSettings` row and show "Unsaved changes" / "Saved"; the backend
+normalises, never rejects the row, and the card shows what was stored.
+
+### File operations
+
+- Radio: "Skip it and report" / "Keep both (suffix the new one)". Help text
+  says Overwrite is never a default; it stays a per-item choice in the
+  preview.
+- Default archive folder — text field + **Edit…** (native folder picker);
+  placeholder "Leave empty to always ask".
+- Default copy / move destination — text field + **Edit…**; placeholder
+  "Leave empty to always ask".
+- Defaults **prefill** the operation prompt; the prompt still opens.
+
+### SMB quarantine
+
+- Help text: quarantined files stay on the same share; shares without an
+  entry are suggested `\\server\share\.omnispace-quarantine` and confirmed
+  per run.
+- Inline-editable table: Share, Quarantine folder (+ **Edit…**), Remove;
+  "Add share" appends an empty row.
+- After save, rows the backend dropped disappear and one `role="status"`
+  line says "1 entry was not saved: folder not on the share, or a duplicate
+  share" (or, for more than one, "N entries were not saved: folder not on
+  the share, or a duplicate share").
+- In the quarantine prompt, one row per share; rows without an entry carry a
+  visible "suggested — not configured" tag; a selection across shares says
+  "This will run as N operations, one per share" and is previewed and
+  confirmed one share at a time.

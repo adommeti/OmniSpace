@@ -4,17 +4,21 @@ import type {
   AppSettings,
   ChipView,
   ToolChip,
+  DestinationPickKind,
   DuplicateRunConfig,
   ExportDiagnosticsRequest,
   ExportReportRequest,
   ExportScanRequest,
   LocationAccess,
   LocationValidation,
+  OperationItemRef,
   SavedLocation,
   SavedLocationPatch,
   SaveLocationRequest,
   OperationPlan,
   PageRequest,
+  QuarantineRootEntry,
+  ShareQuarantine,
   StartDuplicateRunRequest,
   StartScansRequest,
   StartScansResponse,
@@ -27,7 +31,7 @@ import {
   MAX_DENIED_PATHS,
   PERFORMANCE_LIMITS,
 } from "@/lib/tauri";
-import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
+import { parseWindowsPath, shareOf, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockAiEngine } from "./ai";
@@ -57,6 +61,11 @@ export interface MockBackendOptions {
   elevationOutcome?: "accepted" | "declined";
   /** Simulate a code-signed helper. Defaults to false, matching every real build today. */
   elevationSigned?: boolean;
+  /**
+   * Scripts the native destination picker, which has no browser equivalent.
+   * Default: every pick is dismissed (`null`).
+   */
+  pickDestination?: (kind: DestinationPickKind, startIn: string | null) => string | null;
 }
 
 export interface MockBackend extends OmniSpaceBackend {
@@ -189,6 +198,30 @@ function isLocationList(v: unknown): v is SavedLocation[] {
   return Array.isArray(v) && v.every((l) => isRecord(l) && typeof l.locationId === "string");
 }
 
+/** UNC (with a share), drive-rooted or POSIX-absolute. Mirrors `settings::is_full_path`. */
+function isFullPath(value: string): boolean {
+  const t = value.trim();
+  return shareOf(t) !== null || /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("/");
+}
+
+function fullPathOrNull(value: string | null | undefined): string | null {
+  return typeof value === "string" && isFullPath(value) ? value.trim() : null;
+}
+
+/** Same rules as `SmbQuarantineSettings::validated`: normalise, drop, last wins. */
+function normaliseShares(input: Partial<ShareQuarantine>[] | undefined): ShareQuarantine[] {
+  const out: ShareQuarantine[] = [];
+  for (const entry of input ?? []) {
+    const share = shareOf(String(entry.share ?? "").trim());
+    const root = String(entry.root ?? "").trim();
+    if (!share || !isFullPath(root) || shareOf(root) !== share) continue;
+    const existing = out.find((s) => s.share === share);
+    if (existing) existing.root = root;
+    else out.push({ share, root });
+  }
+  return out;
+}
+
 function clampSettings(input: AppSettings): AppSettings {
   const performance = { ...DEFAULT_APP_SETTINGS.performance };
   for (const key of Object.keys(PERFORMANCE_LIMITS) as (keyof typeof PERFORMANCE_LIMITS)[]) {
@@ -196,6 +229,8 @@ function clampSettings(input: AppSettings): AppSettings {
     const raw = Number(input.performance[key]);
     performance[key] = Number.isFinite(raw) ? Math.min(max, Math.max(min, Math.round(raw))) : min;
   }
+  // Rows written before these fields existed have no `operations`/`smbQuarantine`.
+  const operations: Partial<AppSettings["operations"]> = input.operations ?? {};
   return {
     version: 1,
     scanDefaults: {
@@ -204,6 +239,12 @@ function clampSettings(input: AppSettings): AppSettings {
       exclusions: [...(input.scanDefaults.exclusions ?? [])],
     },
     performance,
+    operations: {
+      collisionPolicy: operations.collisionPolicy === "keepBoth" ? "keepBoth" : "skip",
+      archiveFolder: fullPathOrNull(operations.archiveFolder),
+      copyMoveDestination: fullPathOrNull(operations.copyMoveDestination),
+    },
+    smbQuarantine: { shares: normaliseShares(input.smbQuarantine?.shares) },
   };
 }
 
@@ -295,6 +336,40 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
     now,
   );
+
+  const pickDestinationScript = options.pickDestination ?? (() => null);
+
+  /** Mirrors `commands::operations::resolve_roots`: group by share or suggested local root. */
+  function resolveQuarantineRoots(items: OperationItemRef[]): QuarantineRootEntry[] {
+    const out: { key: string; entry: QuarantineRootEntry }[] = [];
+    for (const item of items) {
+      const [node] = query.nodesByIds(item.scanId, [item.nodeId]);
+      if (!node) throw new Error("NODE_NOT_FOUND");
+      const share = shareOf(node.displayPath);
+      const drive = node.displayPath.match(/^[A-Za-z]:/)?.[0].toUpperCase();
+      const base = share ?? drive ?? node.displayPath.replace(/\\+$/, "");
+      const suggestion = `${base}\\.omnispace-quarantine`;
+      const key = share ?? suggestion;
+      const existing = out.find((e) => e.key === key);
+      if (existing) {
+        existing.entry.items.push(item);
+        continue;
+      }
+      const configured = share
+        ? settings.smbQuarantine.shares.find((s) => s.share === share)?.root
+        : undefined;
+      out.push({
+        key,
+        entry: {
+          share,
+          root: configured ?? suggestion,
+          suggested: configured === undefined,
+          items: [item],
+        },
+      });
+    }
+    return out.map((e) => e.entry);
+  }
 
   // Denied paths come straight out of the scan's error table, exactly as the
   // Rust side reads them: elevation is only ever offered for something the
@@ -859,6 +934,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     getOperationItems: ({ operationId, page }: { operationId: string; page: PageRequest }) =>
       runOperation(() => operations.itemsPage(operationId, page)),
     deleteOperation: (operationId: string) => runOperation(() => operations.delete(operationId)),
+    resolveQuarantineRoots: (items: OperationItemRef[]) =>
+      runOperation(() => resolveQuarantineRoots(items)),
+    pickDestination: (kind: DestinationPickKind, startIn: string | null) =>
+      delay(pickDestinationScript(kind, startIn)),
 
     onElevationEvent: (listener) => elevation.onEvent(listener),
     getElevationCapabilities: () => delay(elevation.capabilities()),

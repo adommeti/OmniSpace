@@ -4,7 +4,9 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { useBackend } from "@/lib/backend";
 import type {
+  DestinationPickKind,
   OperationEvent,
+  OperationItemRef,
   OperationKindId,
   OperationPlan,
   OperationRecord,
@@ -88,6 +90,23 @@ export function useOperationCapabilities(forPath: string | null = null) {
     queryKey: operationKeys.capabilities(forPath),
     queryFn: () => backend.getOperationCapabilities(forPath ?? undefined),
     staleTime: 5 * 60_000,
+  });
+}
+
+/** One quarantine root per share in the selection. Read-only; nothing is planned. */
+export function useResolveQuarantineRoots() {
+  const backend = useBackend();
+  return useMutation({
+    mutationFn: (items: OperationItemRef[]) => backend.resolveQuarantineRoots(items),
+  });
+}
+
+/** Native destination picker. Resolves `null` when the user dismisses the dialog. */
+export function usePickDestination() {
+  const backend = useBackend();
+  return useMutation({
+    mutationFn: (args: { kind: DestinationPickKind; startIn: string | null }) =>
+      backend.pickDestination(args.kind, args.startIn),
   });
 }
 

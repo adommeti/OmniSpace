@@ -55,6 +55,9 @@ export const COMMANDS = {
   getOperation: "get_operation",
   getOperationItems: "get_operation_items",
   deleteOperation: "delete_operation",
+  resolveQuarantineRoots: "resolve_quarantine_roots",
+  // Native destination picker (spec §3). `null` back means dismissed.
+  pickDestination: "pick_destination",
   // Non-secret settings
   getAppSettings: "get_app_settings",
   updateAppSettings: "update_app_settings",
