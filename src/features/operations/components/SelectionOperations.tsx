@@ -364,7 +364,7 @@ export function SelectionOperations({
       <SelectionAnnouncer />
       {blocked ? (
         <p className="text-muted-foreground text-xs">
-          File operations are disabled for this scan: {disabledReason}
+          File operations are disabled: {disabledReason}
         </p>
       ) : (
         <div

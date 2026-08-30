@@ -62,9 +62,10 @@ export function DuplicatesPage() {
   // Fail closed: if the scan list could not be loaded, there is no way to
   // tell whether the selection touches an imported (read-only) snapshot, so
   // file operations stay blocked rather than silently allowed.
-  const disabledReason =
-    scans.data === undefined
-      ? "the scan list could not be loaded, so the offline-snapshot check cannot be made — retry above"
+  const disabledReason = scans.isError
+    ? "the scan list could not be loaded, so the offline-snapshot check cannot be made — retry above"
+    : scans.data === undefined
+      ? "the scan list is still loading, so the offline-snapshot check cannot be made yet"
       : touchesImported
         ? IMPORTED_SCAN_DISABLED_REASON
         : undefined;

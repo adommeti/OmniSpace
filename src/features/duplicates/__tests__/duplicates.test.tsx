@@ -370,6 +370,12 @@ describe("duplicates workspace", () => {
     // silently allowed.
     const bar = await screen.findByRole("region", { name: "Selection actions" });
     expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
-    expect(within(bar).getByText(/could not be loaded/i)).toBeVisible();
+    // Blocked while the list is loading, and still blocked — with the retry
+    // hint — once the query has given up (one retry, so past a second).
+    expect(within(bar).getByText(/offline-snapshot check cannot be made/i)).toBeVisible();
+    await waitFor(() => expect(within(bar).getByText(/could not be loaded/i)).toBeVisible(), {
+      timeout: 4000,
+    });
+    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
   });
 });

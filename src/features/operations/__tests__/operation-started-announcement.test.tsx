@@ -33,7 +33,7 @@ async function selectTwoRows(user: ReturnType<typeof userEvent.setup>) {
 /**
  * This exercises exactly the path that used to give the user no feedback at
  * all: `SelectionOperations` lives in the scan workspace (`FilesView`), not
- * on the Operations page, and its `onStarted` (then `onCompleted`) only ever cleared the
+ * on the Operations page, and its `onStarted` only ever cleared the
  * selection (Phase 16, Task 1). The route stays on the Files view throughout
  * — the Operations page is never mounted.
  */
@@ -52,7 +52,7 @@ describe("operation started announcement", () => {
     await user.click(within(preview).getByRole("button", { name: /^recycle bin$/i }));
 
     // The toolbar (and this SelectionOperations instance) is gone the moment
-    // the batch is accepted: onStarted clears the selection synchronously.
+    // its only plan is accepted: onStarted clears the selection synchronously.
     await waitFor(() =>
       expect(screen.queryByRole("group", { name: "File operations" })).toBeNull(),
     );
