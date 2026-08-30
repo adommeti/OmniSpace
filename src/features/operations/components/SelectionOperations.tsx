@@ -12,12 +12,15 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useAppSettings } from "@/features/settings/hooks";
 import { AppErrorException } from "@/lib/tauri";
 import type {
   OperationItemRef,
   OperationKind,
   OperationKindId,
+  OperationPlan,
   OperationPreview,
+  QuarantineRootEntry,
 } from "@/lib/tauri";
 import { DEFAULT_COLLISION_POLICY, OPERATION_LABELS } from "@/lib/tauri";
 
@@ -26,6 +29,7 @@ import {
   useExecuteOperation,
   useOperationCapabilities,
   usePreviewOperation,
+  useResolveQuarantineRoots,
 } from "../hooks";
 import { OperationPreviewDialog } from "./OperationPreviewDialog";
 
@@ -36,16 +40,24 @@ const NEEDS_DESTINATION: Partial<Record<OperationKindId, { title: string; hint: 
   archiveZip: { title: "Archive to", hint: "Full path of the ZIP file to create" },
   quarantine: {
     title: "Quarantine folder",
-    hint: "Preferably a folder on the same share as the items",
+    hint: "Quarantined files stay on the share they are on; confirm one folder per share",
   },
   rename: { title: "New name", hint: "A name only — no folders, no path separators" },
 };
+
+/**
+ * One prompt at a time. Single-value kinds hold `value`; quarantine holds one
+ * editable root per share (spec §2), each with the items on that share.
+ */
+type Prompt =
+  | { kind: "copy" | "move" | "archiveZip" | "rename"; value: string }
+  | { kind: "quarantine"; rows: QuarantineRootEntry[] };
 
 interface SelectionOperationsProps {
   items: readonly OperationItemRef[];
   /** Where the selection came from; recorded in the journal (PRD FR-906). */
   initiatedBy: string;
-  /** A path from the selection, used to suggest a quarantine root. */
+  /** A path from the selection, used for the Recycle Bin capability check. */
   contextPath?: string;
   onCompleted?: (operationId: string) => void;
   /**
@@ -57,6 +69,10 @@ interface SelectionOperationsProps {
   disabledReason?: string;
 }
 
+function shareLabel(entry: QuarantineRootEntry): string {
+  return entry.share ?? "Local drive";
+}
+
 /**
  * The actions offered for a selection (UX_SPEC §12). Nothing here mutates
  * anything: each button previews a plan, and the preview dialog is what the
@@ -64,6 +80,10 @@ interface SelectionOperationsProps {
  *
  * Recycle is offered only where a Recycle Bin exists, and permanent delete is
  * always a separate button — never a fallback for a refused recycle.
+ *
+ * A quarantine that spans shares becomes one plan per share, previewed and
+ * confirmed in turn (`queue`); `OperationKind::Quarantine` keeps its single
+ * root, and each plan is its own journal entry.
  */
 export function SelectionOperations({
   items,
@@ -73,16 +93,25 @@ export function SelectionOperations({
   disabledReason,
 }: SelectionOperationsProps) {
   const capabilities = useOperationCapabilities(contextPath ?? null);
+  const settings = useAppSettings();
   const preview = usePreviewOperation();
   const execute = useExecuteOperation();
   const discard = useDiscardOperationPreview();
-  const [prompt, setPrompt] = useState<{ kind: OperationKindId; value: string } | null>(null);
+  const resolveRoots = useResolveQuarantineRoots();
+  const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [pending, setPending] = useState<OperationPreview | null>(null);
+  /** Plans still to preview once the current preview is confirmed or dismissed. */
+  const [queue, setQueue] = useState<OperationPlan[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const blocked = disabledReason !== undefined;
   const single = items.length === 1;
-  const disabled = blocked || items.length === 0 || preview.isPending || execute.isPending;
+  const disabled =
+    blocked ||
+    items.length === 0 ||
+    preview.isPending ||
+    execute.isPending ||
+    resolveRoots.isPending;
 
   if (blocked) {
     return (
@@ -92,47 +121,90 @@ export function SelectionOperations({
     );
   }
 
-  const start = (kind: OperationKind) => {
+  const defaults = settings.data?.operations;
+  const collisionPolicy = defaults?.collisionPolicy ?? DEFAULT_COLLISION_POLICY;
+
+  const plan = (kind: OperationKind, planItems: readonly OperationItemRef[]): OperationPlan => ({
+    kind,
+    items: [...planItems],
+    collisionPolicy,
+    initiatedBy,
+  });
+
+  const start = (first: OperationPlan, rest: OperationPlan[] = []) => {
     setError(null);
-    preview.mutate(
-      {
-        kind,
-        items: [...items],
-        collisionPolicy: DEFAULT_COLLISION_POLICY,
-        initiatedBy,
+    setQueue(rest);
+    preview.mutate(first, {
+      onSuccess: (result) => setPending(result),
+      onError: (e) => {
+        setQueue([]);
+        setError(
+          e instanceof AppErrorException ? e.error.message : "The plan could not be previewed.",
+        );
       },
-      {
-        onSuccess: (result) => setPending(result),
-        onError: (e) =>
-          setError(
-            e instanceof AppErrorException ? e.error.message : "The plan could not be previewed.",
-          ),
-      },
-    );
+    });
   };
 
-  const openPrompt = (kind: OperationKindId) =>
-    setPrompt({
-      kind,
-      value: kind === "quarantine" ? (capabilities.data?.suggestedQuarantineRoot ?? "") : "",
-    });
+  /** After a preview closes, move on to the next queued plan, if any. */
+  const advance = () => {
+    const [next, ...rest] = queue;
+    if (next) start(next, rest);
+  };
+
+  const openPrompt = (kind: OperationKindId) => {
+    switch (kind) {
+      case "copy":
+      case "move":
+        return setPrompt({ kind, value: defaults?.copyMoveDestination ?? "" });
+      case "archiveZip":
+        return setPrompt({ kind, value: defaults?.archiveFolder ?? "" });
+      case "rename":
+        return setPrompt({ kind, value: "" });
+      case "quarantine":
+        setError(null);
+        return resolveRoots.mutate([...items], {
+          onSuccess: (rows) => setPrompt({ kind: "quarantine", rows }),
+          onError: (e) =>
+            setError(
+              e instanceof AppErrorException
+                ? e.error.message
+                : "The quarantine folders could not be resolved.",
+            ),
+        });
+      default:
+        return undefined;
+    }
+  };
+
+  const promptReady = (p: Prompt | null): boolean => {
+    if (!p) return false;
+    if (p.kind === "quarantine") {
+      return p.rows.length > 0 && p.rows.every((r) => r.root.trim() !== "");
+    }
+    return p.value.trim() !== "";
+  };
 
   const submitPrompt = () => {
-    if (!prompt) return;
-    const value = prompt.value.trim();
-    if (value === "") return;
+    if (!prompt || !promptReady(prompt)) return;
     setPrompt(null);
+    if (prompt.kind === "quarantine") {
+      const plans = prompt.rows.map((row) =>
+        plan({ kind: "quarantine", quarantineRoot: row.root.trim() }, row.items),
+      );
+      const [first, ...rest] = plans;
+      if (first) start(first, rest);
+      return;
+    }
+    const value = prompt.value.trim();
     switch (prompt.kind) {
       case "copy":
-        return start({ kind: "copy", destination: value });
+        return start(plan({ kind: "copy", destination: value }, items));
       case "move":
-        return start({ kind: "move", destination: value });
+        return start(plan({ kind: "move", destination: value }, items));
       case "archiveZip":
-        return start({ kind: "archiveZip", destination: value });
-      case "quarantine":
-        return start({ kind: "quarantine", quarantineRoot: value });
+        return start(plan({ kind: "archiveZip", destination: value }, items));
       case "rename":
-        return start({ kind: "rename", newName: value });
+        return start(plan({ kind: "rename", newName: value }, items));
       default:
         return undefined;
     }
@@ -190,7 +262,7 @@ export function SelectionOperations({
             size="sm"
             className="border-warning/40 text-warning-foreground dark:text-warning h-7"
             disabled={disabled}
-            onClick={() => start({ kind: "recycle" })}
+            onClick={() => start(plan({ kind: "recycle" }, items))}
           >
             <Undo2 aria-hidden="true" /> {OPERATION_LABELS.recycle}
           </Button>
@@ -209,7 +281,7 @@ export function SelectionOperations({
           size="sm"
           className="h-7"
           disabled={disabled}
-          onClick={() => start({ kind: "permanentDelete" })}
+          onClick={() => start(plan({ kind: "permanentDelete" }, items))}
         >
           <Trash2 aria-hidden="true" /> {OPERATION_LABELS.permanentDelete}
         </Button>
@@ -227,25 +299,65 @@ export function SelectionOperations({
             <DialogTitle>{promptCopy?.title ?? "Destination"}</DialogTitle>
             <DialogDescription>{promptCopy?.hint}</DialogDescription>
           </DialogHeader>
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="operation-destination">
-              {prompt?.kind === "rename" ? "New name" : "Path"}
-            </Label>
-            <Input
-              id="operation-destination"
-              value={prompt?.value ?? ""}
-              autoComplete="off"
-              onChange={(e) => setPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") submitPrompt();
-              }}
-            />
-          </div>
+          {prompt && prompt.kind !== "quarantine" && (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="operation-destination">
+                {prompt.kind === "rename" ? "New name" : "Path"}
+              </Label>
+              <Input
+                id="operation-destination"
+                value={prompt.value}
+                autoComplete="off"
+                onChange={(e) => setPrompt({ ...prompt, value: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") submitPrompt();
+                }}
+              />
+            </div>
+          )}
+          {prompt && prompt.kind === "quarantine" && (
+            <div className="flex flex-col gap-3">
+              {prompt.rows.map((row, index) => (
+                <div key={row.share ?? row.root} className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor={`quarantine-root-${index}`}>{shareLabel(row)}</Label>
+                    {row.suggested && (
+                      <span className="bg-muted text-muted-foreground rounded px-1.5 py-0.5 text-xs">
+                        suggested — not configured
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    id={`quarantine-root-${index}`}
+                    aria-label={`Quarantine folder for ${shareLabel(row)}`}
+                    value={row.root}
+                    autoComplete="off"
+                    onChange={(e) =>
+                      setPrompt({
+                        ...prompt,
+                        rows: prompt.rows.map((r, i) =>
+                          i === index ? { ...r, root: e.target.value } : r,
+                        ),
+                      })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") submitPrompt();
+                    }}
+                  />
+                </div>
+              ))}
+              {prompt.rows.length > 1 && (
+                <p className="text-muted-foreground text-xs">
+                  This will run as {prompt.rows.length} operations, one per share.
+                </p>
+              )}
+            </div>
+          )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setPrompt(null)}>
               Cancel
             </Button>
-            <Button disabled={(prompt?.value ?? "").trim() === ""} onClick={submitPrompt}>
+            <Button disabled={!promptReady(prompt)} onClick={submitPrompt}>
               {prompt ? OPERATION_LABELS[prompt.kind] : "Continue"}
             </Button>
           </DialogFooter>
@@ -265,15 +377,18 @@ export function SelectionOperations({
           if (open) return;
           if (pending) discard.mutate(pending.operationId);
           setPending(null);
+          advance();
         }}
         onConfirm={(operationId) => {
           execute.mutate(operationId, {
             onSuccess: (record) => {
               setPending(null);
               onCompleted?.(record.operationId);
+              advance();
             },
             onError: (e) => {
               setPending(null);
+              setQueue([]);
               setError(
                 e instanceof AppErrorException ? e.error.message : "The operation could not start.",
               );

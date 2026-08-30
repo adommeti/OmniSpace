@@ -34,6 +34,18 @@ async function selection(backend: ReturnType<typeof mock>, count = 2): Promise<O
     .map((n) => ({ scanId: scan.scanId, nodeId: n.node.nodeId }));
 }
 
+async function selectionFrom(
+  backend: ReturnType<typeof mock>,
+  scanId: string,
+  count: number,
+): Promise<OperationItemRef[]> {
+  const largest = await backend.getLargestFiles({ scanId, limit: 20 });
+  return largest.items
+    .filter((n) => n.node.objectType === "file")
+    .slice(0, count)
+    .map((n) => ({ scanId, nodeId: n.node.nodeId }));
+}
+
 /** Advance the simulated engine until the batch reaches a terminal state. */
 async function finish(backend: OmniSpaceBackend & { tick: (n?: number) => void }, id: string) {
   for (let i = 0; i < 500; i += 1) {
@@ -263,6 +275,154 @@ describe("file operations", () => {
     expect(cell).toBeVisible();
     expect(cell).toHaveAttribute("title", message);
     expect(cell).toHaveTextContent("(code 13)");
+    backend.dispose();
+  });
+
+  it("prefills copy, move and archive prompts from the Settings defaults", async () => {
+    const backend = mock();
+    const settings = await backend.getAppSettings();
+    await backend.updateAppSettings({
+      ...settings,
+      operations: {
+        collisionPolicy: "keepBoth",
+        archiveFolder: "D:\\Archives",
+        copyMoveDestination: "D:\\Staging",
+      },
+    });
+    const items = await selection(backend);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+
+    await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
+    let dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
+    );
+    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(within(bar).getByRole("button", { name: /^move$/i }));
+    dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
+    );
+    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(within(bar).getByRole("button", { name: /archive to zip/i }));
+    dialog = await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Archives"),
+    );
+    // The plan carries the configured collision policy: confirm and read the journal.
+    await user.click(within(dialog).getByRole("button", { name: /archive to zip/i }));
+    const preview = await screen.findByRole("dialog");
+    await user.click(within(preview).getByRole("button", { name: /archive to zip/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const [record] = await backend.listOperations();
+    expect(record?.collisionPolicy).toBe("keepBoth");
+    backend.dispose();
+  });
+
+  it("leaves the destination empty when no default is configured", async () => {
+    const backend = mock();
+    const items = await selection(backend);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("");
+    expect(within(dialog).getByRole("button", { name: /^copy$/i })).toBeDisabled();
+    backend.dispose();
+  });
+
+  it("quarantine shows one row per share, tags suggestions, and runs one plan per share", async () => {
+    const backend = mock();
+    const settings = await backend.getAppSettings();
+    await backend.updateAppSettings({
+      ...settings,
+      smbQuarantine: {
+        shares: [
+          { share: "\\\\fs02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" },
+        ],
+      },
+    });
+    const local = await selectionFrom(backend, "scan-completed-01", 1);
+    const share = await selectionFrom(backend, "scan-errors-01", 1);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={[...local, ...share]} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const localRow = await within(dialog).findByRole("textbox", {
+      name: "Quarantine folder for Local drive",
+    });
+    expect(localRow).toHaveValue("C:\\.omnispace-quarantine");
+    const shareRow = within(dialog).getByRole("textbox", {
+      name: "Quarantine folder for \\\\fs02.corp.example\\home$",
+    });
+    expect(shareRow).toHaveValue("\\\\fs02.corp.example\\home$\\q");
+    expect(within(dialog).getAllByText("suggested — not configured")).toHaveLength(1);
+    expect(within(dialog).getByText("This will run as 2 operations, one per share.")).toBeVisible();
+
+    await user.click(within(dialog).getByRole("button", { name: /^quarantine$/i }));
+
+    // First preview: the local drive. Confirm it.
+    // (`getByTitle` targets the summary "Destination" field exactly -- a
+    // substring match over all text would also hit each item's own, longer,
+    // destinationPath, which is built from this same root.)
+    let preview = await screen.findByRole("dialog");
+    expect(within(preview).getByTitle("C:\\.omnispace-quarantine")).toBeInTheDocument();
+    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+
+    // Second preview follows automatically: the share.
+    await waitFor(() => {
+      const next = screen.getByRole("dialog");
+      expect(within(next).getByTitle("\\\\fs02.corp.example\\home$\\q")).toBeInTheDocument();
+    });
+
+    // Only one operation runs at a time (the mock enforces the same single-
+    // active-operation rule as the real backend): let the local-drive
+    // quarantine finish before the share's plan can be confirmed.
+    const [firstRecord] = await backend.listOperations();
+    if (!firstRecord) throw new Error("expected the local-drive operation to be recorded");
+    await finish(backend, firstRecord.operationId);
+
+    preview = screen.getByRole("dialog");
+    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const journal = await backend.listOperations();
+    expect(journal).toHaveLength(2);
+    expect(journal.map((r) => r.kind.kind)).toEqual(["quarantine", "quarantine"]);
+    backend.dispose();
+  });
+
+  it("a single-share quarantine does not mention multiple operations", async () => {
+    const backend = mock();
+    const items = await selectionFrom(backend, "scan-completed-01", 2);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+    const dialog = await screen.findByRole("dialog");
+    await within(dialog).findByRole("textbox", { name: "Quarantine folder for Local drive" });
+    expect(within(dialog).queryByText(/one per share/)).toBeNull();
     backend.dispose();
   });
 });
