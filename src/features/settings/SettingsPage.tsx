@@ -8,8 +8,10 @@ import { useBackend } from "@/lib/backend";
 import { getAppInfo, isBackendAvailable, toAppError } from "@/lib/tauri";
 
 import { AiProviderCard } from "./components/AiProviderCard";
+import { OperationsCard } from "./components/OperationsCard";
 import { PerformanceCard } from "./components/PerformanceCard";
 import { ScanDefaultsCard } from "./components/ScanDefaultsCard";
+import { SmbQuarantineCard } from "./components/SmbQuarantineCard";
 import { UpdatesCard } from "./components/UpdatesCard";
 
 const appInfoQueryKey = ["app", "info"] as const;
@@ -28,6 +30,10 @@ export function SettingsPage() {
         <ScanDefaultsCard />
       </div>
       <PerformanceCard />
+      <OperationsCard />
+      <div className="lg:col-span-2">
+        <SmbQuarantineCard />
+      </div>
       <Card>
         <CardHeader>
           <CardTitle>Backend</CardTitle>

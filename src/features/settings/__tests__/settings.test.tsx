@@ -75,4 +75,13 @@ describe("Settings: scan defaults and performance", () => {
     setup();
     expect(await screen.findByText("Simulated backend")).toBeInTheDocument();
   });
+
+  it("places file operations and SMB quarantine after Performance and before AI provider", async () => {
+    setup();
+    await screen.findByText("Performance");
+    const titles = screen
+      .getAllByText(/^(Performance|File operations|SMB quarantine|AI provider)$/)
+      .map((el) => el.textContent);
+    expect(titles).toEqual(["Performance", "File operations", "SMB quarantine", "AI provider"]);
+  });
 });
