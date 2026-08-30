@@ -4,7 +4,6 @@
 //! `AppSettings` DTO in `src/lib/tauri/dto/settings.ts` exactly.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 use tauri::State;
 
 use crate::app_state::AppState;
@@ -154,7 +153,10 @@ fn is_full_path(value: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if share_of(trimmed).is_some() || Path::new(trimmed).is_absolute() {
+    // Decided by shape, not by `Path::is_absolute`, which is platform
+    // specific: `/var/tmp` is absolute on macOS and relative on Windows, and
+    // the row must validate the same way everywhere the mock does.
+    if share_of(trimmed).is_some() || trimmed.starts_with('/') {
         return true;
     }
     let mut chars = trimmed.chars();
