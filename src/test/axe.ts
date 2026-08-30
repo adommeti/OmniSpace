@@ -70,6 +70,13 @@ export async function runAxe(
     rules: Object.fromEntries(disabled.map((id) => [id, { enabled: false }])),
     // jsdom has no frames; skipping the check keeps runs fast and deterministic.
     iframes: false,
+    // Only violations are ever read, so only violations are aggregated. This
+    // changes nothing about which rules run or which nodes they inspect; it
+    // stops axe generating a unique CSS selector for every *passing* node.
+    // That step is quadratic over structurally identical siblings, and on a
+    // 200-row table (same cells, same buttons, same icons) it was 4.6s of a
+    // 6.7s run — 309k `Element.matches` calls just to name nodes that pass.
+    resultTypes: ["violations"],
   };
   return axe.run(container, runOptions);
 }

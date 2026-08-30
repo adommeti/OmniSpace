@@ -29,8 +29,11 @@ use omnispace_lib::scan::{
     Scanner, StartScan,
 };
 
+/// Anti-hang guard, not an expectation: every wait in this file returns the
+/// moment its condition holds, so the bound only decides how long a genuine
+/// deadlock takes to fail. It is sized for the slowest CI runner, which runs
+/// every test binary at once and has been measured at 4x its own best time.
 const WAIT: Duration = Duration::from_secs(60);
-const SETTLE: Duration = Duration::from_millis(2_000);
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -150,8 +153,13 @@ fn disconnect_errors(n: usize) -> Vec<ScanErrorRecord> {
         .collect()
 }
 
+/// Poll until `predicate` holds. Bounded by [`WAIT`], the same guard as
+/// `ScanManager::wait`, because these are liveness conditions ("the scan parks
+/// at a job boundary", "the freed slot is reused") whose *timing* is not what
+/// the tests assert. A short bound here turned scheduler jitter on a loaded
+/// runner into failures that read like governance bugs.
 fn wait_for(mut predicate: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + SETTLE;
+    let deadline = Instant::now() + WAIT;
     while Instant::now() < deadline {
         if predicate() {
             return true;
