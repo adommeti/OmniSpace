@@ -149,6 +149,13 @@ struct Shared<L> {
     changed: Condvar,
     next_id: AtomicI64,
     /// Physical keys already scheduled for enumeration via a followed link.
+    ///
+    /// Bounded by the number of directory reparse points actually descended
+    /// into (one entry each), never by file count (issue #49). It lives for
+    /// the whole scan on purpose: it is a correctness guard, not a cache. A
+    /// second link to a target whose subtree already finished must still be
+    /// refused, otherwise that subtree is emitted twice; so nothing may be
+    /// evicted from it before `scan()` returns.
     followed: Mutex<HashSet<String>>,
     root_key: String,
     /// Which handle-based fields the profile asked for (`none` ⇒ no per-file

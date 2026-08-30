@@ -497,3 +497,37 @@ fn owner_lookup_failures_make_the_scan_completed_with_errors() {
     );
     assert_eq!(db.metadata().unwrap().error_count, 1);
 }
+
+/// Issue #49: the SID→name cache behind the production resolver lives for the
+/// whole process, so it must not grow with the number of distinct SIDs ever
+/// seen. Evicting an entry cannot change a scan's results: a miss simply
+/// repeats the deterministic `LookupAccountSidW` call for that SID.
+#[test]
+fn sid_name_cache_stays_bounded_past_its_capacity() {
+    use omnispace_lib::enrichment::SidNameCache;
+
+    let capacity = 8;
+    let mut cache = SidNameCache::with_capacity(capacity);
+    let over = 5;
+    for i in 0..(capacity + over) {
+        cache.insert(format!("S-1-5-21-{i}"), Some(format!("DOM\\user{i}")));
+        assert!(cache.len() <= capacity, "cache grew past its bound at {i}");
+    }
+    assert_eq!(cache.len(), capacity);
+    assert_eq!(cache.evictions(), over as u64);
+
+    // Oldest entries went first; the newest are still served from cache.
+    assert!(cache.get("S-1-5-21-0").is_none());
+    assert_eq!(
+        cache.get(&format!("S-1-5-21-{}", capacity + over - 1)),
+        Some(&Some(format!("DOM\\user{}", capacity + over - 1)))
+    );
+
+    // Re-inserting a live key refreshes it instead of adding a second entry;
+    // unresolved SIDs (ERROR_NONE_MAPPED is definitive) are cached too.
+    cache.insert("S-1-5-21-12".to_string(), None);
+    assert_eq!(cache.len(), capacity);
+    assert_eq!(cache.get("S-1-5-21-12"), Some(&None));
+
+    assert!(SidNameCache::default().capacity() >= 1024);
+}
