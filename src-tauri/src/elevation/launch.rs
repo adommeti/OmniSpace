@@ -27,10 +27,6 @@
 //! code in the `elevation` module, and every function above it is a pure
 //! function over strings that runs in `cargo test` on macOS.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hash, Hasher};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 /// File name of the privileged helper, as built by the `omnispace-helper`
 /// binary target in the workspace member crate.
 pub const HELPER_FILE_NAME: &str = "omnispace-helper.exe";
@@ -312,43 +308,22 @@ pub fn parent_dir(app_exe: &str) -> Option<&str> {
 // Pipe names
 // ---------------------------------------------------------------------------
 
-/// A fresh pipe name: `omnispace-helper-` followed by 128 bits as 32 lowercase
-/// hex characters.
+/// A fresh pipe name: `omnispace-helper-` followed by 128 bits of CSPRNG
+/// output as 32 lowercase hex characters, as ADR-015 decision 3 states.
 ///
-/// **What this is and is not.** The bits come from two `RandomState`
-/// instances — whose keys the standard library seeds from the OS — mixed with
-/// per-launch entropy (the clock in nanoseconds, the process id, the thread id
-/// and a heap address, i.e. ASLR). It is not a CSPRNG draw, and no security
-/// property here rests on it being one: ADR-015 decision 3 states plainly that
-/// the name travels on the helper's command line and is therefore *not* a
-/// secret. Unguessability only defends against an attacker who cannot read
-/// command lines; the DACL and `FILE_FLAG_FIRST_PIPE_INSTANCE` on the helper's
-/// side defend against one who can. The name's real job is collision avoidance
-/// between concurrent launches, and this delivers that.
+/// The bits are a direct draw from the platform CSPRNG. No security property
+/// rests on that: the name travels on the helper's command line and is
+/// therefore *not* a secret. Unguessability only defends against an attacker
+/// who cannot read command lines; the DACL and `FILE_FLAG_FIRST_PIPE_INSTANCE`
+/// on the helper's side defend against one who can. The name's real job is
+/// collision avoidance between concurrent launches. The draw is a CSPRNG one
+/// so that the ADR's description and the code agree, not because a weaker
+/// source would be unsafe.
 pub fn new_pipe_name() -> String {
-    format!(
-        "{PIPE_NAME_PREFIX}{:016x}{:016x}",
-        entropy_u64(0),
-        entropy_u64(1)
-    )
-}
-
-fn entropy_u64(salt: u64) -> u64 {
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(salt);
-    hasher.write_u32(std::process::id());
-    hasher.write_u128(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0),
-    );
-    std::thread::current().id().hash(&mut hasher);
-    // A live heap address: under ASLR this differs per process, and it costs
-    // nothing to fold in.
-    let probe = Box::new(0u8);
-    hasher.write_usize(probe.as_ref() as *const u8 as usize);
-    hasher.finish()
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).unwrap_or_else(|err| panic!("the OS CSPRNG is unavailable: {err}"));
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{PIPE_NAME_PREFIX}{hex}")
 }
 
 /// Whether `name` is one this build would have produced. Used to assert the

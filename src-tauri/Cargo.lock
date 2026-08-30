@@ -2326,6 +2326,7 @@ name = "omnispace"
 version = "1.0.0-rc.1"
 dependencies = [
  "apple-native-keyring-store",
+ "getrandom 0.3.4",
  "keyring-core",
  "omnispace-helper",
  "reqwest",
