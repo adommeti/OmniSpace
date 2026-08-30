@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { act } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act, type ComponentProps } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SelectionOperations, useOperationEvents } from "@/features/operations";
 import { OperationItemsTable } from "@/features/operations/components/OperationItemsTable";
@@ -53,7 +53,7 @@ async function selectionFrom(
  * under the same `QueryClientProvider`, is what lets `backend.tick()` reach
  * the component's `useOperation` cache entry without a 15s poll.
  */
-function OperationsHarness(props: { items: readonly OperationItemRef[]; initiatedBy: string }) {
+function OperationsHarness(props: ComponentProps<typeof SelectionOperations>) {
   useOperationEvents();
   return <SelectionOperations {...props} />;
 }
@@ -436,6 +436,11 @@ describe("file operations", () => {
     });
     await backend.executeOperation(blocker.operationId); // left running, never ticked
 
+    // Spied after the blocker's own setup calls, so this counts only what
+    // the UI below triggers: proof that the retry reuses the preview the
+    // blocked confirmation already had, rather than asking for a new one.
+    const previewSpy = vi.spyOn(backend, "previewOperation");
+
     const items = await selectionFrom(backend, "scan-completed-01", 1);
     const user = userEvent.setup();
     renderWithProviders(
@@ -472,9 +477,42 @@ describe("file operations", () => {
     expect(screen.queryByText(/wait for the running file operation to finish/i)).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
 
+    // One preview for the whole flow: the blocked confirmation and its retry
+    // shared it, rather than the retry asking the backend for a fresh one.
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+
     const journal = await backend.listOperations();
     expect(journal).toHaveLength(2);
     expect(journal.map((r) => r.kind.kind)).toEqual(["permanentDelete", "quarantine"]);
+    backend.dispose();
+  });
+
+  /**
+   * Regression: a local-drive row's `share` is `null`, so keying rows on
+   * `row.share ?? row.root` keys the row on the very field `onChange` edits.
+   * Every keystroke would then change the key, React would remount the row's
+   * `<Input>`, and focus (and everything typed) would be lost.
+   */
+  it("keeps focus while editing a local quarantine root", async () => {
+    const backend = mock();
+    const items = await selectionFrom(backend, "scan-completed-01", 1);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+    const dialog = await screen.findByRole("dialog");
+    const localRow = await within(dialog).findByRole("textbox", {
+      name: "Quarantine folder for Local drive",
+    });
+
+    await user.clear(localRow);
+    await user.type(localRow, "C:\\Quarantine");
+
+    expect(localRow).toHaveValue("C:\\Quarantine");
+    expect(localRow).toHaveFocus();
     backend.dispose();
   });
 

@@ -185,6 +185,9 @@ export function SelectionOperations({
   }
 
   const openPrompt = (kind: OperationKindId) => {
+    // A stale error from a previous attempt (any kind) should not linger
+    // once the user starts a fresh one.
+    setError(null);
     switch (kind) {
       case "copy":
       case "move":
@@ -194,7 +197,6 @@ export function SelectionOperations({
       case "rename":
         return setPrompt({ kind, value: "" });
       case "quarantine":
-        setError(null);
         return resolveRoots.mutate([...items], {
           onSuccess: (rows) => setPrompt({ kind: "quarantine", rows }),
           onError: (e) =>
@@ -361,7 +363,12 @@ export function SelectionOperations({
           {prompt && prompt.kind === "quarantine" && (
             <div className="flex flex-col gap-3">
               {prompt.rows.map((row, index) => (
-                <div key={row.share ?? row.root} className="flex flex-col gap-1.5">
+                // Keyed on `index`, not `row.share ?? row.root`: rows are
+                // fixed-length and never reorder while the prompt is open,
+                // but `row.root` is exactly what this row's `onChange`
+                // edits -- keying on it would remount the `<Input>` (and
+                // drop focus and the keystroke) on every character typed.
+                <div key={index} className="flex flex-col gap-1.5">
                   <div className="flex items-center gap-2">
                     <Label htmlFor={`quarantine-root-${index}`}>{shareLabel(row)}</Label>
                     {row.suggested && (
@@ -421,6 +428,9 @@ export function SelectionOperations({
           if (open) return;
           if (pending) discard.mutate(pending.operationId);
           setPending(null);
+          // Otherwise a dismissed "blocked" confirmation would strand its
+          // alert under the toolbar with no dialog left to show it in.
+          setError(null);
           // A queued preview is only ever shown once its predecessor has
           // already reached a terminal state (see the `awaiting` effect
           // above), so dismissing it can move on immediately -- there is
