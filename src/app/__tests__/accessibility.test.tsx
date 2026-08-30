@@ -84,17 +84,16 @@ describe("accessibility: major routes at 1280px", () => {
 });
 
 /**
- * Raised from the 5s default: the errors view renders 25 rows x 4 columns and
- * axe then walks that whole subtree, which measures 5.5-5.8s on an idle machine
- * and more under parallel load. The work is genuine, not a hang — a tighter
- * limit just makes the suite fail based on how busy the CPU is.
+ * Kept above the 5s default for the self-hosted Linux runner only. The same
+ * suite measured 16.5s on a developer Mac and 183s there, an order of magnitude
+ * apart, and the workspace views are the largest DOMs axe sees.
  *
- * Raised again, from 20s, once the suite moved to the self-hosted Linux runner.
- * The measurement that forced it: the same 249 tests take 16.5s on a developer
- * Mac and 183s there, an order of magnitude apart, and "workspace errors" — the
- * single heaviest scan — was the one test that crossed 20s. It failed that way
- * on main before this branch existed. 60s is still nowhere near a hang: the
- * test completes in under 10s even on the slow machine.
+ * The cost this limit was originally sized for is gone: "workspace errors"
+ * measured 5.6s in isolation because axe generated a unique CSS selector for
+ * every passing node of a 200-row table (see `resultTypes` in `test/axe.ts`);
+ * with that off it measures 0.8s on the same machine. The override stays
+ * because the slow runner has not been re-measured since, not because the
+ * work still needs it — a hang here still fails well inside one minute.
  */
 const WORKSPACE_TIMEOUT_MS = 60_000;
 

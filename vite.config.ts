@@ -39,11 +39,22 @@ export default defineConfig({
     globals: true,
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
-    // Vitest's 5s default is a wall-clock limit, and these are integration-style
-    // tests: they mount whole routes in jsdom and run axe over the result. Their
-    // own work is 2-3s, but under full parallel load they inflate past 5s and
-    // fail based on how busy the CPU is rather than on anything in the code.
-    // 15s still catches a genuine hang while surviving a loaded CI runner.
+    // Every test file is a jsdom + React process, and vitest's default is one
+    // worker per core (cores - 1). Measured on an 18-core machine under the
+    // same background load, same 260 tests:
+    //   17 workers: 14.9s wall, 80.9s of test CPU, 9 tests over 2s
+    //    8 workers: 13.4s wall, 46.2s of test CPU, 1 test over 2s
+    //    4 workers: 17.9s wall, 29.5s of test CPU, 0 tests over 2s
+    // Full parallelism was not buying wall time; it was doubling CPU through
+    // contention and inflating single tests 3-5x past their isolated cost,
+    // which is what tripped the wall-clock timeout on loaded runners. Half the
+    // cores keeps the wall time and takes most of the inflation away; a
+    // fraction so a small CI runner gets the same ratio, not a fixed count.
+    maxWorkers: "50%",
+    // Wall-clock limit, kept above the 5s default for the self-hosted Linux
+    // runner, which has measured an order of magnitude slower than a developer
+    // machine on the same suite. The heaviest single test now costs 1.4s in
+    // isolation; 15s still fails a genuine hang promptly.
     testTimeout: 15_000,
     include: ["src/**/*.{test,spec}.{ts,tsx}"],
     coverage: {
