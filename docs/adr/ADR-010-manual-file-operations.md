@@ -147,8 +147,8 @@ shown in the prompt while the field stays usable.
 as before, whether it was typed or picked. Decision 8 stands: the picker feeds
 the plan a string, it does not reserve or create anything, and the preview
 remains the only thing the user confirms. The start directory is chosen by a
-`start_dir` chain that is pure apart from the `is_dir` probe on the typed
-value — current field value if it is an existing directory, then the relevant
+`start_dir` chain that is pure apart from the `is_dir` probe — current
+field value if it is an existing directory, then the relevant
 Settings default, then the OS default — so the frontend never checks the
 filesystem to decide where a dialog opens. For the archive
 save dialog, the frontend sends `start_in` as a single `<folder>\<name>.zip`
