@@ -209,15 +209,18 @@ export function SelectionOperations({
 
   const blocked = disabledReason !== undefined;
   const single = items.length === 1;
-  /** A multi-share quarantine still has shares left to preview or start. */
-  const busy = awaiting !== null || queue.length > 0;
-  const disabled =
-    blocked ||
-    items.length === 0 ||
+  /**
+   * A plan is in flight, or a multi-share quarantine still has shares left to
+   * preview or start. Clearing the selection now would unmount this component
+   * and orphan whatever is mid-request.
+   */
+  const busy =
+    awaiting !== null ||
+    queue.length > 0 ||
     preview.isPending ||
     execute.isPending ||
-    resolveRoots.isPending ||
-    busy;
+    resolveRoots.isPending;
+  const disabled = blocked || items.length === 0 || busy;
   /** Rows the caller knows about even when none of them are on the current page. */
   const count = selectedCount ?? items.length;
 
