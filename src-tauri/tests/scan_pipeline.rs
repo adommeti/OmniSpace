@@ -39,6 +39,22 @@ use omnispace_lib::AppResult;
 /// every test binary at once and has taken past a minute for a single scan.
 const WAIT: Duration = Duration::from_secs(180);
 
+/// Poll until `predicate` holds, bounded by [`WAIT`]. Tests that need a scan
+/// to be in a particular state wait for that state rather than sleeping a
+/// fixed interval and hoping the scheduler agreed: a sleep is a race in both
+/// directions on a runner that is either slower or faster than the one the
+/// interval was tuned on.
+fn wait_for(mut predicate: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if predicate() {
+            return true;
+        }
+        sleep(Duration::from_millis(5));
+    }
+    false
+}
+
 /// `PipelineMetrics::peak_queue_depth` counts a message from the moment the
 /// scanner commits to sending it (before the channel handoff) until the writer
 /// has *received and uncounted* it, so it may read `queue_capacity_batches + 2`:
@@ -339,7 +355,7 @@ fn cancelling_one_scan_does_not_affect_others() {
         Arc::clone(&events) as Arc<dyn ScanEventSink>,
     );
 
-    // Big enough that a cancellation 100 ms in always lands mid-flight, and
+    // Big enough that the cancellation below always lands mid-flight, and
     // big enough that the SQLite writer — not the generator — is the
     // bottleneck, which is what keeps the bounded channel saturated.
     let cancelled_spec = spec_with_files(11, 100_000);
@@ -362,7 +378,16 @@ fn cancelling_one_scan_does_not_affect_others() {
     .unwrap()
     .scan_id;
 
-    sleep(Duration::from_millis(100));
+    // The partial-tree assertion further down needs at least one batch on
+    // disk before the cancel lands. Wait for that, not for a fixed interval:
+    // on a loaded runner 100 ms was not always enough for the first commit.
+    assert!(
+        wait_for(|| {
+            let s = manager.snapshot(&cancelled).unwrap();
+            s.state == ScanState::Running && s.progress.records_committed > 0
+        }),
+        "the scan must be live with a committed batch before it is cancelled"
+    );
     assert_eq!(
         manager.cancel(&cancelled).unwrap(),
         ScanState::Cancelling,
@@ -461,7 +486,7 @@ fn queries_are_served_while_a_scan_is_running() {
     .scan_id;
 
     let query = SqliteQueryService::new(dirs.clone());
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + WAIT;
     let mut observed = None;
     while Instant::now() < deadline {
         let state = manager.snapshot(&scan_id).unwrap().state;
@@ -875,21 +900,18 @@ fn concurrency_limit_and_budget_queueing() {
         .unwrap()
         .scan_id;
 
-        let deadline = Instant::now() + Duration::from_millis(2_000);
-        let mut both_running = false;
-        while Instant::now() < deadline {
-            let a = manager.snapshot(&first).unwrap();
-            let b = manager.snapshot(&second).unwrap();
-            if a.state == ScanState::Running && b.state == ScanState::Running {
-                assert_eq!(a.workers, 1, "no scan takes more than its fair share");
-                assert_eq!(b.workers, 1);
-                assert_eq!(a.requested_workers, 2);
-                both_running = true;
-                break;
-            }
-            sleep(Duration::from_millis(5));
-        }
-        assert!(both_running, "both scans must make progress simultaneously");
+        assert!(
+            wait_for(|| {
+                manager.snapshot(&first).unwrap().state == ScanState::Running
+                    && manager.snapshot(&second).unwrap().state == ScanState::Running
+            }),
+            "both scans must make progress simultaneously"
+        );
+        let a = manager.snapshot(&first).unwrap();
+        let b = manager.snapshot(&second).unwrap();
+        assert_eq!(a.workers, 1, "no scan takes more than its fair share");
+        assert_eq!(b.workers, 1);
+        assert_eq!(a.requested_workers, 2);
         let workers = manager.governor().snapshot().metadata_workers;
         assert_eq!(workers.in_use, 2);
         assert_eq!(workers.available, 0, "the budget is never over-committed");
@@ -932,7 +954,11 @@ fn concurrency_limit_and_budget_queueing() {
         .unwrap()
         .scan_id;
 
-        sleep(Duration::from_millis(100));
+        // The holder must actually own the only slot before "still queued" means
+        // anything; until it is Running the second scan is queued trivially.
+        assert!(wait_for(
+            || manager.snapshot(&holder).unwrap().state == ScanState::Running
+        ));
         assert_eq!(manager.snapshot(&queued).unwrap().state, ScanState::Queued);
         manager.cancel(&queued).unwrap();
         assert_eq!(manager.wait(&queued, WAIT), Some(ScanState::Cancelled));
