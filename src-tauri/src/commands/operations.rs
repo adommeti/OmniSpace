@@ -203,6 +203,29 @@ fn configured_default(kind: DestinationPickKind, settings: &AppSettings) -> Opti
     }
 }
 
+/// The file-name half of an archive `start_in`. The frontend sends
+/// `<folder>\<selection>.zip` so the save dialog can open in the folder with
+/// the name filled in; a value that is not a `.zip` file is a folder only.
+/// Split manually on `\` or `/` rather than `Path::file_name`: on macOS `\`
+/// is not a path separator, so `Path::file_name` would return a Windows-style
+/// `start_in` unsplit.
+fn archive_file_name(start_in: Option<&str>) -> Option<String> {
+    let name = start_in?.rsplit(['\\', '/']).next()?;
+    if name.to_ascii_lowercase().ends_with(".zip") {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+/// The folder half of an archive `start_in` once the file name has been
+/// split off: everything before the last separator, or `None` if there is
+/// no separator (a bare file name with no folder).
+fn archive_start_dir(start_in: &str) -> Option<&str> {
+    let idx = start_in.rfind(['\\', '/'])?;
+    Some(&start_in[..idx])
+}
+
 fn picked_to_string(picked: tauri_plugin_dialog::FilePath) -> AppResult<String> {
     let path = picked.into_path().map_err(|e| {
         AppError::validation(
@@ -326,10 +349,19 @@ pub async fn pick_destination<R: tauri::Runtime>(
     kind: DestinationPickKind,
     start_in: Option<String>,
 ) -> AppResult<Option<String>> {
+    let file_name = match kind {
+        DestinationPickKind::Archive => archive_file_name(start_in.as_deref()),
+        DestinationPickKind::Folder => None,
+    };
+    let folder_start_in = match (&file_name, &start_in) {
+        (Some(_), Some(s)) => archive_start_dir(s).map(str::to_string),
+        _ => start_in,
+    };
+
     let directory = blocking(&state, move |s| {
         let settings = crate::commands::settings::get(s)?;
         Ok(start_dir(
-            start_in.as_deref(),
+            folder_start_in.as_deref(),
             configured_default(kind, &settings),
         ))
     })
@@ -343,7 +375,7 @@ pub async fn pick_destination<R: tauri::Runtime>(
         DestinationPickKind::Folder => dialog.blocking_pick_folder(),
         DestinationPickKind::Archive => dialog
             .add_filter("ZIP archive", &["zip"])
-            .set_file_name("archive.zip")
+            .set_file_name(file_name.as_deref().unwrap_or("archive.zip"))
             .blocking_save_file(),
     };
     let Some(picked) = picked else {
@@ -549,5 +581,34 @@ mod tests {
             DestinationPickKind::Archive
         );
         assert!(serde_json::from_str::<DestinationPickKind>("\"file\"").is_err());
+    }
+
+    #[test]
+    fn archive_file_name_is_taken_from_a_zip_start_in() {
+        assert_eq!(
+            archive_file_name(Some("D:\\out\\report.zip")),
+            Some("report.zip".to_string())
+        );
+        assert_eq!(
+            archive_file_name(Some("report.zip")),
+            Some("report.zip".to_string())
+        );
+        assert_eq!(archive_file_name(Some("D:\\out")), None);
+        assert_eq!(archive_file_name(Some("D:\\out\\")), None);
+        assert_eq!(archive_file_name(None), None);
+        assert_eq!(
+            archive_file_name(Some("/Users/me/out/report.zip")),
+            Some("report.zip".to_string())
+        );
+    }
+
+    #[test]
+    fn archive_start_dir_is_everything_before_the_last_separator() {
+        assert_eq!(archive_start_dir("D:\\out\\report.zip"), Some("D:\\out"));
+        assert_eq!(
+            archive_start_dir("/Users/me/out/report.zip"),
+            Some("/Users/me/out")
+        );
+        assert_eq!(archive_start_dir("report.zip"), None);
     }
 }
