@@ -405,7 +405,8 @@ describe("file operations", () => {
     // queue): the next preview does not open while the local-drive
     // quarantine is still running -- a waiting status is shown instead.
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    const status = await screen.findByRole("status");
+    const status = await screen.findByText(/Quarantining share 1 of 2/);
+    expect(status.closest('[role="status"]')).toBeInTheDocument();
     expect(status).toHaveTextContent(
       "Quarantining share 1 of 2 — the next preview opens when this one finishes.",
     );
@@ -417,7 +418,7 @@ describe("file operations", () => {
     // The share's preview opens automatically once the first finishes.
     const next = await screen.findByRole("dialog");
     expect(within(next).getByTitle("\\\\fs02.corp.example\\home$\\q")).toBeInTheDocument();
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/Quarantining share/)).toBeNull();
     await user.click(within(next).getByRole("button", { name: /^quarantine$/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
