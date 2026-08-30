@@ -75,11 +75,16 @@ export const IMPORTED_SCAN_DISABLED_REASON =
  * reliably read content a live region was created with, so the message is
  * filled in a moment later, once mounted.
  */
-function SelectionAnnouncer() {
+function SelectionAnnouncer({ blocked }: { blocked: boolean }) {
   const [message, setMessage] = useState("");
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the region must start empty (see the doc comment above) and this is what fills it, once, right after mount -- not a value derivable from render.
-    setMessage("Selection actions available.");
+    setMessage(
+      blocked
+        ? "Selection actions unavailable for this selection."
+        : "Selection actions available.",
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- deliberately the mount-time value of `blocked` only: the announcement fires once, right after mount (see the doc comment above), and must not re-fire (or change) if the selection is blocked or unblocked later while the bar stays mounted.
   }, []);
   return (
     <div role="status" aria-live="polite" className="sr-only">
@@ -132,6 +137,15 @@ interface SelectionOperationsProps {
   groupCount?: number;
   /** Renders a Clear button when provided. */
   onClear?: () => void;
+  /**
+   * Selected rows the caller knows about when not all are on screen (e.g. a
+   * selection that spans a page the explorer isn't currently showing);
+   * defaults to `items.length`. Used for the "N selected" summary and
+   * whether the bar renders at all, so the bar (and Clear) stay reachable
+   * even while `items` itself is empty because nothing selected is on the
+   * current page.
+   */
+  selectedCount?: number;
 }
 
 function shareLabel(entry: QuarantineRootEntry): string {
@@ -163,6 +177,7 @@ export function SelectionOperations({
   selectedBytes,
   groupCount,
   onClear,
+  selectedCount,
 }: SelectionOperationsProps) {
   const capabilities = useOperationCapabilities(contextPath ?? null);
   const settings = useAppSettings();
@@ -194,13 +209,17 @@ export function SelectionOperations({
 
   const blocked = disabledReason !== undefined;
   const single = items.length === 1;
+  /** A multi-share quarantine still has shares left to preview or start. */
+  const busy = awaiting !== null || queue.length > 0;
   const disabled =
     blocked ||
     items.length === 0 ||
     preview.isPending ||
     execute.isPending ||
     resolveRoots.isPending ||
-    awaiting !== null;
+    busy;
+  /** Rows the caller knows about even when none of them are on the current page. */
+  const count = selectedCount ?? items.length;
 
   const defaults = settings.data?.operations;
   const collisionPolicy = defaults?.collisionPolicy ?? DEFAULT_COLLISION_POLICY;
@@ -252,7 +271,7 @@ export function SelectionOperations({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `advance` closes over `queue`, which is exactly what must stay fresh here; adding it would re-run this effect (and risk re-advancing) on every unrelated plan/queue change instead of only when the awaited record turns terminal.
   }, [awaiting, awaitedOperation.data]);
 
-  if (items.length === 0) return null;
+  if (count === 0) return null;
 
   const openPrompt = (kind: OperationKindId) => {
     // A stale error from a previous attempt (any kind) should not linger
@@ -341,7 +360,7 @@ export function SelectionOperations({
       ? ""
       : ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`;
   const summary = [
-    `${formatCount(items.length)} selected${scope}`,
+    `${formatCount(count)} selected${scope}`,
     ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
   ].join(" · ");
 
@@ -356,12 +375,12 @@ export function SelectionOperations({
     >
       <span className="font-medium">{summary}</span>
       {onClear && (
-        <Button variant="ghost" size="sm" className="ml-auto h-7" onClick={onClear}>
+        <Button variant="ghost" size="sm" className="ml-auto h-7" disabled={busy} onClick={onClear}>
           <X aria-hidden="true" /> Clear
         </Button>
       )}
       <div className="basis-full" />
-      <SelectionAnnouncer />
+      <SelectionAnnouncer blocked={blocked} />
       {blocked ? (
         <p className="text-muted-foreground text-xs">
           File operations are disabled: {disabledReason}

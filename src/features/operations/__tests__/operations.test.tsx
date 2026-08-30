@@ -401,15 +401,18 @@ describe("file operations", () => {
     const share = await selectionFrom(backend, "scan-errors-01", 1);
     const user = userEvent.setup();
     const onStarted = vi.fn();
+    const onClear = vi.fn();
     renderWithProviders(
       <OperationsHarness
         items={[...local, ...share]}
         initiatedBy="test selection"
         onStarted={onStarted}
+        onClear={onClear}
       />,
       backend,
     );
     const bar = await screen.findByRole("group", { name: "File operations" });
+    const region = screen.getByRole("region", { name: "Selection actions" });
     await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
 
     const dialog = await screen.findByRole("dialog");
@@ -447,6 +450,9 @@ describe("file operations", () => {
     // selection this bar acts on must not be released yet, or the second
     // share would never get previewed.
     expect(onStarted).not.toHaveBeenCalled();
+    // Clearing mid-batch would abandon the queued second share, so Clear is
+    // locked for the same reason the action buttons are.
+    expect(within(region).getByRole("button", { name: /clear/i })).toBeDisabled();
 
     const [firstRecord] = await backend.listOperations();
     if (!firstRecord) throw new Error("expected the local-drive operation to be recorded");
@@ -461,6 +467,8 @@ describe("file operations", () => {
 
     // Only now -- once the last share has started -- is the selection released.
     expect(onStarted).toHaveBeenCalledTimes(1);
+    // Nothing is left queued or awaiting, so Clear works again.
+    expect(within(region).getByRole("button", { name: /clear/i })).toBeEnabled();
 
     const journal = await backend.listOperations();
     expect(journal).toHaveLength(2);
