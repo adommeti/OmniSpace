@@ -14,6 +14,7 @@
 
 pub mod engine;
 mod mock;
+mod sid_cache;
 
 use std::fmt;
 
@@ -21,6 +22,7 @@ pub use engine::{
     enrich_owners, OwnerEnrichmentConfig, OwnerEnrichmentOutcome, OwnerProgress, PHASE_OWNER,
 };
 pub use mock::{MockOwnerEnricher, MockSidResolver};
+pub use sid_cache::{SidNameCache, SID_NAME_CACHE_CAPACITY};
 
 /// A failed owner lookup for one object. Preserved as a `scan_errors` row
 /// with `phase = "owner"`; never aborts the pass.

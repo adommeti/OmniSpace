@@ -12,7 +12,6 @@
 //! Signatures verified against `windows` 0.62.2 sources and Microsoft Learn.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use windows::core::{PCWSTR, PWSTR};
@@ -27,7 +26,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::READ_CONTROL;
 
-use crate::enrichment::{OwnerEnricher, OwnerLookupError, SidResolver};
+use crate::enrichment::{OwnerEnricher, OwnerLookupError, SidNameCache, SidResolver};
 
 use super::path::WinPath;
 use super::win32::{os_error, OwnedHandle};
@@ -113,14 +112,28 @@ impl OwnerEnricher for Win32OwnerEnricher {
 /// resolved and definitively unresolved (`ERROR_NONE_MAPPED`) SIDs.
 /// Transient failures (unreachable domain controller) are not cached so a
 /// later scan can retry.
+///
+/// The cache is keyed per principal, never per file, and is capped by
+/// [`SidNameCache`] (issue #49). The lock is released before the
+/// `LookupAccountSidW` call so a slow domain controller cannot serialise
+/// the enrichment workers.
 #[derive(Debug, Default)]
 pub struct Win32SidResolver {
-    cache: Mutex<HashMap<String, Option<String>>>,
+    cache: Mutex<SidNameCache>,
 }
 
 impl Win32SidResolver {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Entries dropped because more distinct principals were met than the
+    /// cache holds. See [`SidNameCache::evictions`].
+    pub fn cache_evictions(&self) -> u64 {
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .evictions()
     }
 
     fn lookup(sid_text: &str) -> Result<Option<String>, OwnerLookupError> {
@@ -198,8 +211,9 @@ impl SidResolver for Win32SidResolver {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(sid)
+            .cloned()
         {
-            return Ok(hit.clone());
+            return Ok(hit);
         }
         let resolved = Self::lookup(sid)?;
         self.cache
