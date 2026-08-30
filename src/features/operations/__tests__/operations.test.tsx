@@ -5,21 +5,23 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SelectionOperations, useOperationEvents } from "@/features/operations";
 import { OperationItemsTable } from "@/features/operations/components/OperationItemsTable";
-import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
+import { createMockBackend, type MockBackendOptions, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import type { OperationItemRef } from "@/lib/tauri";
+import { AppErrorException } from "@/lib/tauri";
 import { installMatchMedia } from "@/test/match-media";
 
 import { renderApp, renderWithProviders } from "@/features/explorer/__tests__/helpers";
 
 const NOW = new Date("2026-08-16T10:00:00Z");
 
-function mock() {
+function mock(options: Partial<MockBackendOptions> = {}) {
   return createMockBackend({
     tickMs: null,
     latencyMs: 0,
     now: () => NOW,
     storage: memoryStorage(),
+    ...options,
   });
 }
 
@@ -529,6 +531,273 @@ describe("file operations", () => {
     const dialog = await screen.findByRole("dialog");
     await within(dialog).findByRole("textbox", { name: "Quarantine folder for Local drive" });
     expect(within(dialog).queryByText(/one per share/)).toBeNull();
+    backend.dispose();
+  });
+});
+
+describe("destination picker in the prompt", () => {
+  beforeEach(() => installMatchMedia(1920));
+
+  async function openPrompt(
+    backend: ReturnType<typeof mock>,
+    user: ReturnType<typeof userEvent.setup>,
+    button: RegExp,
+    props: { contextPath?: string; count?: number } = {},
+  ) {
+    const items = await selection(backend, props.count ?? 2);
+    renderWithProviders(
+      <SelectionOperations
+        items={items}
+        initiatedBy="test selection"
+        contextPath={props.contextPath}
+      />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: button }));
+    return screen.findByRole("dialog");
+  }
+
+  it("replaces the path with what the folder picker returns, and submits it", async () => {
+    const pickDestination = vi.fn(() => "D:\\picked");
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+
+    const field = within(prompt).getByLabelText("Path");
+    await waitFor(() => expect(field).toHaveValue("D:\\picked"));
+    await user.click(within(prompt).getByRole("button", { name: /^copy$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    expect(within(preview).getByText("D:\\picked")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("returns focus to the field after a pick", async () => {
+    const pickDestination = vi.fn(() => "D:\\picked");
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+
+    const field = within(prompt).getByLabelText("Path");
+    await waitFor(() => expect(field).toHaveValue("D:\\picked"));
+    expect(field).toHaveFocus();
+    backend.dispose();
+  });
+
+  it("opens the picker where the user has typed", async () => {
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^move$/i);
+
+    await user.type(within(prompt).getByLabelText("Path"), "D:\\typed");
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledWith("folder", "D:\\typed"));
+    backend.dispose();
+  });
+
+  it("opens the picker at the prefilled default when nothing has been typed", async () => {
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^quarantine$/i, {
+      contextPath: "D:\\data\\a.bin",
+    });
+
+    const field = await within(prompt).findByRole("textbox", {
+      name: "Quarantine folder for Local drive",
+    });
+    const prefilled = (field as HTMLInputElement).value;
+    expect(prefilled).not.toBe("");
+    await user.clear(field);
+    await user.click(
+      within(prompt).getByRole("button", { name: "Edit quarantine folder for Local drive" }),
+    );
+
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledWith("folder", prefilled));
+    backend.dispose();
+  });
+
+  it("picks into just the second row of a two-share quarantine prompt", async () => {
+    const pickDestination = vi.fn(() => "\\\\fs02.corp.example\\home$\\picked");
+    const backend = mock({ pickDestination });
+    const settings = await backend.getAppSettings();
+    await backend.updateAppSettings({
+      ...settings,
+      smbQuarantine: {
+        shares: [
+          { share: "\\\\fs02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" },
+        ],
+      },
+    });
+    const local = await selectionFrom(backend, "scan-completed-01", 1);
+    const share = await selectionFrom(backend, "scan-errors-01", 1);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={[...local, ...share]} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+
+    const dialog = await screen.findByRole("dialog");
+    const localRow = await within(dialog).findByRole("textbox", {
+      name: "Quarantine folder for Local drive",
+    });
+    const shareRow = within(dialog).getByRole("textbox", {
+      name: "Quarantine folder for \\\\fs02.corp.example\\home$",
+    });
+    expect(localRow).toHaveValue("C:\\.omnispace-quarantine");
+    expect(shareRow).toHaveValue("\\\\fs02.corp.example\\home$\\q");
+
+    await user.click(
+      within(dialog).getByRole("button", {
+        name: "Edit quarantine folder for \\\\fs02.corp.example\\home$",
+      }),
+    );
+
+    await waitFor(() => expect(shareRow).toHaveValue("\\\\fs02.corp.example\\home$\\picked"));
+    expect(pickDestination).toHaveBeenCalledWith("folder", "\\\\fs02.corp.example\\home$\\q");
+    expect(localRow).toHaveValue("C:\\.omnispace-quarantine");
+    backend.dispose();
+  });
+
+  it("leaves a typed path untouched when the picker is cancelled", async () => {
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    const field = within(prompt).getByLabelText("Path");
+    await user.type(field, "D:\\typed");
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledTimes(1));
+    expect(field).toHaveValue("D:\\typed");
+    expect(within(prompt).getByRole("button", { name: /^copy$/i })).toBeEnabled();
+    backend.dispose();
+  });
+
+  it("shows a picker failure in the prompt and still accepts a typed path", async () => {
+    const pickDestination = vi.fn(() => {
+      throw new AppErrorException({
+        code: "DIALOG_FAILED",
+        category: "internal",
+        message: "The system dialog could not be opened.",
+        retryable: true,
+      });
+    });
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+    const alert = await within(prompt).findByRole("alert");
+    expect(alert).toHaveTextContent("The system dialog could not be opened.");
+
+    const field = within(prompt).getByLabelText("Path");
+    expect(field).toBeEnabled();
+    await user.type(field, "D:\\out");
+    await user.click(within(prompt).getByRole("button", { name: /^copy$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    expect(within(preview).getByText("D:\\out")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("clears a stale picker error once a new pick starts", async () => {
+    const pickDestination = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new AppErrorException({
+          code: "DIALOG_FAILED",
+          category: "internal",
+          message: "The system dialog could not be opened.",
+          retryable: true,
+        });
+      })
+      .mockImplementationOnce(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+    await within(prompt).findByRole("alert");
+
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledTimes(2));
+    expect(within(prompt).queryByRole("alert")).toBeNull();
+    backend.dispose();
+  });
+
+  it("still refuses an empty path: the picker does not bypass validation", async () => {
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /^copy$/i);
+
+    await user.clear(within(prompt).getByLabelText("Path"));
+    await user.click(within(prompt).getByRole("button", { name: "Edit destination folder" }));
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledTimes(1));
+
+    expect(within(prompt).getByRole("button", { name: /^copy$/i })).toBeDisabled();
+    expect(await backend.listOperations()).toEqual([]);
+    backend.dispose();
+  });
+
+  it("asks the save dialog for <selection>.zip inside the typed folder", async () => {
+    const pickDestination = vi.fn(() => "D:\\out\\report.zip");
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /archive/i, {
+      contextPath: "D:\\data\\report.pdf",
+      count: 1,
+    });
+
+    await user.clear(within(prompt).getByLabelText("Path"));
+    await user.type(within(prompt).getByLabelText("Path"), "D:\\out");
+    await user.click(within(prompt).getByRole("button", { name: "Edit archive file" }));
+
+    await waitFor(() =>
+      expect(pickDestination).toHaveBeenCalledWith("archive", "D:\\out\\report.zip"),
+    );
+    await waitFor(() =>
+      expect(within(prompt).getByLabelText("Path")).toHaveValue("D:\\out\\report.zip"),
+    );
+    backend.dispose();
+  });
+
+  it("names a multi-item archive selection.zip", async () => {
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /archive/i, {
+      contextPath: "D:\\data\\report.pdf",
+      count: 3,
+    });
+
+    await user.clear(within(prompt).getByLabelText("Path"));
+    await user.click(within(prompt).getByRole("button", { name: "Edit archive file" }));
+
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledWith("archive", "selection.zip"));
+    backend.dispose();
+  });
+
+  it("offers no picker for rename", async () => {
+    const pickDestination = vi.fn(() => "D:\\never");
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const prompt = await openPrompt(backend, user, /rename/i, { count: 1 });
+
+    expect(within(prompt).getByLabelText("New name")).toBeVisible();
+    expect(within(prompt).queryByRole("button", { name: /^edit/i })).toBeNull();
+    expect(pickDestination).not.toHaveBeenCalled();
     backend.dispose();
   });
 });

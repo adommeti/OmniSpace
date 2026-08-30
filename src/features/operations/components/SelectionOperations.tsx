@@ -1,5 +1,5 @@
 import { Archive, Copy, FolderInput, PencilLine, ShieldAlert, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +24,7 @@ import type {
 } from "@/lib/tauri";
 import { DEFAULT_COLLISION_POLICY, OPERATION_LABELS } from "@/lib/tauri";
 
+import { archiveFileName, pickerKindFor, pickerStartIn } from "../destination";
 import {
   useDiscardOperationPreview,
   useExecuteOperation,
@@ -32,6 +33,7 @@ import {
   usePreviewOperation,
   useResolveQuarantineRoots,
 } from "../hooks";
+import { DestinationPickerButton } from "./DestinationPickerButton";
 import { OperationPreviewDialog } from "./OperationPreviewDialog";
 
 /** Actions that need a destination path before they can be previewed. */
@@ -47,12 +49,21 @@ const NEEDS_DESTINATION: Partial<Record<OperationKindId, { title: string; hint: 
 };
 
 /**
+ * One quarantine prompt row, plus what the field opened with so the picker
+ * can start there again once the user clears what they typed.
+ */
+type QuarantineRow = QuarantineRootEntry & { readonly prefilled: string };
+
+/**
  * One prompt at a time. Single-value kinds hold `value`; quarantine holds one
  * editable root per share (spec §2), each with the items on that share.
+ * `prefilled` is what the field (or row) opened with -- not necessarily what
+ * it holds now -- so the picker still has somewhere sensible to start after
+ * the user clears it.
  */
 type Prompt =
-  | { kind: "copy" | "move" | "archiveZip" | "rename"; value: string }
-  | { kind: "quarantine"; rows: QuarantineRootEntry[] };
+  | { kind: "copy" | "move" | "archiveZip" | "rename"; value: string; prefilled: string }
+  | { kind: "quarantine"; rows: QuarantineRow[] };
 
 interface SelectionOperationsProps {
   items: readonly OperationItemRef[];
@@ -114,6 +125,10 @@ export function SelectionOperations({
   /** How many plans the current queued batch started with, for "k of N". */
   const [batchSize, setBatchSize] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  /** A failed native dialog, shown inside the prompt; separate from `error`, which is preview/execute failures. */
+  const [pickError, setPickError] = useState<string | null>(null);
+  /** The single-value field, so a pick can return focus to it (disabling the picker button while it runs blurs the button to `body`). */
+  const destinationInputRef = useRef<HTMLInputElement>(null);
 
   const awaitedOperation = useOperation(awaiting);
 
@@ -188,17 +203,26 @@ export function SelectionOperations({
     // A stale error from a previous attempt (any kind) should not linger
     // once the user starts a fresh one.
     setError(null);
+    setPickError(null);
     switch (kind) {
       case "copy":
-      case "move":
-        return setPrompt({ kind, value: defaults?.copyMoveDestination ?? "" });
-      case "archiveZip":
-        return setPrompt({ kind, value: defaults?.archiveFolder ?? "" });
+      case "move": {
+        const prefilled = defaults?.copyMoveDestination ?? "";
+        return setPrompt({ kind, value: prefilled, prefilled });
+      }
+      case "archiveZip": {
+        const prefilled = defaults?.archiveFolder ?? "";
+        return setPrompt({ kind, value: prefilled, prefilled });
+      }
       case "rename":
-        return setPrompt({ kind, value: "" });
+        return setPrompt({ kind, value: "", prefilled: "" });
       case "quarantine":
         return resolveRoots.mutate([...items], {
-          onSuccess: (rows) => setPrompt({ kind: "quarantine", rows }),
+          onSuccess: (rows) =>
+            setPrompt({
+              kind: "quarantine",
+              rows: rows.map((row) => ({ ...row, prefilled: row.root })),
+            }),
           onError: (e) =>
             setError(
               e instanceof AppErrorException
@@ -249,6 +273,13 @@ export function SelectionOperations({
   };
 
   const promptCopy = prompt ? NEEDS_DESTINATION[prompt.kind] : undefined;
+  const picker = prompt ? pickerKindFor(prompt.kind) : null;
+
+  /** Cancel and a dismissal (Escape, outside click, the close button) both just close the prompt -- neither submits anything. */
+  const closePrompt = () => {
+    setPrompt(null);
+    setPickError(null);
+  };
 
   return (
     <>
@@ -338,7 +369,12 @@ export function SelectionOperations({
         </p>
       )}
 
-      <Dialog open={prompt !== null} onOpenChange={(open) => !open && setPrompt(null)}>
+      <Dialog
+        open={prompt !== null}
+        onOpenChange={(open) => {
+          if (!open) closePrompt();
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{promptCopy?.title ?? "Destination"}</DialogTitle>
@@ -349,15 +385,35 @@ export function SelectionOperations({
               <Label htmlFor="operation-destination">
                 {prompt.kind === "rename" ? "New name" : "Path"}
               </Label>
-              <Input
-                id="operation-destination"
-                value={prompt.value}
-                autoComplete="off"
-                onChange={(e) => setPrompt({ ...prompt, value: e.target.value })}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") submitPrompt();
-                }}
-              />
+              <div className="flex items-center gap-2">
+                <Input
+                  id="operation-destination"
+                  ref={destinationInputRef}
+                  value={prompt.value}
+                  autoComplete="off"
+                  onChange={(e) => setPrompt({ ...prompt, value: e.target.value })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") submitPrompt();
+                  }}
+                />
+                {picker && (
+                  <DestinationPickerButton
+                    kind={picker}
+                    startIn={pickerStartIn(
+                      picker,
+                      prompt.value,
+                      prompt.prefilled,
+                      archiveFileName(contextPath, items.length),
+                    )}
+                    onPickStart={() => setPickError(null)}
+                    onPicked={(path) => {
+                      setPrompt((p) => (p && p.kind !== "quarantine" ? { ...p, value: path } : p));
+                      destinationInputRef.current?.focus();
+                    }}
+                    onError={(e) => setPickError(e.message)}
+                  />
+                )}
+              </div>
             </div>
           )}
           {prompt && prompt.kind === "quarantine" && (
@@ -377,23 +433,45 @@ export function SelectionOperations({
                       </span>
                     )}
                   </div>
-                  <Input
-                    id={`quarantine-root-${index}`}
-                    aria-label={`Quarantine folder for ${shareLabel(row)}`}
-                    value={row.root}
-                    autoComplete="off"
-                    onChange={(e) =>
-                      setPrompt({
-                        ...prompt,
-                        rows: prompt.rows.map((r, i) =>
-                          i === index ? { ...r, root: e.target.value } : r,
-                        ),
-                      })
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") submitPrompt();
-                    }}
-                  />
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`quarantine-root-${index}`}
+                      aria-label={`Quarantine folder for ${shareLabel(row)}`}
+                      value={row.root}
+                      autoComplete="off"
+                      onChange={(e) =>
+                        setPrompt({
+                          ...prompt,
+                          rows: prompt.rows.map((r, i) =>
+                            i === index ? { ...r, root: e.target.value } : r,
+                          ),
+                        })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") submitPrompt();
+                      }}
+                    />
+                    <DestinationPickerButton
+                      kind="folder"
+                      label={`Edit quarantine folder for ${shareLabel(row)}`}
+                      startIn={pickerStartIn("folder", row.root, row.prefilled)}
+                      onPickStart={() => setPickError(null)}
+                      onPicked={(path) => {
+                        setPrompt((p) =>
+                          p && p.kind === "quarantine"
+                            ? {
+                                ...p,
+                                rows: p.rows.map((r, i) =>
+                                  i === index ? { ...r, root: path } : r,
+                                ),
+                              }
+                            : p,
+                        );
+                        document.getElementById(`quarantine-root-${index}`)?.focus();
+                      }}
+                      onError={(e) => setPickError(e.message)}
+                    />
+                  </div>
                 </div>
               ))}
               {prompt.rows.length > 1 && (
@@ -403,8 +481,13 @@ export function SelectionOperations({
               )}
             </div>
           )}
+          {pickError && (
+            <p role="alert" className="text-destructive text-xs">
+              {pickError}
+            </p>
+          )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setPrompt(null)}>
+            <Button variant="outline" onClick={closePrompt}>
               Cancel
             </Button>
             <Button disabled={!promptReady(prompt)} onClick={submitPrompt}>
