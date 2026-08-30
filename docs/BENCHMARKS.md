@@ -51,7 +51,8 @@ Two further caveats about the shape of the data:
   sensitive to that shape — a share with 400 extensions instead of 18 changes
   the extension breakdown directly.
 - `ANALYZE` runs inside `ScanWriter::finalize`, together with the six secondary
-  indexes and the `directory_stats` rollup. **Every query figure below is
+  indexes, the trigram substring index (`nodes_fts`, schema 3) and the
+  `directory_stats` rollup. **Every query figure below is
   therefore a post-finalize figure.** A scan that is still running has no
   secondary indexes at all and the planner has no statistics, so it picks
   different plans and is far slower — that is the gap `ADR-003` records (the
@@ -226,9 +227,51 @@ ranking` and `extension breakdown` each scan a full covering index over ~2M
   ms, p95 891 ms). The subtree variant runs the recursive CTE and then groups,
   and the spread is wide enough that the p50 and the p95 should be treated as
   two different claims. Do not read 891 ms as a stable tail.
-- **`search name contains 'report'`** is a `LIKE` scan with no index that can
-  serve it — 222 ms p50, and the same wide spread. It is unindexed by design;
-  ADR-003 records that decision.
+- **`search name contains 'report'`** was a `LIKE` scan with no index that
+  could serve it — 222 ms p50, and the same wide spread. Since schema 3 it is
+  served by a trigram index; see the next section for the paired before/after
+  measurement and what it costs at finalize.
+
+### Trigram substring index (2026-08-29, schema 3)
+
+Two runs of the full harness on the same day and machine, the fixture deleted
+and rebuilt between them so ingest, finalize and file size are each measured
+twice. "Before" is `origin/main` at schema 2; "after" adds `nodes_fts`
+(external-content FTS5, `tokenize='trigram'`, `detail='column'`, over `name`
+and `display_path`, filled once at finalize). A debug compile overlapped the
+"before" run, so its figures for queries the index does not touch are somewhat
+inflated (e.g. `extension breakdown (subdir)` 389 ms before, 273 ms after);
+none of those queries was slower after, which is all that comparison shows.
+
+| Measurement                                                              |    before |    after |
+| ------------------------------------------------------------------------ | --------: | -------: |
+| `search name contains 'report'` (page 1) p50                             | 218.14 ms | 94.43 ms |
+| `search name contains 'report'` (page 1) p95                             | 219.54 ms | 95.68 ms |
+| `search_nodes(... name contains 'report', 250, totals)`, cold single run |     6.0 s | 178.2 ms |
+| Finalize (indexes + `nodes_fts` rebuild + rollup + `ANALYZE`)            |    19.6 s |   33.5 s |
+| Resulting DB file size                                                   |   615 MiB | 1098 MiB |
+| Write wall clock (unchanged path; noise)                                 |    54.3 s |   44.9 s |
+
+Reading this:
+
+- `'report'` is a **poor case for the index, deliberately kept**: it matches
+  76,678 of the 2M rows (3.8%). Listing those rowids from `nodes_fts` takes
+  6.8 ms; the remaining ~88 ms is 76k primary-key lookups plus the `LIKE`
+  re-check and the size sort. A selective term is where the index pays: a
+  term matching nothing (`'q4-budget'`, `'zzq'`) goes from 215 ms to 0.2–0.5
+  ms (`sqlite3` CLI, same file, warm cache). `path contains 'report'` goes
+  from 465 ms to 102 ms.
+- **The cost is size.** `nodes_fts` is 480 MiB of the 1098 MiB file (`dbstat`).
+  A name-only index measured 117 MiB and 3.4 s to fill; `display_path` is the
+  other ~363 MiB and ~10 s, because every row's path repeats its ancestors'
+  trigrams. That split is recorded so the `display_path` column can be
+  reconsidered with a number rather than an argument.
+- Query plan on this fixture: `SEARCH n USING INTEGER PRIMARY KEY (rowid=?)` /
+  `LIST SUBQUERY` / `SCAN nodes_fts VIRTUAL TABLE INDEX 0:M2` — the index is
+  read once and the candidates come back by rowid.
+- Terms under three characters, scans that have not finalized, and schema-2
+  databases opened read/write (migrated, but with an empty index until
+  finalized again) keep the `LIKE` scan: the numbers in the main table above.
 
 ### Owner enrichment
 
