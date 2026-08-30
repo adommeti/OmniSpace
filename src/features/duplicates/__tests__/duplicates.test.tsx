@@ -303,4 +303,35 @@ describe("duplicates workspace", () => {
       expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
     );
   });
+
+  it("lets an imported scan start an analysis and labels it as a snapshot", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    const imported = within(setup).getByRole("checkbox", {
+      name: /include imported: fs03 finance/i,
+    });
+    expect(within(setup).getByText("imported snapshot")).toBeVisible();
+
+    await user.click(imported);
+    await user.selectOptions(
+      within(setup).getByLabelText("Smallest file to consider"),
+      "No minimum",
+    );
+    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+    await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
+    await finishRun(backend);
+
+    expect(await screen.findByRole("region", { name: /confirmed groups/i })).toBeVisible();
+
+    // The run reads; operating on its members does not.
+    const groups = screen.getByRole("region", { name: /confirmed groups/i });
+    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
+    const bar = await screen.findByRole("region", { name: "Selection actions" });
+    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+    expect(within(bar).getByText(/still find duplicates in it/i)).toBeVisible();
+  });
 });

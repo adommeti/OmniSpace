@@ -88,7 +88,8 @@ export function RunSetup({ scans, busy, disabledReason, onStart }: RunSetupProps
       <fieldset className="flex flex-col gap-2">
         <legend className="text-xs font-medium">Scopes</legend>
         <p className="text-muted-foreground text-xs">
-          Select one or more scans. A group may span every scope you pick.
+          Select one or more scans. A group may span every scope you pick. Imported snapshots can be
+          analysed; acting on their files needs a rescan first.
         </p>
         <ul className="grid gap-1 sm:grid-cols-2">
           {eligible.map((scan) => (
@@ -100,6 +101,9 @@ export function RunSetup({ scans, busy, disabledReason, onStart }: RunSetupProps
                   aria-label={`Include ${scan.displayName}`}
                 />
                 <span className="min-w-0 flex-1 truncate">{scan.displayName}</span>
+                {scan.source === "imported" && (
+                  <span className="text-muted-foreground shrink-0 text-xs">imported snapshot</span>
+                )}
                 <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
                   {formatBytes(scan.logicalBytes)}
                 </span>
