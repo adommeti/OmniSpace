@@ -142,6 +142,88 @@ describe("DestinationPickerButton", () => {
     expect(calls).toEqual(["start", "backend"]);
   });
 
+  /**
+   * A real browser blurs a focused control the instant it's disabled --
+   * which this button is while a pick is pending -- but jsdom does not, so
+   * this simulates that loss of focus by moving it to a throwaway element
+   * instead (`button.blur()` alone is a no-op in jsdom).
+   */
+  function stealFocus(): void {
+    const decoy = document.createElement("input");
+    document.body.appendChild(decoy);
+    decoy.focus();
+  }
+
+  it("returns focus to the button after a cancelled pick", async () => {
+    // A manually controlled promise, like "is disabled while the native
+    // dialog is open" below: this needs the button to still be disabled
+    // (pending) at the moment focus is lost, which a mock resolved
+    // synchronously cannot reliably arrange.
+    const backend = mock();
+    let resolvePick: (value: string | null) => void = () => undefined;
+    backend.pickDestination = vi.fn(
+      () => new Promise<string | null>((resolve) => (resolvePick = resolve)),
+    );
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const button = screen.getByRole("button", { name: "Edit destination folder" });
+    await user.click(button);
+    await waitFor(() => expect(button).toBeDisabled());
+    stealFocus();
+    resolvePick(null);
+
+    await waitFor(() => expect(button).toBeEnabled());
+    expect(button).toHaveFocus();
+  });
+
+  it("returns focus to the button after a failed pick", async () => {
+    const backend = mock();
+    let rejectPick: (error: unknown) => void = () => undefined;
+    backend.pickDestination = vi.fn(
+      () => new Promise<string | null>((_resolve, reject) => (rejectPick = reject)),
+    );
+    const onError = vi.fn();
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={onError}
+        />
+      </Wrapper>,
+    );
+
+    const button = screen.getByRole("button", { name: "Edit destination folder" });
+    await user.click(button);
+    await waitFor(() => expect(button).toBeDisabled());
+    stealFocus();
+    rejectPick(
+      new AppErrorException({
+        code: "DIALOG_FAILED",
+        category: "internal",
+        message: "The system dialog could not be opened.",
+        retryable: true,
+      }),
+    );
+
+    await waitFor(() => expect(onError).toHaveBeenCalled());
+    expect(button).toHaveFocus();
+  });
+
   it("does nothing on cancel", async () => {
     const pickDestination = vi.fn(() => null);
     const backend = mock({ pickDestination });

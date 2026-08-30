@@ -1,4 +1,5 @@
 import { FolderOpen } from "lucide-react";
+import { useEffect, useRef } from "react";
 
 import { Button } from "@/components/ui/button";
 import type { AppError, DestinationPickKind } from "@/lib/tauri";
@@ -36,8 +37,24 @@ export function DestinationPickerButton({
   onPickStart,
 }: DestinationPickerButtonProps) {
   const pick = usePickDestination();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  // The button is still `disabled` -- and so unfocusable -- at the moment a
+  // pick settles: `disabled` only clears once this re-renders from
+  // `pick.isPending` going false, and that hasn't committed yet inside the
+  // `onSuccess`/`onError` callbacks below. Requesting the focus here and
+  // granting it once the button is actually focusable again (the effect
+  // below) avoids that race, rather than calling `.focus()` on a button
+  // that's still disabled.
+  const wantsFocus = useRef(false);
+  useEffect(() => {
+    if (!pick.isPending && wantsFocus.current) {
+      wantsFocus.current = false;
+      buttonRef.current?.focus();
+    }
+  }, [pick.isPending]);
   return (
     <Button
+      ref={buttonRef}
       type="button"
       variant="outline"
       aria-label={label ?? PICKER_BUTTON_NAMES[kind]}
@@ -48,9 +65,19 @@ export function DestinationPickerButton({
           { kind, startIn },
           {
             onSuccess: (path) => {
-              if (path !== null) onPicked(path);
+              // A path is handed to the caller, which focuses the field it
+              // just filled in; a cancelled pick (`null`) has nowhere else
+              // for focus to go, so it comes back here.
+              if (path !== null) {
+                onPicked(path);
+              } else {
+                wantsFocus.current = true;
+              }
             },
-            onError: (e) => onError(toAppError(e)),
+            onError: (e) => {
+              onError(toAppError(e));
+              wantsFocus.current = true;
+            },
           },
         );
       }}
