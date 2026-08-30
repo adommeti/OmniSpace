@@ -183,7 +183,8 @@ pub enum DestinationPickKind {
 /// Where the dialog opens: the current field value if it is an existing
 /// directory, else the configured default if it is one, else `None` (the OS
 /// default). Pure apart from the `is_dir` probe, so it is unit-tested with
-/// temp directories.
+/// temp directories. An unreachable UNC path here delays the dialog by the
+/// SMB timeout; the value is only handed to the dialog, never read or written.
 pub fn start_dir(current: Option<&str>, configured: Option<&str>) -> Option<PathBuf> {
     [current, configured]
         .into_iter()
@@ -325,8 +326,14 @@ pub async fn pick_destination<R: tauri::Runtime>(
     kind: DestinationPickKind,
     start_in: Option<String>,
 ) -> AppResult<Option<String>> {
-    let settings = blocking(&state, crate::commands::settings::get).await?;
-    let directory = start_dir(start_in.as_deref(), configured_default(kind, &settings));
+    let directory = blocking(&state, move |s| {
+        let settings = crate::commands::settings::get(s)?;
+        Ok(start_dir(
+            start_in.as_deref(),
+            configured_default(kind, &settings),
+        ))
+    })
+    .await?;
 
     let mut dialog = app.dialog().file();
     if let Some(dir) = directory {
@@ -505,6 +512,15 @@ mod tests {
         let file = tmp.path().join("archive.zip");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(start_dir(file.to_str(), None), None);
+    }
+
+    #[test]
+    fn start_dir_trims_whitespace_around_an_existing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let padded = format!("  {}  ", dir.to_str().unwrap());
+        assert_eq!(start_dir(Some(&padded), None), Some(dir));
     }
 
     #[test]
