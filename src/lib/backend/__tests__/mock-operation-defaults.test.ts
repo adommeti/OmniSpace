@@ -48,6 +48,36 @@ describe("mock backend: operation defaults", () => {
     });
   });
 
+  it("rejects a UNC path without a share, like the Rust is_full_path", async () => {
+    const saved = await backend().updateAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      operations: {
+        collisionPolicy: "skip",
+        archiveFolder: "\\\\fs01",
+        copyMoveDestination: "\\\\",
+      },
+    });
+    expect(saved.operations).toEqual({
+      collisionPolicy: "skip",
+      archiveFolder: null,
+      copyMoveDestination: null,
+    });
+
+    const kept = await backend().updateAppSettings({
+      ...DEFAULT_APP_SETTINGS,
+      operations: {
+        collisionPolicy: "skip",
+        archiveFolder: "\\\\fs01\\eng",
+        copyMoveDestination: "D:\\Archives",
+      },
+    });
+    expect(kept.operations).toEqual({
+      collisionPolicy: "skip",
+      archiveFolder: "\\\\fs01\\eng",
+      copyMoveDestination: "D:\\Archives",
+    });
+  });
+
   it("normalises, drops and deduplicates share entries like the Rust service", async () => {
     const saved = await backend().updateAppSettings(
       withShares([

@@ -198,10 +198,10 @@ function isLocationList(v: unknown): v is SavedLocation[] {
   return Array.isArray(v) && v.every((l) => isRecord(l) && typeof l.locationId === "string");
 }
 
-/** UNC, drive-rooted or POSIX-absolute. Mirrors `settings::is_full_path`. */
+/** UNC (with a share), drive-rooted or POSIX-absolute. Mirrors `settings::is_full_path`. */
 function isFullPath(value: string): boolean {
   const t = value.trim();
-  return t.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("/");
+  return shareOf(t) !== null || /^[A-Za-z]:[\\/]/.test(t) || t.startsWith("/");
 }
 
 function fullPathOrNull(value: string | null | undefined): string | null {
