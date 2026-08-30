@@ -8,6 +8,7 @@ import { BackendProvider, createMockBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 
 import { OperationsCard } from "../components/OperationsCard";
+import { SmbQuarantineCard } from "../components/SmbQuarantineCard";
 
 function setup(ui: React.ReactElement, options: Parameters<typeof createMockBackend>[0] = {}) {
   const backend = createMockBackend({
@@ -93,5 +94,72 @@ describe("Settings: file operations", () => {
     await user.click(screen.getByRole("button", { name: "Edit default archive folder" }));
     expect(await screen.findByText("Dialog failed to open.")).toBeInTheDocument();
     expect(archive).toHaveValue("D:\\Archives");
+  });
+});
+
+describe("Settings: SMB quarantine", () => {
+  it("adds, edits, saves and removes share rows", async () => {
+    const user = userEvent.setup();
+    const backend = setup(<SmbQuarantineCard />);
+    expect(await screen.findByText(/stay on the same share/)).toBeInTheDocument();
+    expect(screen.getByText(/\\\\server\\share\\\.omnispace-quarantine/)).toBeInTheDocument();
+    const save = await screen.findByRole("button", { name: "Save SMB quarantine" });
+    expect(save).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\FS01\\Eng");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q",
+    );
+    await user.click(save);
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect((await backend.getAppSettings()).smbQuarantine.shares).toEqual([
+      { share: "\\\\fs01\\eng", root: "\\\\fs01\\eng\\q" },
+    ]);
+    // The row now shows the normalised share.
+    expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
+
+    await user.click(screen.getByRole("button", { name: "Remove share 1" }));
+    await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect((await backend.getAppSettings()).smbQuarantine.shares).toEqual([]);
+  });
+
+  it("reports rows the backend dropped in one status line", async () => {
+    const user = userEvent.setup();
+    setup(<SmbQuarantineCard />);
+    await screen.findByRole("button", { name: "Add share" });
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\fs01\\eng");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q",
+    );
+    await user.type(screen.getByRole("textbox", { name: "Share 2" }), "\\\\fs02\\home$");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 2" }),
+      "\\\\fs01\\eng\\q2",
+    );
+    await user.type(screen.getByRole("textbox", { name: "Share 3" }), "\\\\fs03\\finance");
+    await user.type(screen.getByRole("textbox", { name: "Quarantine folder 3" }), "relative");
+    await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
+
+    const status = await screen.findByText("2 entries were not saved: folder is not on the share");
+    expect(status).toHaveAttribute("role", "status");
+    expect(screen.getAllByRole("textbox", { name: /^Share \d$/ })).toHaveLength(1);
+    expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
+  });
+
+  it("fills a folder from the picker", async () => {
+    const user = userEvent.setup();
+    setup(<SmbQuarantineCard />, { pickDestination: () => "\\\\fs01\\eng\\picked" });
+    await user.click(await screen.findByRole("button", { name: "Add share" }));
+    await user.click(screen.getByRole("button", { name: "Choose quarantine folder 1" }));
+    expect(screen.getByRole("textbox", { name: "Quarantine folder 1" })).toHaveValue(
+      "\\\\fs01\\eng\\picked",
+    );
   });
 });
