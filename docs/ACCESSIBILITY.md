@@ -92,6 +92,14 @@ because a repeat click with an unchanged hash is a no-op in real browsers.
 Crucially it does **not** rewrite `location.hash` — that would hand `#main` to
 the hash router and navigate the app away.
 
+Route changes are announced (issue #35). Activating a nav item swaps the `<h1>`
+and moves `aria-current`, but neither is spoken on its own and focus correctly
+stays on the activated button, so a visually-hidden `role="status"` /
+`aria-live="polite"` region in the command bar (`src/app/route-announcer.tsx`)
+is filled with "`<Page> page`" whenever the page title changes. It starts
+empty: filling it on first render would double-announce the page just opened.
+Covered by `App.test.tsx`.
+
 ### Directory tree — WAI-ARIA treeview
 
 `role="tree"` / `treeitem` / `group`, with `aria-level`, `aria-expanded`,
