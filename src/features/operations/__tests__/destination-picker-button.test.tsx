@@ -2,16 +2,28 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, renderHook, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DestinationPickerButton } from "@/features/operations/components/DestinationPickerButton";
 import { usePickDestination } from "@/features/operations/hooks";
-import { BackendProvider, createMockBackend } from "@/lib/backend";
+import {
+  BackendProvider,
+  createMockBackend,
+  type MockBackend,
+  type MockBackendOptions,
+} from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import { AppErrorException } from "@/lib/tauri";
 
-function mock() {
-  return createMockBackend({ tickMs: null, latencyMs: 0, storage: memoryStorage() });
+let backend: MockBackend | undefined;
+
+afterEach(() => {
+  backend?.dispose();
+});
+
+function mock(options: Partial<MockBackendOptions> = {}) {
+  backend = createMockBackend({ tickMs: null, latencyMs: 0, storage: memoryStorage(), ...options });
+  return backend;
 }
 
 function wrapper(backend: ReturnType<typeof mock>) {
@@ -25,23 +37,22 @@ function wrapper(backend: ReturnType<typeof mock>) {
 
 describe("usePickDestination", () => {
   it("forwards the kind and start folder to the backend and resolves with the pick", async () => {
-    const backend = mock();
-    backend.pickDestination = vi.fn(async () => "D:\\picked");
+    const pickDestination = vi.fn(() => "D:\\picked");
+    const backend = mock({ pickDestination });
     const { result } = renderHook(() => usePickDestination(), { wrapper: wrapper(backend) });
 
     result.current.mutate({ kind: "folder", startIn: "D:\\start" });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(result.current.data).toBe("D:\\picked");
-    expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
-    backend.dispose();
+    expect(pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
   });
 });
 
 describe("DestinationPickerButton", () => {
   it("is a keyboard-reachable button named for the folder it chooses", async () => {
-    const backend = mock();
-    backend.pickDestination = vi.fn(async () => "D:\\picked");
+    const pickDestination = vi.fn(() => "D:\\picked");
+    const backend = mock({ pickDestination });
     const onPicked = vi.fn();
     const user = userEvent.setup();
     const Wrapper = wrapper(backend);
@@ -65,8 +76,7 @@ describe("DestinationPickerButton", () => {
     await user.keyboard("{Enter}");
 
     await waitFor(() => expect(onPicked).toHaveBeenCalledWith("D:\\picked"));
-    expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
-    backend.dispose();
+    expect(pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
   });
 
   it("names the archive dialog differently", () => {
@@ -83,12 +93,32 @@ describe("DestinationPickerButton", () => {
       </Wrapper>,
     );
     expect(screen.getByRole("button", { name: "Edit archive file" })).toBeVisible();
-    backend.dispose();
+  });
+
+  it("uses the passed label as the accessible name and still shows the visible text", () => {
+    const backend = mock();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={vi.fn()}
+          label="Edit share 1 destination"
+        />
+      </Wrapper>,
+    );
+    const button = screen.getByRole("button", { name: "Edit share 1 destination" });
+    expect(button).toHaveTextContent("Edit…");
+    expect(
+      screen.queryByRole("button", { name: "Edit destination folder" }),
+    ).not.toBeInTheDocument();
   });
 
   it("does nothing on cancel", async () => {
-    const backend = mock();
-    backend.pickDestination = vi.fn(async () => null);
+    const pickDestination = vi.fn(() => null);
+    const backend = mock({ pickDestination });
     const onPicked = vi.fn();
     const onError = vi.fn();
     const user = userEvent.setup();
@@ -105,16 +135,14 @@ describe("DestinationPickerButton", () => {
     );
 
     await user.click(screen.getByRole("button", { name: "Edit destination folder" }));
-    await waitFor(() => expect(backend.pickDestination).toHaveBeenCalledTimes(1));
-    expect(backend.pickDestination).toHaveBeenCalledWith("folder", null);
+    await waitFor(() => expect(pickDestination).toHaveBeenCalledTimes(1));
+    expect(pickDestination).toHaveBeenCalledWith("folder", null);
     expect(onPicked).not.toHaveBeenCalled();
     expect(onError).not.toHaveBeenCalled();
-    backend.dispose();
   });
 
   it("hands a plugin failure to onError as an AppError", async () => {
-    const backend = mock();
-    backend.pickDestination = vi.fn(async () => {
+    const pickDestination = vi.fn(() => {
       throw new AppErrorException({
         code: "DIALOG_FAILED",
         category: "internal",
@@ -122,6 +150,7 @@ describe("DestinationPickerButton", () => {
         retryable: true,
       });
     });
+    const backend = mock({ pickDestination });
     const onError = vi.fn();
     const user = userEvent.setup();
     const Wrapper = wrapper(backend);
@@ -145,10 +174,11 @@ describe("DestinationPickerButton", () => {
         }),
       ),
     );
-    backend.dispose();
   });
 
   it("is disabled while the native dialog is open", async () => {
+    // The `pickDestination` mock option is synchronous and can't express a pending
+    // promise, so this test scripts the backend method directly instead.
     const backend = mock();
     let resolvePick: (value: string | null) => void = () => undefined;
     backend.pickDestination = vi.fn(
@@ -172,6 +202,5 @@ describe("DestinationPickerButton", () => {
     await waitFor(() => expect(button).toBeDisabled());
     resolvePick(null);
     await waitFor(() => expect(button).toBeEnabled());
-    backend.dispose();
   });
 });

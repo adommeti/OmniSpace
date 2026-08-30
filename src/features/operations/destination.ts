@@ -3,6 +3,12 @@ import type { DestinationPickKind, OperationKindId } from "@/lib/tauri";
 /** Fallback archive name when the selection has no single name to borrow. */
 export const DEFAULT_ARCHIVE_NAME = "selection.zip";
 
+/** Default accessible names for `DestinationPickerButton`; the visible label is "Edit…" for both. */
+export const PICKER_BUTTON_NAMES: Record<DestinationPickKind, string> = {
+  folder: "Edit destination folder",
+  archive: "Edit archive file",
+};
+
 const TRAILING_SEPARATORS = /[\\/]+$/;
 const ZIP_SUFFIX = /\.zip$/i;
 

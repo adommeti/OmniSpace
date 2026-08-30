@@ -4,13 +4,8 @@ import { Button } from "@/components/ui/button";
 import type { AppError, DestinationPickKind } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
 
+import { PICKER_BUTTON_NAMES } from "../destination";
 import { usePickDestination } from "../hooks";
-
-/** Accessible names; the visible label is the same "Edit…" for both. */
-export const PICKER_BUTTON_NAMES: Record<DestinationPickKind, string> = {
-  folder: "Edit destination folder",
-  archive: "Edit archive file",
-};
 
 interface DestinationPickerButtonProps {
   kind: DestinationPickKind;
@@ -20,6 +15,8 @@ interface DestinationPickerButtonProps {
   onPicked: (path: string) => void;
   /** Called when the dialog itself failed; the caller decides where to show it. */
   onError: (error: AppError) => void;
+  /** Accessible name. Required wherever more than one picker is on screen. */
+  label?: string;
 }
 
 /**
@@ -33,13 +30,14 @@ export function DestinationPickerButton({
   startIn,
   onPicked,
   onError,
+  label,
 }: DestinationPickerButtonProps) {
   const pick = usePickDestination();
   return (
     <Button
       type="button"
       variant="outline"
-      aria-label={PICKER_BUTTON_NAMES[kind]}
+      aria-label={label ?? PICKER_BUTTON_NAMES[kind]}
       disabled={pick.isPending}
       onClick={() =>
         pick.mutate(
