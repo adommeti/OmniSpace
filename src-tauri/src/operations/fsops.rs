@@ -67,20 +67,7 @@ impl FileMutator for StdMutator {
         // Same volume: one atomic rename, nothing copied.
         match fs::rename(src, dst) {
             Ok(()) => Ok(0),
-            Err(err) if is_cross_device(&err) => {
-                // Different volume: copy, verify the copy landed, then remove
-                // the source. A failed copy leaves the original untouched.
-                let bytes = copy_object(src, dst, cancel)?;
-                if cancel.is_cancelled() {
-                    return Err(Rejection {
-                        issue: ItemIssue::Cancelled,
-                        os_code: None,
-                        message: "Cancelled before the original was removed".into(),
-                    });
-                }
-                remove_object(src)?;
-                Ok(bytes)
-            }
+            Err(err) if is_cross_device(&err) => move_across_volumes(src, dst, cancel),
             Err(err) => Err(Rejection::io(&err)),
         }
     }
@@ -115,6 +102,37 @@ impl FileMutator for StdMutator {
     fn name(&self) -> &'static str {
         "std"
     }
+}
+
+/// The cross-volume half of a move: copy, verify the copy landed, then remove
+/// the source. A failed copy leaves the original untouched. A copy that landed
+/// but whose original then refused to go is *not* an ordinary IO failure: the
+/// user now has two copies, and the destination one is kept -- it is their
+/// data -- so the rejection says exactly that and names both paths.
+fn move_across_volumes(
+    src: &Path,
+    dst: &Path,
+    cancel: &CancellationToken,
+) -> Result<u64, Rejection> {
+    let bytes = copy_object(src, dst, cancel)?;
+    if cancel.is_cancelled() {
+        return Err(Rejection {
+            issue: ItemIssue::Cancelled,
+            os_code: None,
+            message: "Cancelled before the original was removed".into(),
+        });
+    }
+    remove_object(src).map_err(|removal| Rejection {
+        issue: ItemIssue::CopiedNotRemoved,
+        os_code: removal.os_code,
+        message: format!(
+            "Copied to {} but the original at {} could not be removed ({}); both now exist",
+            dst.display(),
+            src.display(),
+            removal.message
+        ),
+    })?;
+    Ok(bytes)
 }
 
 /// Create the destination's parent directory chain if it is missing.
@@ -323,6 +341,31 @@ mod tests {
         StdMutator.move_to(&src, &dst, &token()).unwrap();
         assert!(!src.exists());
         assert!(dst.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_whose_original_will_not_go_is_reported_as_such_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        let src = locked.join("a.bin");
+        fs::write(&src, b"payload").unwrap();
+        // A read-only parent makes the unlink fail after the copy succeeded.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let dst = tmp.path().join("a-moved.bin");
+
+        let result = move_across_volumes(&src, &dst, &token());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let rejection = result.expect_err("the move must not report success");
+        assert_eq!(rejection.issue, ItemIssue::CopiedNotRemoved);
+        assert!(rejection.message.contains(&dst.display().to_string()));
+        assert!(rejection.message.contains(&src.display().to_string()));
+        assert_eq!(fs::read(&dst).unwrap(), b"payload", "the copy is kept");
+        assert!(src.exists(), "the original is still there too");
     }
 
     #[test]

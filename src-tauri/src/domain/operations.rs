@@ -158,6 +158,9 @@ pub enum ItemIssue {
     Unsupported,
     /// The filesystem refused the mutation.
     FailedIo,
+    /// A cross-volume move copied the item but could not remove the original,
+    /// so both now exist. The copy is kept: it is the user's data.
+    CopiedNotRemoved,
     /// The batch was cancelled before this item was reached.
     Cancelled,
 }

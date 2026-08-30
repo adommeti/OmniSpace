@@ -34,6 +34,7 @@ export type ItemIssue =
   | "collision"
   | "unsupported"
   | "failedIo"
+  | "copiedNotRemoved"
   | "cancelled";
 
 /** How much of an operation can be undone, and by whom. */

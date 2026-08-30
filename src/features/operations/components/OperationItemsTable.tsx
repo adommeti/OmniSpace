@@ -19,6 +19,7 @@ const ISSUE_LABEL: Record<string, string> = {
   collision: "Name already taken",
   unsupported: "Not supported here",
   failedIo: "The filesystem refused it",
+  copiedNotRemoved: "Copied, but the original could not be removed — both exist",
   cancelled: "Cancelled before it was reached",
 };
 
@@ -77,7 +78,7 @@ export function OperationItemsTable({ operationId }: { operationId: string }) {
                 <td className="px-2 py-1">
                   <ItemOutcomeBadge outcome={item.outcome} />
                 </td>
-                <td className="text-muted-foreground px-2 py-1">
+                <td className="text-muted-foreground px-2 py-1" title={item.message}>
                   {item.issue ? (ISSUE_LABEL[item.issue] ?? item.issue) : ""}
                   {item.osCode != null && ` (code ${item.osCode})`}
                 </td>
