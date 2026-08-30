@@ -66,12 +66,48 @@ export interface OperationItemRef {
   nodeId: number;
 }
 
+/**
+ * One duplicate group the selection touches. Mirrors Rust `PlanGroup`: the
+ * group's total member count plus the selected refs that belong to it.
+ */
+export interface OperationPlanGroup {
+  groupId: number;
+  memberCount: number;
+  items: OperationItemRef[];
+}
+
 export interface OperationPlan {
   kind: OperationKind;
   items: OperationItemRef[];
   collisionPolicy: CollisionPolicy;
   /** Which UI affordance started this; recorded in the journal. */
   initiatedBy: string;
+  /** Duplicate groups the items came from; omitted by every other view. */
+  groups?: OperationPlanGroup[];
+}
+
+function refKey(ref: OperationItemRef): string {
+  return `${ref.scanId}:${ref.nodeId}`;
+}
+
+/**
+ * How many of `plan.groups` have every member inside `plan.items`. Same rule
+ * as Rust `operations::plan::fully_selected_groups`: a group's refs are
+ * intersected with the plan's items first, and an empty group never counts.
+ */
+export function fullySelectedGroups(plan: Pick<OperationPlan, "items" | "groups">): number {
+  const selected = new Set(plan.items.map(refKey));
+  return (plan.groups ?? []).filter((group) => {
+    if (group.memberCount <= 0) return false;
+    const inPlan = new Set(group.items.filter((i) => selected.has(refKey(i))).map(refKey));
+    return inPlan.size >= group.memberCount;
+  }).length;
+}
+
+/** Wording of the Rust preview warning, kept in step for the mock and the UI. */
+export function everyCopySelectedWarning(groups: number): string {
+  const noun = groups === 1 ? "duplicate group is" : "duplicate groups are";
+  return `Every copy in ${groups} ${noun} selected. Nothing of those files would stay where it is.`;
 }
 
 export interface PreviewItem {
