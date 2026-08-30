@@ -39,8 +39,8 @@ pub use api::{
 };
 pub use fsops::{FileMutator, StdMutator};
 pub use plan::{
-    OperationItemRef, OperationPlan, OperationPreview, PreviewItem, Recoverability,
-    MAX_ITEMS_PER_OPERATION,
+    fully_selected_groups, OperationItemRef, OperationPlan, OperationPreview, PlanGroup,
+    PreviewItem, Recoverability, MAX_ITEMS_PER_OPERATION,
 };
 pub use service::{OperationManager, MAX_ACTIVE_OPERATIONS};
 

@@ -16,7 +16,7 @@ use omnispace_lib::domain::{
     CollisionPolicy, FileRecord, ItemIssue, ItemOutcome, NodeId, ObjectType, OperationId,
     OperationKind, OperationState, ScanId, ScanProfile, ScanSource, ScanState, TargetKind,
 };
-use omnispace_lib::operations::{OperationItemRef, OperationPlan};
+use omnispace_lib::operations::{OperationItemRef, OperationPlan, PlanGroup};
 use omnispace_lib::query::PageRequest;
 
 const PAGE: PageRequest = PageRequest {
@@ -231,6 +231,7 @@ impl Fixture {
             items: self.refs(relatives),
             collision_policy: CollisionPolicy::Skip,
             initiated_by: "test".into(),
+            groups: Vec::new(),
         }
     }
 
@@ -658,6 +659,7 @@ fn cancelling_stops_the_batch_and_records_what_it_never_reached() {
             items,
             collision_policy: CollisionPolicy::Skip,
             initiated_by: "test".into(),
+            groups: Vec::new(),
         })
         .expect("preview");
     let id = preview.operation_id.clone();
@@ -1186,6 +1188,7 @@ fn a_finished_operation_is_deletable_the_instant_its_terminal_event_is_delivered
             }],
             collision_policy: CollisionPolicy::Skip,
             initiated_by: "test".into(),
+            groups: Vec::new(),
         })
         .expect("preview");
     let id = preview.operation_id.clone();
@@ -1205,4 +1208,39 @@ fn a_finished_operation_is_deletable_the_instant_its_terminal_event_is_delivered
         Ok(()),
         "a subscriber acting on the terminal event must not be told the batch is still running"
     );
+}
+
+#[test]
+fn preview_warns_when_every_copy_in_a_group_is_selected() {
+    let fx = fixture();
+    let mut plan = fx.plan(
+        OperationKind::PermanentDelete,
+        &["alpha.txt", "beta.txt", "gamma.txt"],
+    );
+    plan.groups = vec![
+        PlanGroup {
+            group_id: 1,
+            member_count: 2,
+            items: fx.refs(&["alpha.txt", "beta.txt"]),
+        },
+        PlanGroup {
+            group_id: 2,
+            member_count: 3,
+            items: fx.refs(&["gamma.txt"]),
+        },
+    ];
+    let preview = fx.state.operations.preview(plan).expect("preview");
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|w| w == "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is."),
+        "warnings were {:?}",
+        preview.warnings
+    );
+
+    // Without groups (every other view) the warning never appears.
+    let plain = fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]);
+    let preview = fx.state.operations.preview(plain).expect("preview");
+    assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
 }

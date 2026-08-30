@@ -38,8 +38,8 @@ use super::api::{
 use super::archive::ArchiveBuilder;
 use super::fsops::{self, FileMutator};
 use super::plan::{
-    resolve_items, OperationPlan, OperationPreview, PreviewItem, Recoverability, ResolvedItem,
-    MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
+    fully_selected_groups, resolve_items, OperationPlan, OperationPreview, PreviewItem,
+    Recoverability, ResolvedItem, MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
 };
 use super::quarantine;
 use super::validate::{self, Rejection};
@@ -305,6 +305,10 @@ impl OperationManager {
             warnings.push(format!(
                 "{unsupported} item(s) cannot take part in this operation"
             ));
+        }
+        let every_copy = fully_selected_groups(plan);
+        if every_copy > 0 {
+            warnings.push(every_copy_selected_warning(every_copy));
         }
 
         OperationPreview {
@@ -905,6 +909,20 @@ fn preview_issue_message(issue: ItemIssue) -> String {
         ItemIssue::Unsupported => "This item cannot take part in this operation".into(),
         other => format!("{other:?}"),
     }
+}
+
+/// Spec §4 "all-copies warning": the selection covers every member of `groups`
+/// duplicate groups. A warning, never a refusal — deleting every copy is a
+/// legitimate choice, it just deserves to be said out loud (FR-903).
+fn every_copy_selected_warning(groups: u64) -> String {
+    let noun = if groups == 1 {
+        "duplicate group is"
+    } else {
+        "duplicate groups are"
+    };
+    format!(
+        "Every copy in {groups} {noun} selected. Nothing of those files would stay where it is."
+    )
 }
 
 fn missing_destination() -> Rejection {
