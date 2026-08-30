@@ -315,6 +315,34 @@ Danger hierarchy:
 
 Never style Quarantine/Recycle and Permanent Delete identically.
 
+### Destination prompt
+
+Copy, Move, Archive and SMB Quarantine open a prompt before the preview; the
+preview is still what the user confirms.
+
+- A labelled text field ("Path") prefilled from Settings when a default exists
+  (File operations card; SMB quarantine table per share). The prompt always
+  opens — a default never skips it.
+- An **Edit…** button beside the field opens the native dialog: a folder picker
+  for Copy and Move (accessible name "Edit destination folder"), a save dialog
+  for Archive (accessible name "Edit archive file", default file name the
+  single item's name without its extension plus `.zip`, else `selection.zip`).
+  This is the same **Edit…** convention the Settings cards use (§18).
+- Quarantine shows one row per affected share, each with its own text field
+  and **Edit…** button (accessible name "Edit quarantine folder for
+  &lt;share&gt;", or "… for Local drive" when the item has no share). A row's
+  dialog opens at that row's own current value, else at the resolved
+  quarantine root for that share.
+- The dialog opens at the typed path when there is one, else at the prefilled
+  default, else where the backend chooses (Settings default, then OS default).
+- A pick replaces the field value. Cancel leaves it untouched. A dialog failure
+  is shown inline in the prompt (`role="alert"`), not as a toast, and the
+  field stays editable.
+- Rename asks for a name, not a path, and has no picker.
+- The confirm button stays disabled while the field is empty; a typed or picked
+  path is validated by the backend when the plan is previewed, never by the
+  prompt.
+
 ## 13. Import/export UX
 
 Import:

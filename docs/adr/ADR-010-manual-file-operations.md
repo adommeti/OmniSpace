@@ -122,3 +122,32 @@ item that cannot be acted on.
 - Destinations are typed as text. There is no native folder picker because the
   Tauri dialog plugin is not part of this build; adding it is a small, separate
   change and is noted as deferred rather than faked.
+
+## Revision — native destination picker (2026-08-30)
+
+The last consequence above records that destinations are typed as text
+because the Tauri dialog plugin was not part of the build. It has been since
+ADR-012 (import/export calls it from Rust for `.omniscan` and report files),
+so the deferral no longer holds. Issue #7 closes it, with the design in
+`docs/superpowers/specs/2026-08-30-operation-defaults-picker-and-duplicate-selection-design.md`
+§3.
+
+**What was added.** A Rust command `pick_destination(kind, start_in)` on the
+already-initialised plugin — `folder` opens the native folder picker, `archive`
+the native save dialog — returning `None` on cancel. No new capability
+entries: the webview still cannot reach the plugin's own commands (ADR-012),
+it can only ask this command, which returns a path and touches nothing. The
+destination prompt keeps its text field and gains **Edit…** beside it; a pick
+replaces the field value, a cancel leaves it alone, and a dialog failure is
+shown in the prompt while the field stays usable.
+
+**What did not change.** `operations::plan` validates the destination exactly
+as before, whether it was typed or picked. Decision 8 stands: the picker feeds
+the plan a string, it does not reserve or create anything, and the preview
+remains the only thing the user confirms. The start directory is chosen by a
+pure `start_dir` chain — current field value if it is an existing directory,
+then the relevant Settings default, then the OS default — so the frontend
+never checks the filesystem to decide where a dialog opens. For the archive
+save dialog, the frontend sends `start_in` as a single `<folder>\<name>.zip`
+string and the Rust side splits it into the directory it opens in and the file
+name it prefills.
