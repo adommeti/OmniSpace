@@ -69,14 +69,16 @@ export const IMPORTED_SCAN_DISABLED_REASON =
   "it's an offline snapshot — its paths must be revalidated against this machine's live filesystem before anything can be moved, copied or deleted. Rescan this location to do that. You can still find duplicates in it.";
 
 /**
- * Announces the bar the first time it appears. Mounted empty and filled in an
- * effect, like `RouteAnnouncer`: assistive technology does not reliably read
- * content a live region was created with.
+ * Announces the bar's appearance -- nothing else does: it renders only while
+ * something is selected, so mounting it is the only cue a screen-reader user
+ * gets. The region starts empty because assistive technology does not
+ * reliably read content a live region was created with, so the message is
+ * filled in a moment later, once mounted.
  */
 function SelectionAnnouncer() {
   const [message, setMessage] = useState("");
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- mirrors `RouteAnnouncer`: the message must start empty (assistive technology does not reliably read a live region's initial content) and fill in on mount, once, via the empty dependency array -- not a derivable render value.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the region must start empty (see the doc comment above) and this is what fills it, once, right after mount -- not a value derivable from render.
     setMessage("Selection actions available.");
   }, []);
   return (
@@ -329,12 +331,12 @@ export function SelectionOperations({
     setPickError(null);
   };
 
+  const scope =
+    groupCount === undefined
+      ? ""
+      : ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`;
   const summary = [
-    `${formatCount(items.length)} selected${
-      groupCount !== undefined
-        ? ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`
-        : ""
-    }`,
+    `${formatCount(items.length)} selected${scope}`,
     ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
   ].join(" · ");
 
@@ -342,7 +344,10 @@ export function SelectionOperations({
     <div
       role="region"
       aria-label="Selection actions"
-      className="bg-secondary text-secondary-foreground sticky bottom-0 z-30 -mx-1 flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-md"
+      // sticky bottom-0: inert in the explorer (a fixed-height, overflow-hidden
+      // column), but what pins the bar to the viewport on the Duplicates
+      // page's scrolling list.
+      className="bg-secondary text-secondary-foreground sticky bottom-0 z-30 flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-md"
     >
       <span className="font-medium">{summary}</span>
       {onClear && (
@@ -351,86 +356,84 @@ export function SelectionOperations({
         </Button>
       )}
       <div className="basis-full" />
+      <SelectionAnnouncer />
       {blocked ? (
-        <p role="status" className="text-muted-foreground text-xs">
+        <p className="text-muted-foreground text-xs">
           File operations are disabled for this scan: {disabledReason}
         </p>
       ) : (
-        <>
-          <SelectionAnnouncer />
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label="File operations"
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label="File operations"
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7"
+            disabled={disabled}
+            onClick={() => openPrompt("copy")}
           >
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7"
-              disabled={disabled}
-              onClick={() => openPrompt("copy")}
-            >
-              <Copy aria-hidden="true" /> {OPERATION_LABELS.copy}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7"
-              disabled={disabled}
-              onClick={() => openPrompt("move")}
-            >
-              <FolderInput aria-hidden="true" /> {OPERATION_LABELS.move}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7"
-              disabled={disabled || !single}
-              title={single ? undefined : "Rename applies to a single item"}
-              onClick={() => openPrompt("rename")}
-            >
-              <PencilLine aria-hidden="true" /> {OPERATION_LABELS.rename}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7"
-              disabled={disabled}
-              onClick={() => openPrompt("archiveZip")}
-            >
-              <Archive aria-hidden="true" /> {OPERATION_LABELS.archiveZip}
-            </Button>
-            {capabilities.data?.recycleBin && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="border-warning/40 text-warning-foreground dark:text-warning h-7"
-                disabled={disabled}
-                onClick={() => start(plan({ kind: "recycle" }, items))}
-              >
-                <Undo2 aria-hidden="true" /> {OPERATION_LABELS.recycle}
-              </Button>
-            )}
+            <Copy aria-hidden="true" /> {OPERATION_LABELS.copy}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7"
+            disabled={disabled}
+            onClick={() => openPrompt("move")}
+          >
+            <FolderInput aria-hidden="true" /> {OPERATION_LABELS.move}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7"
+            disabled={disabled || !single}
+            title={single ? undefined : "Rename applies to a single item"}
+            onClick={() => openPrompt("rename")}
+          >
+            <PencilLine aria-hidden="true" /> {OPERATION_LABELS.rename}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7"
+            disabled={disabled}
+            onClick={() => openPrompt("archiveZip")}
+          >
+            <Archive aria-hidden="true" /> {OPERATION_LABELS.archiveZip}
+          </Button>
+          {capabilities.data?.recycleBin && (
             <Button
               variant="outline"
               size="sm"
               className="border-warning/40 text-warning-foreground dark:text-warning h-7"
               disabled={disabled}
-              onClick={() => openPrompt("quarantine")}
+              onClick={() => start(plan({ kind: "recycle" }, items))}
             >
-              <ShieldAlert aria-hidden="true" /> {OPERATION_LABELS.quarantine}
+              <Undo2 aria-hidden="true" /> {OPERATION_LABELS.recycle}
             </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              className="h-7"
-              disabled={disabled}
-              onClick={() => start(plan({ kind: "permanentDelete" }, items))}
-            >
-              <Trash2 aria-hidden="true" /> {OPERATION_LABELS.permanentDelete}
-            </Button>
-          </div>
-        </>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="border-warning/40 text-warning-foreground dark:text-warning h-7"
+            disabled={disabled}
+            onClick={() => openPrompt("quarantine")}
+          >
+            <ShieldAlert aria-hidden="true" /> {OPERATION_LABELS.quarantine}
+          </Button>
+          <Button
+            variant="destructive"
+            size="sm"
+            className="h-7"
+            disabled={disabled}
+            onClick={() => start(plan({ kind: "permanentDelete" }, items))}
+          >
+            <Trash2 aria-hidden="true" /> {OPERATION_LABELS.permanentDelete}
+          </Button>
+        </div>
       )}
 
       {error && pending === null && (
@@ -440,7 +443,7 @@ export function SelectionOperations({
       )}
 
       {awaiting && (
-        <p role="status" className="text-muted-foreground text-xs">
+        <p role="status" className="text-muted-foreground basis-full text-xs">
           Quarantining share {batchSize - queue.length} of {batchSize} — the next preview opens when
           this one finishes.
         </p>

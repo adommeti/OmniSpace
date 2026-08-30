@@ -1,10 +1,13 @@
-import { screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 
+import { ThemeProvider } from "@/app/theme";
 import { renderWithProviders } from "@/features/explorer/__tests__/helpers";
 import { SelectionOperations } from "@/features/operations";
-import { MOCK_NOW, createMockBackend } from "@/lib/backend";
+import { BackendProvider, MOCK_NOW, createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 
 function mock() {
@@ -14,6 +17,25 @@ function mock() {
     now: () => MOCK_NOW,
     storage: memoryStorage(),
   });
+}
+
+/**
+ * Like `renderWithProviders`, but keeps the provider wrapper across a
+ * `rerender` -- plain RTL `rerender` swaps in exactly the element it is
+ * given, so a bare `<SelectionOperations />` on rerender would drop the
+ * backend/query/theme context the first render had.
+ */
+function renderBar(ui: ReactElement, backend: OmniSpaceBackend) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrap = (inner: ReactElement) => (
+    <BackendProvider backend={backend}>
+      <QueryClientProvider client={client}>
+        <ThemeProvider>{inner}</ThemeProvider>
+      </QueryClientProvider>
+    </BackendProvider>
+  );
+  const result = render(wrap(ui));
+  return { ...result, rerender: (inner: ReactElement) => result.rerender(wrap(inner)) };
 }
 
 describe("selection action bar", () => {
@@ -70,6 +92,40 @@ describe("selection action bar", () => {
     backend.dispose();
   });
 
+  it("singularises a lone group", () => {
+    const backend = mock();
+    renderWithProviders(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+        groupCount={1}
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText("1 selected across 1 group")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("shows the size without a groups clause when there is no groupCount -- the shape the explorer produces", () => {
+    const backend = mock();
+    renderWithProviders(
+      <SelectionOperations
+        items={[
+          { scanId: "scan-completed-01", nodeId: 1 },
+          { scanId: "scan-completed-01", nodeId: 2 },
+          { scanId: "scan-completed-01", nodeId: 3 },
+        ]}
+        initiatedBy="test"
+        selectedBytes={3 * 1024 * 1024}
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText("3 selected · 3.0 MiB")).toBeVisible();
+    backend.dispose();
+  });
+
   it("keeps the summary but swaps the actions for the explanation when blocked", () => {
     const backend = mock();
     renderWithProviders(
@@ -83,8 +139,47 @@ describe("selection action bar", () => {
     const bar = screen.getByRole("region", { name: "Selection actions" });
     expect(within(bar).getByText("1 selected")).toBeVisible();
     expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+    // The announcer is the only live region here -- the explanation itself
+    // is plain text, since the announcer already covers the appearance.
     expect(within(bar).getAllByRole("status")).toHaveLength(1);
-    expect(within(bar).getByRole("status")).toHaveTextContent(/offline snapshot/i);
+    expect(within(bar).getByText(/offline snapshot/i)).toBeInTheDocument();
+    backend.dispose();
+  });
+
+  it("announces the bar's appearance exactly once, even as the selection and blocked state change underneath it", async () => {
+    const backend = mock();
+    const { rerender } = renderBar(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    expect(await within(bar).findByRole("status")).toHaveTextContent("Selection actions available");
+
+    rerender(
+      <SelectionOperations
+        items={[
+          { scanId: "scan-completed-01", nodeId: 1 },
+          { scanId: "scan-completed-01", nodeId: 2 },
+        ]}
+        initiatedBy="test"
+        disabledReason="it's an offline snapshot"
+      />,
+    );
+    rerender(
+      <SelectionOperations
+        items={[
+          { scanId: "scan-completed-01", nodeId: 1 },
+          { scanId: "scan-completed-01", nodeId: 2 },
+        ]}
+        initiatedBy="test"
+      />,
+    );
+
+    expect(within(bar).getAllByRole("status")).toHaveLength(1);
+    expect(within(bar).getByRole("status")).toHaveTextContent("Selection actions available");
     backend.dispose();
   });
 });
