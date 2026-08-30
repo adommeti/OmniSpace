@@ -30,6 +30,8 @@ interface OperationPreviewDialogProps {
   preview: OperationPreview | null;
   open: boolean;
   pending?: boolean;
+  /** A confirmation the backend refused (e.g. another operation is still running). */
+  error?: string | null;
   onOpenChange: (open: boolean) => void;
   onConfirm: (operationId: string) => void;
 }
@@ -46,6 +48,7 @@ export function OperationPreviewDialog({
   preview,
   open,
   pending = false,
+  error = null,
   onOpenChange,
   onConfirm,
 }: OperationPreviewDialogProps) {
@@ -79,6 +82,12 @@ export function OperationPreviewDialog({
       }}
     >
       <div className="flex flex-col gap-3 text-sm">
+        {error && (
+          <p role="alert" className="text-destructive text-xs">
+            {error}
+          </p>
+        )}
+
         <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5">
           <dt className="text-muted-foreground">Source</dt>
           <dd className="truncate font-medium" title={preview.sourceSummary}>

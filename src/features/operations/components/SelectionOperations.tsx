@@ -323,7 +323,7 @@ export function SelectionOperations({
         </Button>
       </div>
 
-      {error && (
+      {error && pending === null && (
         <p role="alert" className="text-destructive text-xs">
           {error}
         </p>
@@ -411,6 +411,7 @@ export function SelectionOperations({
         preview={pending}
         open={pending !== null}
         pending={execute.isPending}
+        error={error}
         onOpenChange={(open) => {
           // Radix only calls this for a user dismissal -- Escape, the close
           // button, a click outside. Confirming and failing both clear
@@ -429,6 +430,7 @@ export function SelectionOperations({
         onConfirm={(operationId) => {
           execute.mutate(operationId, {
             onSuccess: (record) => {
+              setError(null);
               setPending(null);
               onCompleted?.(record.operationId);
               if (queue.length > 0) {

@@ -451,12 +451,12 @@ describe("file operations", () => {
     await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
 
     // The backend refuses while another operation is running; the preview
-    // this would have consumed is left intact for the retry. (`getByText`,
-    // not `getByRole("alert")`: the error sits outside the dialog's portal,
-    // so Radix marks it `aria-hidden` while the dialog stays open -- still
-    // visible on screen, just excluded from the accessibility tree.)
+    // this would have consumed is left intact for the retry, and the error
+    // renders inside it so it stays reachable while the dialog is open.
     await waitFor(() =>
-      expect(screen.getByText(/wait for the running file operation to finish/i)).toBeVisible(),
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent(
+        /wait for the running file operation to finish/i,
+      ),
     );
     expect(screen.getByRole("dialog")).toBeInTheDocument();
 
@@ -466,6 +466,11 @@ describe("file operations", () => {
       within(screen.getByRole("dialog")).getByRole("button", { name: /^quarantine$/i }),
     );
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // The stale "already running" message does not linger after the retry
+    // succeeds.
+    expect(screen.queryByText(/wait for the running file operation to finish/i)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
 
     const journal = await backend.listOperations();
     expect(journal).toHaveLength(2);
