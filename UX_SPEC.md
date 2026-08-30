@@ -320,9 +320,12 @@ Never style Quarantine/Recycle and Permanent Delete identically.
 Copy, Move, Archive and SMB Quarantine open a prompt before the preview; the
 preview is still what the user confirms.
 
-- A labelled text field ("Path") prefilled from Settings when a default exists
-  (File operations card; SMB quarantine table per share). The prompt always
-  opens — a default never skips it.
+- A labelled text field prefilled from Settings when a default exists: "Path"
+  for Copy, Move and Archive (File operations card), "New name" for Rename (no
+  default). Quarantine's fields are labelled by share instead, with accessible
+  name "Quarantine folder for &lt;share&gt;" (prefilled from the SMB
+  quarantine table per share) — the next bullet covers the row layout and
+  picker. The prompt always opens — a default never skips it.
 - An **Edit…** button beside the field opens the native dialog: a folder picker
   for Copy and Move (accessible name "Edit destination folder"), a save dialog
   for Archive (accessible name "Edit archive file", default file name the
