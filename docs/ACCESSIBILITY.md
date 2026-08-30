@@ -97,17 +97,20 @@ the hash router and navigate the app away.
 `role="tree"` / `treeitem` / `group`, with `aria-level`, `aria-expanded`,
 `aria-selected`, and a roving tabindex giving the tree one primary tab stop.
 
-| Key           | Behaviour                                              |
-| ------------- | ------------------------------------------------------ |
-| ↑ / ↓         | Previous / next visible node                           |
-| →             | Expand a collapsed branch, else descend to first child |
-| ←             | Collapse an open branch, else ascend to parent         |
-| Home / End    | First / last visible node                              |
-| Enter / Space | Activate (scope to folder, or reveal file in Files)    |
+| Key           | Behaviour                                                    |
+| ------------- | ------------------------------------------------------------ |
+| ↑ / ↓         | Previous / next visible node                                 |
+| →             | Expand a collapsed branch, else descend to first child       |
+| ←             | Collapse an open branch, else ascend to parent               |
+| Home / End    | First / last visible node                                    |
+| Enter / Space | Activate (scope to folder, or reveal file in Files)          |
+| a–z, 0–9, …   | Type-ahead: next visible node starting with the typed prefix |
 
-Type-ahead (jump to the next node by first character) is **not implemented**.
-The APG lists it as optional for treeview, and the tree is fully operable
-without it, so it is recorded here as a known gap rather than silently omitted.
+Type-ahead is case-insensitive and wraps at the end of the tree. Characters
+typed within 500ms of each other accumulate into a prefix ("pu" lands on
+"Public" rather than "Projects"); repeating one character cycles through every
+node that starts with it. Keys held with Ctrl, Alt or Meta are left alone so
+application shortcuts still work with focus in the tree.
 
 ### Files grid
 

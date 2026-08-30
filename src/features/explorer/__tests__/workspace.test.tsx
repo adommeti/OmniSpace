@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MOCK_NOW, createMockBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
@@ -220,6 +220,142 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     // here and `second` would still read "-1".
     expect(root).toHaveAttribute("tabindex", "-1");
     expect(second).toHaveAttribute("tabindex", "0");
+  });
+
+  describe("tree type-ahead", () => {
+    /** Visible tree items in DOM order, with the label the user sees. */
+    async function visibleItems() {
+      const tree = await screen.findByRole("tree", { name: "Folder tree" });
+      await within(tree).findByRole("treeitem", { name: /^C:\\/ });
+      const items = within(tree).getAllByRole("treeitem");
+      // The root shows its display path ("C:\"); every other node its name.
+      const label = (el: HTMLElement) => {
+        const title = el.getAttribute("title") ?? "";
+        return el.getAttribute("aria-level") === "1" ? title : title.split("\\").pop()!;
+      };
+      return items.filter((el) => el.hasAttribute("title")).map((el) => ({ el, label: label(el) }));
+    }
+
+    /** Index of the next item after `from` (wrapping) whose label starts with `prefix`. */
+    function nextMatch(
+      items: { label: string }[],
+      from: number,
+      prefix: string,
+      inclusive = false,
+    ) {
+      const p = prefix.toLowerCase();
+      for (let step = inclusive ? 0 : 1; step <= items.length; step++) {
+        const i = (from + step) % items.length;
+        if (items[i]!.label.toLowerCase().startsWith(p)) return i;
+      }
+      return -1;
+    }
+
+    it("a printable character moves focus to the next node starting with it", async () => {
+      installMatchMedia(1920);
+      const { backend } = seededBackend();
+      const user = userEvent.setup();
+      renderApp(backend, "#/scans/scan-completed-01");
+      const items = await visibleItems();
+      // Pick a letter that is the initial of some later node (case-insensitively).
+      const target = items.findIndex((it, i) => i > 1 && /^[a-z]/i.test(it.label));
+      const letter = items[target]!.label[0]!;
+      const expected = nextMatch(items, 0, letter);
+      expect(expected).toBeGreaterThan(0);
+      items[0]!.el.focus();
+      await user.keyboard(letter.toUpperCase() === letter ? letter.toLowerCase() : letter);
+      expect(items[expected]!.el).toHaveFocus();
+      expect(items[expected]!.el).toHaveAttribute("tabindex", "0");
+      expect(items[0]!.el).toHaveAttribute("tabindex", "-1");
+    });
+
+    it("wraps around to the top when no later node matches", async () => {
+      installMatchMedia(1920);
+      const { backend } = seededBackend();
+      const user = userEvent.setup();
+      renderApp(backend, "#/scans/scan-completed-01");
+      const items = await visibleItems();
+      const last = items.length - 1;
+      // The second item's initial: from the bottom the only way to reach a
+      // match is to wrap (the root "C:\" may itself be that match).
+      const letter = items[1]!.label[0]!.toLowerCase();
+      const expected = nextMatch(items, last, letter);
+      expect(expected).toBeLessThan(last);
+      items[last]!.el.focus();
+      await user.keyboard(letter);
+      expect(items[expected]!.el).toHaveFocus();
+    });
+
+    it("rapid keystrokes accumulate into a prefix", async () => {
+      installMatchMedia(1920);
+      const { backend } = seededBackend();
+      const user = userEvent.setup();
+      renderApp(backend, "#/scans/scan-completed-01");
+      const items = await visibleItems();
+      // Find a two-letter prefix whose first match differs from the single
+      // letter's first match, so the assertion can tell the two apart.
+      let prefix = "";
+      let expected = -1;
+      for (let i = 1; i < items.length && !prefix; i++) {
+        const candidate = items[i]!.label.slice(0, 2).toLowerCase();
+        if (!/^[a-z]{2}$/.test(candidate)) continue;
+        const two = nextMatch(items, 0, candidate);
+        const one = nextMatch(items, 0, candidate[0]!);
+        if (two !== one) {
+          prefix = candidate;
+          expected = two;
+        }
+      }
+      expect(prefix).toHaveLength(2);
+      items[0]!.el.focus();
+      await user.keyboard(prefix);
+      expect(items[expected]!.el).toHaveFocus();
+    });
+
+    it("repeating the same character cycles through its matches", async () => {
+      installMatchMedia(1920);
+      const { backend } = seededBackend();
+      const user = userEvent.setup();
+      renderApp(backend, "#/scans/scan-completed-01");
+      const items = await visibleItems();
+      const letter = items[1]!.label[0]!.toLowerCase();
+      const first = nextMatch(items, 0, letter);
+      const second = nextMatch(items, first, letter);
+      expect(second).not.toBe(first);
+      items[0]!.el.focus();
+      await user.keyboard(letter);
+      expect(items[first]!.el).toHaveFocus();
+      await user.keyboard(letter);
+      expect(items[second]!.el).toHaveFocus();
+    });
+
+    it("the prefix resets after a pause", async () => {
+      installMatchMedia(1920);
+      const { backend } = seededBackend();
+      const user = userEvent.setup();
+      renderApp(backend, "#/scans/scan-completed-01");
+      const items = await visibleItems();
+      const a = items[1]!.label[0]!.toLowerCase();
+      const first = nextMatch(items, 0, a);
+      // A letter that starts some node but not `a + b` anywhere.
+      const b = items
+        .map((it) => it.label[0]!.toLowerCase())
+        .find((c) => /^[a-z]$/.test(c) && c !== a && nextMatch(items, 0, a + c, true) === -1)!;
+      expect(b).toBeDefined();
+      const afterPause = nextMatch(items, first, b);
+      items[0]!.el.focus();
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+      try {
+        await user.keyboard(a);
+        expect(items[first]!.el).toHaveFocus();
+        clock.mockReturnValue(now + 1_000);
+        await user.keyboard(b);
+        expect(items[afterPause]!.el).toHaveFocus();
+      } finally {
+        clock.mockRestore();
+      }
+    });
   });
 
   it("files grid keyboard selection: Shift+Home and Shift+End extend to the page edges", async () => {
