@@ -1,0 +1,177 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, renderHook, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
+
+import { DestinationPickerButton } from "@/features/operations/components/DestinationPickerButton";
+import { usePickDestination } from "@/features/operations/hooks";
+import { BackendProvider, createMockBackend } from "@/lib/backend";
+import { memoryStorage } from "@/lib/backend/mock/storage";
+import { AppErrorException } from "@/lib/tauri";
+
+function mock() {
+  return createMockBackend({ tickMs: null, latencyMs: 0, storage: memoryStorage() });
+}
+
+function wrapper(backend: ReturnType<typeof mock>) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return ({ children }: { children: ReactNode }) => (
+    <BackendProvider backend={backend}>
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </BackendProvider>
+  );
+}
+
+describe("usePickDestination", () => {
+  it("forwards the kind and start folder to the backend and resolves with the pick", async () => {
+    const backend = mock();
+    backend.pickDestination = vi.fn(async () => "D:\\picked");
+    const { result } = renderHook(() => usePickDestination(), { wrapper: wrapper(backend) });
+
+    result.current.mutate({ kind: "folder", startIn: "D:\\start" });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data).toBe("D:\\picked");
+    expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
+    backend.dispose();
+  });
+});
+
+describe("DestinationPickerButton", () => {
+  it("is a keyboard-reachable button named for the folder it chooses", async () => {
+    const backend = mock();
+    backend.pickDestination = vi.fn(async () => "D:\\picked");
+    const onPicked = vi.fn();
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={"D:\\start"}
+          onPicked={onPicked}
+          onError={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const button = screen.getByRole("button", { name: "Edit destination folder" });
+    expect(button).toHaveTextContent("Edit…");
+    expect(button).toHaveAttribute("type", "button");
+
+    await user.tab();
+    expect(button).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    await waitFor(() => expect(onPicked).toHaveBeenCalledWith("D:\\picked"));
+    expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\start");
+    backend.dispose();
+  });
+
+  it("names the archive dialog differently", () => {
+    const backend = mock();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="archive"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={vi.fn()}
+        />
+      </Wrapper>,
+    );
+    expect(screen.getByRole("button", { name: "Edit archive file" })).toBeVisible();
+    backend.dispose();
+  });
+
+  it("does nothing on cancel", async () => {
+    const backend = mock();
+    backend.pickDestination = vi.fn(async () => null);
+    const onPicked = vi.fn();
+    const onError = vi.fn();
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={onPicked}
+          onError={onError}
+        />
+      </Wrapper>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Edit destination folder" }));
+    await waitFor(() => expect(backend.pickDestination).toHaveBeenCalledTimes(1));
+    expect(backend.pickDestination).toHaveBeenCalledWith("folder", null);
+    expect(onPicked).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    backend.dispose();
+  });
+
+  it("hands a plugin failure to onError as an AppError", async () => {
+    const backend = mock();
+    backend.pickDestination = vi.fn(async () => {
+      throw new AppErrorException({
+        code: "DIALOG_FAILED",
+        category: "internal",
+        message: "The system dialog could not be opened.",
+        retryable: true,
+      });
+    });
+    const onError = vi.fn();
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={onError}
+        />
+      </Wrapper>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Edit destination folder" }));
+    await waitFor(() =>
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({
+          code: "DIALOG_FAILED",
+          message: "The system dialog could not be opened.",
+        }),
+      ),
+    );
+    backend.dispose();
+  });
+
+  it("is disabled while the native dialog is open", async () => {
+    const backend = mock();
+    let resolvePick: (value: string | null) => void = () => undefined;
+    backend.pickDestination = vi.fn(
+      () => new Promise<string | null>((resolve) => (resolvePick = resolve)),
+    );
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={vi.fn()}
+        />
+      </Wrapper>,
+    );
+
+    const button = screen.getByRole("button", { name: "Edit destination folder" });
+    await user.click(button);
+    await waitFor(() => expect(button).toBeDisabled());
+    resolvePick(null);
+    await waitFor(() => expect(button).toBeEnabled());
+    backend.dispose();
+  });
+});
