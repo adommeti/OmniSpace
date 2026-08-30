@@ -49,7 +49,7 @@ export function DuplicatesPage() {
       : (list[0]?.runId ?? null);
 
   const { selection, toggle, clear } = useDuplicateSelection(selectedRunId);
-  const summary = summarize(selection);
+  const summary = useMemo(() => summarize(selection), [selection]);
   const items = useMemo(() => toItems(selection), [selection]);
   const planGroups = useMemo(() => toPlanGroups(selection), [selection]);
   // Imported scans are read-only for file operations (ADR-012); a duplicate
@@ -59,6 +59,15 @@ export function DuplicatesPage() {
     [scans.data],
   );
   const touchesImported = items.some((item) => importedScanIds.has(item.scanId));
+  // Fail closed: if the scan list could not be loaded, there is no way to
+  // tell whether the selection touches an imported (read-only) snapshot, so
+  // file operations stay blocked rather than silently allowed.
+  const disabledReason =
+    scans.data === undefined
+      ? "the scan list could not be loaded, so the offline-snapshot check cannot be made — retry above"
+      : touchesImported
+        ? IMPORTED_SCAN_DISABLED_REASON
+        : undefined;
 
   const run = useDuplicateRun(selectedRunId);
   const active = list.some(isActiveDuplicateRun);
@@ -153,7 +162,7 @@ export function DuplicatesPage() {
           groupCount={summary.groups}
           onClear={clear}
           onStarted={clear}
-          disabledReason={touchesImported ? IMPORTED_SCAN_DISABLED_REASON : undefined}
+          disabledReason={disabledReason}
         />
       )}
     </div>

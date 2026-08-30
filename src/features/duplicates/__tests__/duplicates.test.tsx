@@ -1,11 +1,16 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
-import { MAX_PAGE_SIZE, type PageRequest } from "@/lib/tauri";
+import {
+  DEFAULT_DUPLICATE_CONFIG,
+  isActiveDuplicateRun,
+  MAX_PAGE_SIZE,
+  type PageRequest,
+} from "@/lib/tauri";
 import { installMatchMedia } from "@/test/match-media";
 
 import { renderApp } from "@/features/explorer/__tests__/helpers";
@@ -76,7 +81,7 @@ async function startWithNoMinimum(
 async function finishRun(backend: OmniSpaceBackend & { tick: (n?: number) => void }) {
   for (let i = 0; i < 500; i += 1) {
     const runs = await backend.listDuplicateRuns();
-    if (runs.length > 0 && !runs.some((r) => r.state === "running")) return;
+    if (runs.length > 0 && !runs.some(isActiveDuplicateRun)) return;
     await act(async () => {
       backend.tick(5);
     });
@@ -182,6 +187,12 @@ describe("duplicates workspace", () => {
     const table = within(groups).getByRole("table");
     const boxes = within(table).getAllByRole("checkbox");
 
+    // Members can share a basename ("Select report.pdf" x4 is ambiguous), so
+    // the checkbox's accessible description is the row's full path.
+    const firstPath = boxes[0]!.closest("tr")!.querySelector("span[title]")!.getAttribute("title");
+    expect(firstPath).toBeTruthy();
+    expect(boxes[0]).toHaveAccessibleDescription(firstPath!);
+
     await user.click(boxes[0]!);
     expect(within(groups).getByText(`1 of ${memberCount} selected`)).toBeVisible();
     expect(within(groups).queryByText(/every copy in this group/i)).toBeNull();
@@ -242,13 +253,9 @@ describe("duplicates workspace", () => {
     const setup = await screen.findByRole("region", { name: "New analysis" });
     // Two scopes make enough groups to page at 50 per page in the mock.
     const scopes = within(setup).getAllByRole("checkbox");
-    await user.click(scopes[0]!);
-    if (scopes[1]) await user.click(scopes[1]);
-    await user.selectOptions(
-      within(setup).getByLabelText("Smallest file to consider"),
-      "No minimum",
-    );
-    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+    expect(scopes.length).toBeGreaterThan(1);
+    for (const box of scopes.slice(0, 2)) await user.click(box);
+    await startWithNoMinimum(user, setup, scopes[0]!);
     await finishRun(backend);
 
     const groups = await screen.findByRole("region", { name: /confirmed groups/i });
@@ -265,13 +272,12 @@ describe("duplicates workspace", () => {
     await user.click(secondBoxes[0]!);
     expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
 
-    // Paging away and back does not lose the ticks.
-    const next = within(groups).queryByRole("button", { name: "Next" });
-    if (next) {
-      await user.click(next);
-      await user.click(within(groups).getByRole("button", { name: "Prev" }));
-      expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
-    }
+    // Paging away and back does not lose the ticks. The mock produces more
+    // than 50 groups for two scopes, so a Next button is guaranteed here.
+    const next = within(groups).getByRole("button", { name: "Next" });
+    await user.click(next);
+    await user.click(within(groups).getByRole("button", { name: "Prev" }));
+    expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
 
     // The bar carries the same actions the explorer offers, and Clear empties it.
     expect(within(bar).getByRole("group", { name: "File operations" })).toBeInTheDocument();
@@ -332,5 +338,38 @@ describe("duplicates workspace", () => {
     const bar = await screen.findByRole("region", { name: "Selection actions" });
     expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
     expect(within(bar).getByText(/still find duplicates in it/i)).toBeVisible();
+  });
+
+  it("fails closed on the imported-scan gate when the scan list could not be loaded", async () => {
+    const { backend } = recording(mock());
+    // Seeded directly on the backend rather than through the setup form: the
+    // duplicate engine reads scan content straight from storage, not through
+    // `listScans`, so a run can exist even while that query is broken -- and
+    // that is exactly the case this test needs to reach.
+    await backend.startDuplicateRun({
+      config: {
+        scopes: [{ scanId: "scan-completed-01", nodeId: null }],
+        minSizeBytes: 1,
+        fingerprint: DEFAULT_DUPLICATE_CONFIG.fingerprint,
+        verifyBytes: DEFAULT_DUPLICATE_CONFIG.verifyBytes,
+        performancePreset: DEFAULT_DUPLICATE_CONFIG.performancePreset,
+      },
+    });
+    await finishRun(backend);
+    backend.listScans = vi.fn().mockRejectedValue(new Error("scan list unavailable"));
+
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+
+    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
+
+    // Whether the selection touches an imported (read-only) snapshot cannot
+    // be known without the scan list, so operations stay blocked rather than
+    // silently allowed.
+    const bar = await screen.findByRole("region", { name: "Selection actions" });
+    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+    expect(within(bar).getByText(/could not be loaded/i)).toBeVisible();
   });
 });

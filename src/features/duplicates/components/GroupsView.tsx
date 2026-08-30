@@ -139,6 +139,7 @@ function GroupRow({
   onToggleMember: (file: DuplicateFile, memberCount: number) => void;
 }) {
   const panelId = `dup-group-${group.groupId}`;
+  const noteId = `dup-group-${group.groupId}-note`;
   return (
     <li>
       <button
@@ -146,6 +147,7 @@ function GroupRow({
         onClick={onToggle}
         aria-expanded={open}
         aria-controls={panelId}
+        aria-describedby={allCopies ? noteId : undefined}
         className="hover:bg-accent flex w-full items-center gap-2 px-3 py-2 text-left text-sm"
       >
         {open ? (
@@ -172,7 +174,11 @@ function GroupRow({
         </span>
       </button>
       {allCopies && (
-        <p role="note" className="text-warning-foreground dark:text-warning px-3 pb-2 text-xs">
+        <p
+          id={noteId}
+          role="note"
+          className="text-warning-foreground dark:text-warning px-3 pb-2 text-xs"
+        >
           Every copy in this group is selected. If this operation removes files, nothing of this
           file stays where it is.
         </p>

@@ -10,6 +10,11 @@ import { useState } from "react";
 import { DUPLICATE_LIMITS, useDuplicateGroupFiles } from "../hooks";
 import { fileName, isSelected, type Selection } from "../selection";
 
+/** An id built from a scan id and node id, with anything invalid in an HTML id replaced. */
+function memberDomId(file: DuplicateFile): string {
+  return `dup-member-${file.scanId}-${file.nodeId}`.replace(/[^A-Za-z0-9_-]/g, "-");
+}
+
 interface GroupMembersProps {
   runId: string;
   groupId: number;
@@ -79,26 +84,33 @@ export function GroupMembers({
             </tr>
           </thead>
           <tbody>
-            {items.map((file) => (
-              <tr key={`${file.scanId}-${file.nodeId}`} className="border-t">
-                <td className="py-1 pr-2 align-middle">
-                  <Checkbox
-                    checked={isSelected(selection, file)}
-                    onCheckedChange={() => onToggle(file, memberCount)}
-                    aria-label={`Select ${fileName(file.displayPath)}`}
-                  />
-                </td>
-                <td className="max-w-0 py-1 pr-3">
-                  <span className="block truncate font-mono" title={file.displayPath}>
-                    {file.displayPath}
-                  </span>
-                </td>
-                <td className="py-1 pr-3 whitespace-nowrap">{file.ownerSid ?? "—"}</td>
-                <td className="py-1 whitespace-nowrap tabular-nums">
-                  {file.modifiedAt ? new Date(file.modifiedAt).toLocaleString() : "—"}
-                </td>
-              </tr>
-            ))}
+            {items.map((file) => {
+              // Members can share a basename ("Select report.pdf" x4 is
+              // ambiguous), so the checkbox's accessible description points
+              // at this row's full path.
+              const pathId = memberDomId(file);
+              return (
+                <tr key={`${file.scanId}-${file.nodeId}`} className="border-t">
+                  <td className="py-1 pr-2 align-middle">
+                    <Checkbox
+                      checked={isSelected(selection, file)}
+                      onCheckedChange={() => onToggle(file, memberCount)}
+                      aria-label={`Select ${fileName(file.displayPath)}`}
+                      aria-describedby={pathId}
+                    />
+                  </td>
+                  <td className="max-w-0 py-1 pr-3">
+                    <span id={pathId} className="block truncate font-mono" title={file.displayPath}>
+                      {file.displayPath}
+                    </span>
+                  </td>
+                  <td className="py-1 pr-3 whitespace-nowrap">{file.ownerSid ?? "—"}</td>
+                  <td className="py-1 whitespace-nowrap tabular-nums">
+                    {file.modifiedAt ? new Date(file.modifiedAt).toLocaleString() : "—"}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
