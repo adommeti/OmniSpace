@@ -1,5 +1,5 @@
 import { Archive, Copy, FolderInput, PencilLine, ShieldAlert, Trash2, Undo2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -13,7 +13,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAppSettings } from "@/features/settings/hooks";
-import { AppErrorException } from "@/lib/tauri";
+import { AppErrorException, isActiveOperation } from "@/lib/tauri";
 import type {
   OperationItemRef,
   OperationKind,
@@ -27,6 +27,7 @@ import { DEFAULT_COLLISION_POLICY, OPERATION_LABELS } from "@/lib/tauri";
 import {
   useDiscardOperationPreview,
   useExecuteOperation,
+  useOperation,
   useOperationCapabilities,
   usePreviewOperation,
   useResolveQuarantineRoots,
@@ -102,7 +103,19 @@ export function SelectionOperations({
   const [pending, setPending] = useState<OperationPreview | null>(null);
   /** Plans still to preview once the current preview is confirmed or dismissed. */
   const [queue, setQueue] = useState<OperationPlan[]>([]);
+  /**
+   * The just-started operation a queued batch is waiting on. Only one
+   * operation runs at a time (mirrors `MAX_ACTIVE_OPERATIONS` in
+   * `operations::service`), so the next share cannot even be confirmed
+   * until this one reaches a terminal state -- set only when `queue` still
+   * has plans left; a single plan never sets it.
+   */
+  const [awaiting, setAwaiting] = useState<string | null>(null);
+  /** How many plans the current queued batch started with, for "k of N". */
+  const [batchSize, setBatchSize] = useState(0);
   const [error, setError] = useState<string | null>(null);
+
+  const awaitedOperation = useOperation(awaiting);
 
   const blocked = disabledReason !== undefined;
   const single = items.length === 1;
@@ -111,15 +124,8 @@ export function SelectionOperations({
     items.length === 0 ||
     preview.isPending ||
     execute.isPending ||
-    resolveRoots.isPending;
-
-  if (blocked) {
-    return (
-      <p role="status" className="text-muted-foreground text-xs">
-        File operations are disabled for this scan: {disabledReason}
-      </p>
-    );
-  }
+    resolveRoots.isPending ||
+    awaiting !== null;
 
   const defaults = settings.data?.operations;
   const collisionPolicy = defaults?.collisionPolicy ?? DEFAULT_COLLISION_POLICY;
@@ -138,6 +144,7 @@ export function SelectionOperations({
       onSuccess: (result) => setPending(result),
       onError: (e) => {
         setQueue([]);
+        setAwaiting(null);
         setError(
           e instanceof AppErrorException ? e.error.message : "The plan could not be previewed.",
         );
@@ -150,6 +157,32 @@ export function SelectionOperations({
     const [next, ...rest] = queue;
     if (next) start(next, rest);
   };
+
+  // Once the operation a queued batch is waiting on reaches a terminal
+  // state, move on to the next share. `useOperationEvents` (mounted once at
+  // the app root) writes every `operations://*` event straight into this
+  // same `useOperation` cache entry, so this fires off the live progress
+  // feed rather than the 15s poll backstop. TanStack Query v5 has no
+  // `onSuccess` on `useQuery` any more, so an effect is the sanctioned way
+  // to react to that cache entry settling -- not a derivable render value.
+  useEffect(() => {
+    if (!awaiting) return;
+    const record = awaitedOperation.data;
+    if (record && !isActiveOperation(record.state)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- reacting to an external store (the query cache) settling, not deriving render state; `advance`/`queue` read fresh values, so depending on them would re-run this on every plan change instead of only when the awaited record turns terminal.
+      setAwaiting(null);
+      advance();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `advance` closes over `queue`, which is exactly what must stay fresh here; adding it would re-run this effect (and risk re-advancing) on every unrelated plan/queue change instead of only when the awaited record turns terminal.
+  }, [awaiting, awaitedOperation.data]);
+
+  if (blocked) {
+    return (
+      <p role="status" className="text-muted-foreground text-xs">
+        File operations are disabled for this scan: {disabledReason}
+      </p>
+    );
+  }
 
   const openPrompt = (kind: OperationKindId) => {
     switch (kind) {
@@ -192,7 +225,10 @@ export function SelectionOperations({
         plan({ kind: "quarantine", quarantineRoot: row.root.trim() }, row.items),
       );
       const [first, ...rest] = plans;
-      if (first) start(first, rest);
+      if (first) {
+        setBatchSize(plans.length);
+        start(first, rest);
+      }
       return;
     }
     const value = prompt.value.trim();
@@ -293,6 +329,13 @@ export function SelectionOperations({
         </p>
       )}
 
+      {awaiting && (
+        <p role="status" className="text-muted-foreground text-xs">
+          Quarantining share {batchSize - queue.length} of {batchSize} — the next preview opens when
+          this one finishes.
+        </p>
+      )}
+
       <Dialog open={prompt !== null} onOpenChange={(open) => !open && setPrompt(null)}>
         <DialogContent>
           <DialogHeader>
@@ -377,6 +420,10 @@ export function SelectionOperations({
           if (open) return;
           if (pending) discard.mutate(pending.operationId);
           setPending(null);
+          // A queued preview is only ever shown once its predecessor has
+          // already reached a terminal state (see the `awaiting` effect
+          // above), so dismissing it can move on immediately -- there is
+          // nothing left to wait for.
           advance();
         }}
         onConfirm={(operationId) => {
@@ -384,11 +431,26 @@ export function SelectionOperations({
             onSuccess: (record) => {
               setPending(null);
               onCompleted?.(record.operationId);
-              advance();
+              if (queue.length > 0) {
+                // More shares to go: wait for this one to finish (only one
+                // operation can run at a time) before previewing the next.
+                setAwaiting(record.operationId);
+              } else {
+                advance();
+              }
             },
             onError: (e) => {
+              if (e instanceof AppErrorException && e.error.code === "OPERATION_ALREADY_RUNNING") {
+                // Another operation is still running -- nothing was consumed
+                // on the backend side for this attempt, so leave the preview
+                // (and the rest of the queue) exactly as it was: the user
+                // can just confirm again once it clears.
+                setError(e.error.message);
+                return;
+              }
               setPending(null);
               setQueue([]);
+              setAwaiting(null);
               setError(
                 e instanceof AppErrorException ? e.error.message : "The operation could not start.",
               );

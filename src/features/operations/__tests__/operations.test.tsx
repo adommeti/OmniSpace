@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { act } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { SelectionOperations } from "@/features/operations";
+import { SelectionOperations, useOperationEvents } from "@/features/operations";
 import { OperationItemsTable } from "@/features/operations/components/OperationItemsTable";
 import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
@@ -44,6 +44,18 @@ async function selectionFrom(
     .filter((n) => n.node.objectType === "file")
     .slice(0, count)
     .map((n) => ({ scanId, nodeId: n.node.nodeId }));
+}
+
+/**
+ * `SelectionOperations` learns a queued quarantine's prior share is done via
+ * `useOperationEvents`, which in the real app is mounted once at the app
+ * root (`AppProviders`) -- not by `renderWithProviders`. Mounting it here,
+ * under the same `QueryClientProvider`, is what lets `backend.tick()` reach
+ * the component's `useOperation` cache entry without a 15s poll.
+ */
+function OperationsHarness(props: { items: readonly OperationItemRef[]; initiatedBy: string }) {
+  useOperationEvents();
+  return <SelectionOperations {...props} />;
 }
 
 /** Advance the simulated engine until the batch reaches a terminal state. */
@@ -359,7 +371,7 @@ describe("file operations", () => {
     const share = await selectionFrom(backend, "scan-errors-01", 1);
     const user = userEvent.setup();
     renderWithProviders(
-      <SelectionOperations items={[...local, ...share]} initiatedBy="test selection" />,
+      <OperationsHarness items={[...local, ...share]} initiatedBy="test selection" />,
       backend,
     );
     const bar = await screen.findByRole("group", { name: "File operations" });
@@ -383,30 +395,81 @@ describe("file operations", () => {
     // (`getByTitle` targets the summary "Destination" field exactly -- a
     // substring match over all text would also hit each item's own, longer,
     // destinationPath, which is built from this same root.)
-    let preview = await screen.findByRole("dialog");
+    const preview = await screen.findByRole("dialog");
     expect(within(preview).getByTitle("C:\\.omnispace-quarantine")).toBeInTheDocument();
     await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
 
-    // Second preview follows automatically: the share.
-    await waitFor(() => {
-      const next = screen.getByRole("dialog");
-      expect(within(next).getByTitle("\\\\fs02.corp.example\\home$\\q")).toBeInTheDocument();
-    });
+    // Only one operation runs at a time (mirrors the real single-operation
+    // queue): the next preview does not open while the local-drive
+    // quarantine is still running -- a waiting status is shown instead.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(
+      "Quarantining share 1 of 2 — the next preview opens when this one finishes.",
+    );
 
-    // Only one operation runs at a time (the mock enforces the same single-
-    // active-operation rule as the real backend): let the local-drive
-    // quarantine finish before the share's plan can be confirmed.
     const [firstRecord] = await backend.listOperations();
     if (!firstRecord) throw new Error("expected the local-drive operation to be recorded");
     await finish(backend, firstRecord.operationId);
 
-    preview = screen.getByRole("dialog");
-    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+    // The share's preview opens automatically once the first finishes.
+    const next = await screen.findByRole("dialog");
+    expect(within(next).getByTitle("\\\\fs02.corp.example\\home$\\q")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+    await user.click(within(next).getByRole("button", { name: /^quarantine$/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     const journal = await backend.listOperations();
     expect(journal).toHaveLength(2);
     expect(journal.map((r) => r.kind.kind)).toEqual(["quarantine", "quarantine"]);
+    backend.dispose();
+  });
+
+  it("keeps a blocked confirmation's preview open so retrying it just works", async () => {
+    const backend = mock();
+    const blockerItems = await selection(backend, 1);
+    const blocker = await backend.previewOperation({
+      kind: { kind: "permanentDelete" },
+      items: blockerItems,
+      collisionPolicy: "skip",
+      initiatedBy: "background",
+    });
+    await backend.executeOperation(blocker.operationId); // left running, never ticked
+
+    const items = await selectionFrom(backend, "scan-completed-01", 1);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: /^quarantine$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+
+    // The backend refuses while another operation is running; the preview
+    // this would have consumed is left intact for the retry. (`getByText`,
+    // not `getByRole("alert")`: the error sits outside the dialog's portal,
+    // so Radix marks it `aria-hidden` while the dialog stays open -- still
+    // visible on screen, just excluded from the accessibility tree.)
+    await waitFor(() =>
+      expect(screen.getByText(/wait for the running file operation to finish/i)).toBeVisible(),
+    );
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    await finish(backend, blocker.operationId);
+
+    await user.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: /^quarantine$/i }),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    const journal = await backend.listOperations();
+    expect(journal).toHaveLength(2);
+    expect(journal.map((r) => r.kind.kind)).toEqual(["permanentDelete", "quarantine"]);
     backend.dispose();
   });
 
