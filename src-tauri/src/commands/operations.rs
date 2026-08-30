@@ -203,27 +203,38 @@ fn configured_default(kind: DestinationPickKind, settings: &AppSettings) -> Opti
     }
 }
 
-/// The file-name half of an archive `start_in`. The frontend sends
-/// `<folder>\<selection>.zip` so the save dialog can open in the folder with
-/// the name filled in; a value that is not a `.zip` file is a folder only.
-/// Split manually on `\` or `/` rather than `Path::file_name`: on macOS `\`
-/// is not a path separator, so `Path::file_name` would return a Windows-style
-/// `start_in` unsplit.
-fn archive_file_name(start_in: Option<&str>) -> Option<String> {
-    let name = start_in?.rsplit(['\\', '/']).next()?;
-    if name.to_ascii_lowercase().ends_with(".zip") {
-        Some(name.to_string())
-    } else {
-        None
-    }
-}
+/// Splits an archive `start_in` into its folder and file-name halves. The
+/// frontend sends `<folder>\<selection>.zip` so the save dialog can open in
+/// the folder with the name filled in; this returns `None` unless the tail
+/// is a `.zip` name, and `dir` is `None` when there is no separator (a bare
+/// file name with no folder). Split manually on `\` or `/` rather than
+/// `Path::file_name`/`Path::parent`: on macOS `\` is not a path separator,
+/// so those would treat a Windows-style `start_in` as one unsplit name.
+fn split_archive_start_in(start_in: &str) -> Option<(Option<&str>, &str)> {
+    let is_zip_name = |name: &str| {
+        name.rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip"))
+    };
 
-/// The folder half of an archive `start_in` once the file name has been
-/// split off: everything before the last separator, or `None` if there is
-/// no separator (a bare file name with no folder).
-fn archive_start_dir(start_in: &str) -> Option<&str> {
-    let idx = start_in.rfind(['\\', '/'])?;
-    Some(&start_in[..idx])
+    match start_in.rsplit_once(['\\', '/']) {
+        None => is_zip_name(start_in).then_some((None, start_in)),
+        Some((head, name)) => {
+            if !is_zip_name(name) {
+                return None;
+            }
+            // A bare root has no meaningful head: `/r.zip` splits to
+            // `("", "r.zip")` and `C:\r.zip` splits to `("C:", "r.zip")` --
+            // an empty string or a drive letter alone isn't a directory the
+            // dialog can open, so keep the separator (`/`, `C:\`) in `dir`
+            // rather than dropping it.
+            let dir = if head.is_empty() || head.ends_with(':') {
+                &start_in[..=head.len()]
+            } else {
+                head
+            };
+            Some((Some(dir), name))
+        }
+    }
 }
 
 fn picked_to_string(picked: tauri_plugin_dialog::FilePath) -> AppResult<String> {
@@ -349,13 +360,19 @@ pub async fn pick_destination<R: tauri::Runtime>(
     kind: DestinationPickKind,
     start_in: Option<String>,
 ) -> AppResult<Option<String>> {
-    let file_name = match kind {
-        DestinationPickKind::Archive => archive_file_name(start_in.as_deref()),
+    // Split into an owned `(dir, name)` up front so the borrow of `start_in`
+    // taken by `split_archive_start_in` is dropped before `start_in` itself
+    // is moved into the fallback arm below.
+    let archive_split: Option<(Option<String>, String)> = match kind {
+        DestinationPickKind::Archive => start_in
+            .as_deref()
+            .and_then(split_archive_start_in)
+            .map(|(dir, name)| (dir.map(str::to_string), name.to_string())),
         DestinationPickKind::Folder => None,
     };
-    let folder_start_in = match (&file_name, &start_in) {
-        (Some(_), Some(s)) => archive_start_dir(s).map(str::to_string),
-        _ => start_in,
+    let (folder_start_in, file_name) = match archive_split {
+        Some((dir, name)) => (dir, Some(name)),
+        None => (start_in, None),
     };
 
     let directory = blocking(&state, move |s| {
@@ -375,7 +392,10 @@ pub async fn pick_destination<R: tauri::Runtime>(
         DestinationPickKind::Folder => dialog.blocking_pick_folder(),
         DestinationPickKind::Archive => dialog
             .add_filter("ZIP archive", &["zip"])
-            .set_file_name(file_name.as_deref().unwrap_or("archive.zip"))
+            // Only reached if the frontend sends no `.zip` name; kept aligned
+            // with the frontend's own fallback (`DEFAULT_ARCHIVE_NAME` in
+            // `src/features/operations/destination.ts`).
+            .set_file_name(file_name.as_deref().unwrap_or("selection.zip"))
             .blocking_save_file(),
     };
     let Some(picked) = picked else {
@@ -584,31 +604,34 @@ mod tests {
     }
 
     #[test]
-    fn archive_file_name_is_taken_from_a_zip_start_in() {
+    fn split_archive_start_in_separates_folder_and_zip_name() {
         assert_eq!(
-            archive_file_name(Some("D:\\out\\report.zip")),
-            Some("report.zip".to_string())
+            split_archive_start_in("D:\\out\\report.zip"),
+            Some((Some("D:\\out"), "report.zip"))
         );
         assert_eq!(
-            archive_file_name(Some("report.zip")),
-            Some("report.zip".to_string())
+            split_archive_start_in("/Users/me/out/report.zip"),
+            Some((Some("/Users/me/out"), "report.zip"))
         );
-        assert_eq!(archive_file_name(Some("D:\\out")), None);
-        assert_eq!(archive_file_name(Some("D:\\out\\")), None);
-        assert_eq!(archive_file_name(None), None);
         assert_eq!(
-            archive_file_name(Some("/Users/me/out/report.zip")),
-            Some("report.zip".to_string())
+            split_archive_start_in("report.zip"),
+            Some((None, "report.zip"))
         );
+        assert_eq!(
+            split_archive_start_in("REPORT.ZIP"),
+            Some((None, "REPORT.ZIP"))
+        );
+        assert_eq!(split_archive_start_in("D:\\out"), None);
+        assert_eq!(split_archive_start_in("D:\\out\\"), None);
+        assert_eq!(split_archive_start_in("x.zipx"), None);
     }
 
     #[test]
-    fn archive_start_dir_is_everything_before_the_last_separator() {
-        assert_eq!(archive_start_dir("D:\\out\\report.zip"), Some("D:\\out"));
+    fn split_archive_start_in_keeps_the_separator_for_a_root() {
         assert_eq!(
-            archive_start_dir("/Users/me/out/report.zip"),
-            Some("/Users/me/out")
+            split_archive_start_in("C:\\r.zip"),
+            Some((Some("C:\\"), "r.zip"))
         );
-        assert_eq!(archive_start_dir("report.zip"), None);
+        assert_eq!(split_archive_start_in("/r.zip"), Some((Some("/"), "r.zip")));
     }
 }
