@@ -23,8 +23,8 @@ export interface SelectedMember {
 export type MemberKey = `${string}:${number}`;
 export interface GroupSelection {
   /** Total members of the group, as the group row reported it. */
-  memberCount: number;
-  members: ReadonlyMap<MemberKey, SelectedMember>;
+  readonly memberCount: number;
+  readonly members: ReadonlyMap<MemberKey, SelectedMember>;
 }
 export type Selection = ReadonlyMap<number, GroupSelection>;
 
@@ -152,7 +152,7 @@ export function useDuplicateSelection(runId: string | null) {
   const toggle = useCallback(
     (file: DuplicateFile, memberCount: number) =>
       setState((prev) => ({
-        runId,
+        runId: runId ?? prev.runId,
         selection: toggleMember(
           prev.runId === runId ? prev.selection : EMPTY_SELECTION,
           file,
@@ -161,7 +161,10 @@ export function useDuplicateSelection(runId: string | null) {
       })),
     [runId],
   );
-  const clear = useCallback(() => setState({ runId, selection: EMPTY_SELECTION }), [runId]);
+  const clear = useCallback(
+    () => setState((prev) => ({ runId: runId ?? prev.runId, selection: EMPTY_SELECTION })),
+    [runId],
+  );
 
   return { selection, toggle, clear };
 }

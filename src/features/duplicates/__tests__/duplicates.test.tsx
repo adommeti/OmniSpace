@@ -57,16 +57,23 @@ function recording(inner: ReturnType<typeof mock>) {
  * minimum; the real default exists to keep tiny files out of a real run.
  */
 async function startWithNoMinimum(user: ReturnType<typeof userEvent.setup>, setup: HTMLElement) {
-  await user.click(within(setup).getAllByRole("checkbox")[0]!);
+  const box = within(setup).getAllByRole("checkbox")[0]!;
+  if (box.getAttribute("aria-checked") !== "true") await user.click(box);
   await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
   await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
 }
 
-/** Advance the simulated engine until the run reaches a terminal state. */
+/**
+ * Advance the simulated engine until every run reaches a terminal state.
+ * Checks the whole list, not just the first entry: the mock's clock is
+ * frozen in these tests, so two runs started back to back share the same
+ * `startedAt` and sort no differently than insertion order -- the newest run
+ * is not reliably at index 0.
+ */
 async function finishRun(backend: OmniSpaceBackend & { tick: (n?: number) => void }) {
   for (let i = 0; i < 500; i += 1) {
     const runs = await backend.listDuplicateRuns();
-    if (runs.length > 0 && runs[0]?.state !== "running") return;
+    if (runs.length > 0 && !runs.some((r) => r.state === "running")) return;
     await act(async () => {
       backend.tick(5);
     });
@@ -124,7 +131,7 @@ describe("duplicates workspace", () => {
     }
   });
 
-  it("never offers to delete a duplicate or preselects a copy", async () => {
+  it("preselects nothing, offers no select-all and never nominates a copy", async () => {
     const { backend } = recording(mock());
     const user = userEvent.setup();
     renderApp(backend, "#/duplicates");
@@ -137,12 +144,48 @@ describe("duplicates workspace", () => {
     await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
     const table = within(groups).getByRole("table");
 
-    // No selection affordance and no destructive verb anywhere in the results.
-    expect(within(table).queryAllByRole("checkbox")).toHaveLength(0);
+    // Members are selectable one at a time, and none is selected on load.
+    const boxes = within(table).getAllByRole("checkbox");
+    expect(boxes.length).toBeGreaterThan(1);
+    for (const box of boxes) expect(box).toHaveAttribute("aria-checked", "false");
+    expect(within(groups).queryByRole("checkbox", { name: /select all/i })).toBeNull();
     expect(within(table).queryAllByRole("radio")).toHaveLength(0);
+
+    // No control selects more than one row.
+    await user.click(boxes[0]!);
+    expect(within(table).getAllByRole("checkbox", { checked: true })).toHaveLength(1);
+    expect(screen.queryByRole("region", { name: "Selection actions" })).not.toBeNull();
+
+    // And nothing in the results says which copy to remove.
     expect(within(groups).queryByText(/safe to delete/i)).toBeNull();
     expect(within(groups).queryByRole("button", { name: /delete duplicates?/i })).toBeNull();
     expect(within(groups).queryByRole("button", { name: /clean ?up/i })).toBeNull();
+  });
+
+  it("shows k of n selected on the group and notes when every copy is selected", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    await startWithNoMinimum(user, setup);
+    await finishRun(backend);
+
+    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+    const header = within(groups).getAllByRole("button", { expanded: false })[0]!;
+    const memberCount = Number(/(\d+) identical files/.exec(header.textContent ?? "")?.[1]);
+    expect(memberCount).toBeGreaterThan(1);
+    await user.click(header);
+    const table = within(groups).getByRole("table");
+    const boxes = within(table).getAllByRole("checkbox");
+
+    await user.click(boxes[0]!);
+    expect(within(groups).getByText(`1 of ${memberCount} selected`)).toBeVisible();
+    expect(within(groups).queryByText(/every copy in this group/i)).toBeNull();
+
+    for (const box of boxes.slice(1, memberCount)) await user.click(box);
+    expect(within(groups).getByText(`${memberCount} of ${memberCount} selected`)).toBeVisible();
+    expect(within(groups).getByText(/every copy in this group is selected/i)).toBeVisible();
   });
 
   it("surfaces skipped candidates rather than hiding a coverage gap", async () => {
@@ -186,5 +229,78 @@ describe("duplicates workspace", () => {
       const runs = await backend.listDuplicateRuns();
       expect(runs[0]?.state).toBe("cancelled");
     });
+  });
+
+  it("keeps the selection across group pages and totals it in the bottom bar", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    // Two scopes make enough groups to page at 50 per page in the mock.
+    const scopes = within(setup).getAllByRole("checkbox");
+    await user.click(scopes[0]!);
+    if (scopes[1]) await user.click(scopes[1]);
+    await user.selectOptions(
+      within(setup).getByLabelText("Smallest file to consider"),
+      "No minimum",
+    );
+    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+    await finishRun(backend);
+
+    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+    const [first, second] = within(groups).getAllByRole("button", { expanded: false });
+    await user.click(first!);
+    const firstBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
+    await user.click(firstBoxes[0]!);
+
+    const bar = await screen.findByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText(/^1 selected across 1 group · /)).toBeVisible();
+
+    await user.click(second!);
+    const secondBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
+    await user.click(secondBoxes[0]!);
+    expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
+
+    // Paging away and back does not lose the ticks.
+    const next = within(groups).queryByRole("button", { name: "Next" });
+    if (next) {
+      await user.click(next);
+      await user.click(within(groups).getByRole("button", { name: "Prev" }));
+      expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
+    }
+
+    // The bar carries the same actions the explorer offers, and Clear empties it.
+    expect(within(bar).getByRole("group", { name: "File operations" })).toBeInTheDocument();
+    await user.click(within(bar).getByRole("button", { name: /clear/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
+    );
+  });
+
+  it("clears the selection when the user switches to another analysis", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    await startWithNoMinimum(user, setup);
+    await finishRun(backend);
+    await startWithNoMinimum(user, setup);
+    await finishRun(backend);
+
+    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
+    expect(await screen.findByRole("region", { name: "Selection actions" })).toBeVisible();
+
+    const picker = screen.getByLabelText("Choose a duplicate analysis");
+    const other = [...picker.querySelectorAll("option")].find(
+      (o) => o.value !== (picker as HTMLSelectElement).value,
+    )!;
+    await user.selectOptions(picker, other.value);
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
+    );
   });
 });
