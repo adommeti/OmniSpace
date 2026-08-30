@@ -214,3 +214,20 @@ The first Windows Release run against a tag is the first evidence any of it
 works, and until then every claim here is a claim about code read rather than
 code run. This is the same limitation ADR-011 describes, and it applies to this
 ADR more completely than to any before it.
+
+## Revision — the uninstall hook is now parsed on every pull request (2026-08-29)
+
+"No NSIS script is parsed" above described the state when this ADR was
+written; it is no longer true. Since PR #52 the Rust (Linux) CI job runs
+`makensis -V2 -WX` over `src-tauri/windows/installer-hooks.nsh` on every pull
+request (step "Syntax-check the NSIS uninstall hook"), with `nsis` installed by
+`.github/runner-setup/linux.sh`. `makensis` is cross-platform, so the check
+needs no Windows runner.
+
+What that changes: a syntax error or unresolved symbol in the hook now fails
+the pull request instead of surfacing twenty minutes into a tagged release.
+
+What it does not change: the check builds no installer and runs nothing. The
+recursive delete the hook performs, the checkbox gating it, and everything
+else in "Status of verification" still have only the Windows Release workflow
+as evidence.

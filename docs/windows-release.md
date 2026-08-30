@@ -341,5 +341,8 @@ gh release create "v$VERSION" --draft --title "OmniSpace AI $VERSION" \
 - The repository carries an MIT `LICENSE` file matching the declaration in
   `Cargo.toml`, `package.json` and the installer's copyright metadata.
 - WiX and NSIS packaging is only exercised on a tag or a manual dispatch, so a
-  packaging regression can sit undetected between releases. Compilation of the
-  manifest into the binary is exercised on every pull request.
+  packaging regression can sit undetected between releases. Two things are
+  exercised on every pull request: compilation of the manifest into the
+  binary, and a `makensis -WX` parse of `src-tauri/windows/installer-hooks.nsh`
+  in the Rust (Linux) CI job. The parse catches syntax and unresolved symbols
+  in the hook; it does not build or run an installer.

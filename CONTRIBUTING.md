@@ -88,7 +88,10 @@ CI runs four jobs, defined in `.github/workflows/ci.yml`:
 - **Rust (Linux)** and **Rust (macOS)** — the same matrix job on two OSes:
   toolchain pin verification, `cargo fmt --all --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`.
+  `cargo test --workspace`. The Linux leg additionally runs `makensis -WX`
+  over `src-tauri/windows/installer-hooks.nsh` (step "Syntax-check the NSIS
+  uninstall hook"). That is a syntax and symbol-resolution check only: it
+  builds no installer and says nothing about what the uninstaller does.
 - **Windows build** — the authoritative job for anything Windows-specific.
   It resolves and verifies the pinned toolchain the same way the Rust job
   does, then runs `cargo clippy --workspace --all-targets -- -D warnings`,
@@ -98,7 +101,8 @@ CI runs four jobs, defined in `.github/workflows/ci.yml`:
   integration suite, and a full Tauri build without a bundle.
 
 Neither the Frontend job nor either Rust matrix run compiles Windows-only
-code, so a fully green `pnpm check` on macOS or Linux says nothing about it.
+code (the NSIS hook parse above reads a script, not Rust), so a fully green
+`pnpm check` on macOS or Linux says nothing about it.
 Do not describe Windows behaviour as verified until the Windows job has
 passed; label anything still awaiting it.
 
@@ -127,8 +131,11 @@ runner's service account cannot reach the Windows Installer service that WiX
 validation requires (issue #46). Until that is fixed the MSI step is
 `continue-on-error` and releases ship without one.
 Packaging is kept out of the pull-request path because WiX and NSIS add
-tens of minutes to the slowest job in the matrix. `docs/windows-release.md`
-covers what it produces and how to build the same thing by hand.
+tens of minutes to the slowest job in the matrix. The one exception is cheap:
+the Rust (Linux) job parses the NSIS uninstall hook with `makensis` on every
+pull request, so a syntax error in it fails the PR rather than a tagged
+release. `docs/windows-release.md` covers what the release workflow produces
+and how to build the same thing by hand.
 
 ## Windows-specific code
 
