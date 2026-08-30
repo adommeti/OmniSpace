@@ -489,7 +489,10 @@ impl OperationManager {
                     .with_details(err.to_string()),
             );
         }
-        self.get(&id)
+        // The `Running` snapshot journaled above, not a re-read: the worker
+        // is already running, and a subscriber acting on its terminal event
+        // may have deleted the row before a read here would reach it.
+        Ok(record)
     }
 
     /// Give back an admission slot reserved by [`Self::execute`] that never
