@@ -113,8 +113,8 @@ export function fullySelectedGroups(plan: Pick<OperationPlan, "items" | "groups"
  * Rust twin: `every_copy_selected_warning` in `src-tauri/src/operations/service.rs`.
  */
 export function everyCopySelectedWarning(groups: number): string {
-  const noun = groups === 1 ? "duplicate group is" : "duplicate groups are";
-  return `Every copy in ${groups} ${noun} selected. Nothing of those files would stay where it is.`;
+  const noun = groups === 1 ? "duplicate group" : "duplicate groups";
+  return `Every copy in ${groups} ${noun} is selected. Nothing of those files would stay where it is.`;
 }
 
 export interface PreviewItem {

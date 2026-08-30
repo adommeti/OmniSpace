@@ -917,12 +917,12 @@ fn preview_issue_message(issue: ItemIssue) -> String {
 /// `everyCopySelectedWarning` in `src/lib/tauri/dto/operations.ts`.
 fn every_copy_selected_warning(groups: u64) -> String {
     let noun = if groups == 1 {
-        "duplicate group is"
+        "duplicate group"
     } else {
-        "duplicate groups are"
+        "duplicate groups"
     };
     format!(
-        "Every copy in {groups} {noun} selected. Nothing of those files would stay where it is."
+        "Every copy in {groups} {noun} is selected. Nothing of those files would stay where it is."
     )
 }
 

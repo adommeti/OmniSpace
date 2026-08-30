@@ -25,6 +25,15 @@ describe("fullySelectedGroups", () => {
         { groupId: 11, memberCount: 3, items: [ref(3)] },
         { groupId: 12, memberCount: 1, items: [ref(99)] },
         { groupId: 13, memberCount: 0, items: [] },
+        {
+          groupId: 14,
+          memberCount: 2,
+          items: [
+            { scanId: "scan-other", nodeId: 1 },
+            { scanId: "scan-other", nodeId: 2 },
+          ],
+        },
+        { groupId: 15, memberCount: 2, items: [ref(1), ref(1)] },
       ],
     };
     expect(fullySelectedGroups(plan)).toBe(1);
@@ -47,7 +56,7 @@ describe("fullySelectedGroups", () => {
       "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is.",
     );
     expect(everyCopySelectedWarning(2)).toBe(
-      "Every copy in 2 duplicate groups are selected. Nothing of those files would stay where it is.",
+      "Every copy in 2 duplicate groups is selected. Nothing of those files would stay where it is.",
     );
   });
 });
