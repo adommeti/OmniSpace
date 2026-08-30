@@ -84,19 +84,20 @@ struct Prepared {
 }
 
 /// A running batch.
+///
+/// Its presence in `OperationManager::sessions` *is* the running state. It
+/// carries no state of its own on purpose: a terminal state kept here while
+/// the entry was still in the map let `get` report Completed to a caller whom
+/// `delete` then refused with OPERATION_RUNNING. With one source of truth,
+/// an operation reads as finished only once nothing can refuse on its behalf.
 struct Session {
     cancel: CancellationToken,
     progress: Mutex<OperationProgress>,
-    state: Mutex<OperationState>,
 }
 
 impl Session {
     fn progress(&self) -> OperationProgress {
         *self.progress.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn state(&self) -> OperationState {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -373,11 +374,9 @@ impl OperationManager {
         // way round: `preview` touches `prepared` alone.
         let (prepared, session) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            let active = sessions
-                .values()
-                .filter(|s| !s.state().is_terminal())
-                .count();
-            if active >= MAX_ACTIVE_OPERATIONS {
+            // Every session in the map is running: the worker retires it in
+            // the same step that makes the operation read as finished.
+            if sessions.len() >= MAX_ACTIVE_OPERATIONS {
                 // Returned before the preview is consumed, so a user who
                 // confirmed while another batch was running can retry theirs
                 // without previewing again.
@@ -414,7 +413,6 @@ impl OperationManager {
                     total_bytes: prepared.preview.total_bytes,
                     ..OperationProgress::default()
                 }),
-                state: Mutex::new(OperationState::Running),
             });
             sessions.insert(prepared.operation_id.clone(), Arc::clone(&session));
             (prepared, session)
@@ -507,7 +505,6 @@ impl OperationManager {
             Ok(()) => progress.terminal_state(session.cancel.is_cancelled()),
             Err(_) => OperationState::Failed,
         };
-        *session.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
 
         let failure = outcome.err();
         let completed_at = now_ms();
@@ -527,14 +524,14 @@ impl OperationManager {
                 let _ = catalog.mark_scans_stale(&stale, completed_at);
             }
         }
-        // Retire the session *before* announcing the terminal state. The
-        // catalog row above already carries the final state and counters, so
-        // `get`/`list` read the same answer with or without the session; but
-        // `delete` and `cancel` key off this map, and an observer that acts on
-        // the event it is about to receive must not find a finished operation
-        // still described as running. Emitting first left exactly that window:
-        // the UI enabled "remove from journal" on a Completed batch and
-        // `delete` answered OPERATION_RUNNING.
+        // The terminal row is in the catalog, but the operation still reads as
+        // Running until this line: `get`/`list` overlay Running while the
+        // session exists, and `delete`/`cancel` refuse on the same map. So the
+        // first moment any observer, polling or reacting to the event below,
+        // can see Completed is also the first moment `delete` accepts it.
+        // Retiring the session *after* the event, or reporting a terminal
+        // state while the session was still here, both opened a window where
+        // a finished batch was refused with OPERATION_RUNNING.
         self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -803,7 +800,7 @@ impl OperationManager {
             .get(operation_id)
         {
             record.progress = session.progress();
-            record.state = session.state();
+            record.state = OperationState::Running;
         }
         Ok(record)
     }
@@ -814,7 +811,7 @@ impl OperationManager {
         for row in &mut rows {
             if let Some(session) = sessions.get(&row.operation_id) {
                 row.progress = session.progress();
-                row.state = session.state();
+                row.state = OperationState::Running;
             }
         }
         Ok(rows)

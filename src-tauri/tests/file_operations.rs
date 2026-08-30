@@ -598,6 +598,28 @@ fn the_journal_survives_the_operation_and_can_be_removed_afterwards() {
         .is_empty());
 }
 
+/// `get` reporting a terminal state is the only signal a caller has that the
+/// batch is over, so a delete issued the instant it appears must succeed.
+/// Run enough batches that the worker's own tail (terminal row written, then
+/// the session retired) gets interleaved with the observer at least once.
+#[test]
+fn an_operation_seen_as_finished_can_be_removed_at_once() {
+    let fx = fixture();
+    for _ in 0..40 {
+        let id = fx.run(fx.plan(
+            OperationKind::Copy {
+                destination: fx.out.to_string_lossy().into_owned(),
+            },
+            &["alpha.txt"],
+        ));
+        fx.state
+            .operations
+            .delete(&id)
+            .expect("a finished operation must be removable");
+    }
+    assert!(fx.state.operations.list(50).expect("journal").is_empty());
+}
+
 #[test]
 fn cancelling_stops_the_batch_and_records_what_it_never_reached() {
     let tmp = tempfile::tempdir().expect("tempdir");
