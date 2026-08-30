@@ -40,6 +40,9 @@ pub enum ElevationTaskState {
     Completed,
     /// The user dismissed the prompt. A normal outcome.
     Declined,
+    /// The user stopped a running task. A normal outcome, like `Declined`,
+    /// and the same wire name every other cancellable thing in the app uses.
+    Cancelled,
     /// The launch or the session failed; see `failure`.
     Failed,
 }
@@ -47,7 +50,10 @@ pub enum ElevationTaskState {
 impl ElevationTaskState {
     /// Whether no further transition is possible.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Declined | Self::Failed)
+        matches!(
+            self,
+            Self::Completed | Self::Declined | Self::Cancelled | Self::Failed
+        )
     }
 }
 
@@ -68,8 +74,8 @@ pub struct ElevationTask {
     pub completed_at: Option<i64>,
     /// Directory entries the elevated session enumerated.
     pub entries_seen: u64,
-    /// Set only for [`ElevationTaskState::Failed`]. A declined prompt leaves
-    /// this `None`.
+    /// Set only for [`ElevationTaskState::Failed`]. A declined prompt and a
+    /// cancelled task leave this `None`.
     ///
     /// Serialised as explicit `null` rather than omitted — the frontend types
     /// it as `AppError | null`, and an absent key would read as `undefined`
@@ -111,6 +117,14 @@ impl ElevationTask {
     /// The user said no. Not a failure, and it carries none.
     pub fn declined(&mut self, now_ms: i64) {
         self.state = ElevationTaskState::Declined;
+        self.completed_at = Some(now_ms);
+        self.failure = None;
+    }
+
+    /// The user stopped it. Whatever the OS made of the helper being
+    /// terminated is not the story; the stop is, so no failure is kept.
+    pub fn cancelled(&mut self, now_ms: i64) {
+        self.state = ElevationTaskState::Cancelled;
         self.completed_at = Some(now_ms);
         self.failure = None;
     }
@@ -219,6 +233,20 @@ mod tests {
         assert!(task.state.is_terminal());
     }
 
+    /// Stopping a running task is the user's choice, like declining: a distinct
+    /// terminal state with nothing to explain, not a failure with a special
+    /// error code every consumer has to inspect (issue #30).
+    #[test]
+    fn cancelling_is_terminal_and_carries_no_failure() {
+        let mut task = task();
+        task.running();
+        task.cancelled(2_500);
+        assert_eq!(task.state, ElevationTaskState::Cancelled);
+        assert_eq!(task.failure, None, "a cancelled task is not a failed one");
+        assert_eq!(task.completed_at, Some(2_500));
+        assert!(task.state.is_terminal());
+    }
+
     #[test]
     fn completing_records_what_was_enumerated() {
         let mut task = task();
@@ -280,6 +308,7 @@ mod tests {
             (ElevationTaskState::Running, "running"),
             (ElevationTaskState::Completed, "completed"),
             (ElevationTaskState::Declined, "declined"),
+            (ElevationTaskState::Cancelled, "cancelled"),
             (ElevationTaskState::Failed, "failed"),
         ];
         for (state, expected) in names {

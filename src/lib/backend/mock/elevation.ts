@@ -123,11 +123,13 @@ export class MockElevationEngine {
     if (task.state !== "requesting" && task.state !== "running") {
       throw new Error("ELEVATION_TASK_NOT_ACTIVE");
     }
-    // Cancelling is the same outcome as answering "No": the user withdrew
-    // consent, and nothing about that is an error.
+    // Stopping a task is the user's choice, like answering "No", and nothing
+    // about it is an error. The real service refuses to cancel a task still in
+    // `requesting` (the UAC prompt is on the secure desktop); the mock has no
+    // prompt to leave on screen, so it lets that through.
     const cancelled: ElevationTask = {
       ...task,
-      state: "declined",
+      state: "cancelled",
       completedAt: this.now().getTime(),
     };
     this.tasks.set(taskId, cancelled);

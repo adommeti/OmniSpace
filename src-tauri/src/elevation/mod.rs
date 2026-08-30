@@ -312,7 +312,7 @@ impl ElevationService {
                 // A cancelled session reports whatever the OS made of being
                 // terminated; what the user needs to read is that they stopped
                 // it, so the cancellation wins over that message.
-                (_, true) => entry.task.failed(cancelled_error(), finished_at),
+                (_, true) => entry.task.cancelled(finished_at),
                 (Ok(entries), false) => entry.task.completed(*entries, finished_at),
                 (Err(err), false) => entry.task.failed(err.clone(), finished_at),
             }
@@ -353,14 +353,6 @@ impl ElevationService {
         }
         Ok(snapshot)
     }
-}
-
-fn cancelled_error() -> AppError {
-    AppError::new(
-        ErrorCategory::Operation,
-        "ELEVATION_TASK_CANCELLED",
-        "The elevated task was stopped.",
-    )
 }
 
 /// Same shape as `operations::plan::new_operation_id`: readable, sortable by
@@ -605,12 +597,16 @@ mod tests {
         assert_eq!(snapshot.state, ElevationTaskState::Running);
 
         let task = handle.join().expect("start thread panicked").unwrap();
-        assert_eq!(task.state, ElevationTaskState::Failed);
         assert_eq!(
-            task.failure.as_ref().map(|f| f.code.as_str()),
-            Some("ELEVATION_TASK_CANCELLED"),
+            task.state,
+            ElevationTaskState::Cancelled,
             "a stopped task must not be reported as an OS failure"
         );
+        assert_eq!(
+            task.failure, None,
+            "the user stopped it; there is no error to explain"
+        );
+        assert_eq!(events.states().last(), Some(&ElevationTaskState::Cancelled));
         assert!(client.was_cancelled());
     }
 
