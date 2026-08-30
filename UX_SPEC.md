@@ -191,7 +191,7 @@ Rules:
 - column chooser;
 - density setting.
 
-Batch command bar appears when selection exists:
+Batch command bar appears when selection exists (§12 Bottom action bar):
 
 - Copy;
 - Move;

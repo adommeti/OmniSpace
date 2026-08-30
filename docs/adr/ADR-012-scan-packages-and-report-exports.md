@@ -30,8 +30,9 @@ Six decisions had to be made before writing any of it.
    and never called — is now the single gate every entry passes through.
 
    The temptation was to widen the allowlist to carry duplicate-run data,
-   because AT-08 asks the round trip to reproduce "duplicate metadata".
-   Duplicate runs are cross-scan by construction (ADR-009): they live in
+   because AT-08 asked the round trip to reproduce duplicate metadata
+   directly (it now asks for a re-run instead — see the 2026-08-30 revision
+   below). Duplicate runs are cross-scan by construction (ADR-009): they live in
    `catalog.db` plus a per-run database under `duplicates/`, and a package
    scoped to one scan cannot carry one faithfully. Widening a security-critical
    allowlist to chase an acceptance-test phrase is the wrong order of
@@ -166,6 +167,8 @@ analysis reproducible after a round trip.
   either a package format that can express a cross-scan run, or a decision that
   duplicate runs are re-run locally after import. That is a product decision,
   and PRD.md must not be quietly edited to match whichever is cheaper.
+  **Resolved 2026-08-30** — see the revision below: the decision is a local
+  re-run, and PRD.md AT-08 was amended openly to say so.
 - **"Explicit live reconciliation" is specified only by its bookends.** The
   documents say imported scans are offline and that file operations are
   disabled "until paths are revalidated against the live filesystem", but no
@@ -177,3 +180,29 @@ analysis reproducible after a round trip.
   (`state` in the manifest, and the partial flag in report metadata), because
   FR-1005 requires disclosing partial state and the documents never make
   completion an export precondition. AT-08 exercises the completed case only.
+
+## Revision — AT-08 is a local re-run (2026-08-30)
+
+The first "Known gap" above left duplicate-run reproduction after a round
+trip as an open product decision: widen the package format to express a
+cross-scan run, or decide that duplicate runs are re-run locally after
+import. Issues #9/#13 forced the decision, made in
+`docs/superpowers/specs/2026-08-30-operation-defaults-picker-and-duplicate-selection-design.md`
+§5: the package format does not change, and reproducing duplicate results
+after import means running a new duplicate analysis against the imported
+scan, not replaying one carried in the package.
+
+**What was added.** The duplicates page's scope picker now accepts imported
+scans, not only locally scanned ones — an analysis only reads, so it needs
+none of the write path that ADR-012 keeps disabled for imported scans. The
+explorer's disabled-operations explanation for an imported scan gains one
+sentence: "You can still find duplicates in it."
+
+**What changed elsewhere.** `PRD.md` AT-08 is amended, openly and in the
+same commit as this decision (2b3caac), from asking the round trip to
+reproduce "summary/filters/duplicate metadata" to: "Export a completed scan,
+delete its local app copy, import the exported package, re-run duplicates,
+and reproduce summary, filters and duplicate results." Decision 1's
+allowlist and the container format are unchanged — file operations on an
+imported scan's members stay disabled until the location is rescanned, exactly
+as before.
