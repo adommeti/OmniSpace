@@ -124,6 +124,11 @@ export function ElevationPanel({ scanId, root, className }: ElevationPanelProps)
                 unchanged and you can ask again.
               </p>
             )}
+            {task?.state === "cancelled" && (
+              <p className="text-muted-foreground text-xs" role="status">
+                You stopped the elevated scan before it finished. You can run it again.
+              </p>
+            )}
             {task?.state === "completed" && (
               <p className="text-muted-foreground text-xs" role="status">
                 Read {task.entriesSeen.toLocaleString()} entries under this folder with

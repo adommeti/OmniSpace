@@ -37,9 +37,12 @@ export interface ElevationDeniedPath {
 /**
  * `declined` is the user answering "No" at the Windows prompt. It is a normal
  * outcome, not a failure: `ERROR_CANCELLED` never becomes an error state
- * (ADR-015 decision 1).
+ * (ADR-015 decision 1). `cancelled` is the user stopping a running task —
+ * the same wire name scans, operations and duplicate runs use, and like
+ * `declined` it carries no `failure`.
  */
-export type ElevationTaskState = "requesting" | "running" | "completed" | "declined" | "failed";
+export type ElevationTaskState =
+  "requesting" | "running" | "completed" | "declined" | "cancelled" | "failed";
 
 export interface ElevationTask {
   taskId: string;
@@ -72,18 +75,21 @@ export const ELEVATION_STATE_LABELS = {
   running: "Running elevated",
   completed: "Elevated scan complete",
   declined: "Elevation declined",
+  cancelled: "Elevated scan cancelled",
   failed: "Elevated scan failed",
 } as const satisfies Record<ElevationTaskState, string>;
 
 /**
- * Visual weight, in the `StatusBadge` tone vocabulary. `declined` is deliberately
- * neutral: the user answered the prompt, and answering "No" is not a fault.
+ * Visual weight, in the `StatusBadge` tone vocabulary. `declined` and
+ * `cancelled` are deliberately neutral: the user made a choice, and a choice
+ * is not a fault.
  */
 export const ELEVATION_STATE_TONE = {
   requesting: "warning",
   running: "info",
   completed: "success",
   declined: "neutral",
+  cancelled: "neutral",
   failed: "destructive",
 } as const satisfies Record<
   ElevationTaskState,

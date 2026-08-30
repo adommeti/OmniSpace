@@ -104,6 +104,27 @@ describe("ElevationPanel", () => {
     await waitFor(() => expect(screen.getByText(ELEVATION_STATE_LABELS.completed)).toBeVisible());
     backend.dispose();
   });
+
+  it("reports a stopped task as cancelled, not as failed or declined", async () => {
+    const backend = mock();
+    const user = userEvent.setup();
+    renderWithProviders(<ElevationPanel scanId={SCAN_ID} root={ROOT} />, backend);
+
+    await user.click(await screen.findByRole("button", { name: /rescan elevated/i }));
+    await user.click(await screen.findByRole("button", { name: /show the windows prompt/i }));
+    expect(await screen.findByText(ELEVATION_STATE_LABELS.running)).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: /^cancel$/i }));
+
+    expect(await screen.findByText(ELEVATION_STATE_LABELS.cancelled)).toBeVisible();
+    // The user's choice, said as status: not a fault, and not a declined prompt.
+    const outcome = screen.getByText(/you stopped the elevated scan/i);
+    expect(outcome).toHaveAttribute("role", "status");
+    expect(screen.queryByText(ELEVATION_STATE_LABELS.failed)).toBeNull();
+    expect(screen.queryByText(ELEVATION_STATE_LABELS.declined)).toBeNull();
+    expect(elevateButton()).toBeEnabled();
+    backend.dispose();
+  });
 });
 
 describe("elevation badges", () => {
