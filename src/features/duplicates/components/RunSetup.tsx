@@ -2,6 +2,7 @@ import { Play } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { EmptyState } from "@/components/states";
+import { ScanSourceBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -98,12 +99,10 @@ export function RunSetup({ scans, busy, disabledReason, onStart }: RunSetupProps
                 <Checkbox
                   checked={selected.includes(scan.scanId)}
                   onCheckedChange={() => toggle(scan.scanId)}
-                  aria-label={`Include ${scan.displayName}`}
+                  aria-label={`Include ${scan.displayName}${scan.source === "imported" ? ", imported snapshot" : ""}`}
                 />
                 <span className="min-w-0 flex-1 truncate">{scan.displayName}</span>
-                {scan.source === "imported" && (
-                  <span className="text-muted-foreground shrink-0 text-xs">imported snapshot</span>
-                )}
+                <ScanSourceBadge source={scan.source} />
                 <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
                   {formatBytes(scan.logicalBytes)}
                 </span>

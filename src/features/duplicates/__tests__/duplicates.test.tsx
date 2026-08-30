@@ -56,8 +56,11 @@ function recording(inner: ReturnType<typeof mock>) {
  * The mock's synthetic files are small, so the tests drop the 1 MB default
  * minimum; the real default exists to keep tiny files out of a real run.
  */
-async function startWithNoMinimum(user: ReturnType<typeof userEvent.setup>, setup: HTMLElement) {
-  const box = within(setup).getAllByRole("checkbox")[0]!;
+async function startWithNoMinimum(
+  user: ReturnType<typeof userEvent.setup>,
+  setup: HTMLElement,
+  box: HTMLElement = within(setup).getAllByRole("checkbox")[0]!,
+) {
   if (box.getAttribute("aria-checked") !== "true") await user.click(box);
   await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
   await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
@@ -313,14 +316,10 @@ describe("duplicates workspace", () => {
     const imported = within(setup).getByRole("checkbox", {
       name: /include imported: fs03 finance/i,
     });
-    expect(within(setup).getByText("imported snapshot")).toBeVisible();
+    expect(within(imported.closest("label")!).getByText(/imported snapshot/i)).toBeVisible();
+    expect(imported).toHaveAccessibleName(/imported snapshot/i);
 
-    await user.click(imported);
-    await user.selectOptions(
-      within(setup).getByLabelText("Smallest file to consider"),
-      "No minimum",
-    );
-    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+    await startWithNoMinimum(user, setup, imported);
     await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
     await finishRun(backend);
 
