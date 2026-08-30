@@ -99,65 +99,23 @@ const MAX_SWEEP_REPLACEMENTS: usize = 64;
 pub struct RedactionSalt([u8; 32]);
 
 impl RedactionSalt {
-    /// Fresh salt for one export.
+    /// Fresh salt for one export: 32 bytes straight from the platform CSPRNG
+    /// (`BCryptGenRandom` on Windows, `getrandom` on Linux, `getentropy` on
+    /// macOS).
     ///
-    /// The entropy comes from `std::collections::hash_map::RandomState`, whose
-    /// keys `std` seeds from the platform CSPRNG (`getrandom` on Linux,
-    /// `BCryptGenRandom` on Windows, `arc4random` on macOS) -- the same source
-    /// that makes `HashMap` collision-resistant. Hashing four distinct domain
-    /// separators under one `RandomState` reads 256 bits out of that 128-bit
-    /// key as a PRF, and the wall clock plus a live allocation address are
-    /// mixed in so that two exports in the same process do not differ only by
-    /// `RandomState`'s per-instance increment.
-    ///
-    /// This is deliberately not a new dependency: `getrandom` would be one
-    /// line in `Cargo.toml`, but 128 bits of OS entropy is already reachable
-    /// from `std` and a salt is only ever compared for equality, never
-    /// published.
+    /// The OS entropy source failing is not a condition this process can
+    /// recover from, and exporting with a weak salt would silently break the
+    /// property the tokens rest on, so it aborts rather than degrades.
     pub fn random() -> Self {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let state = RandomState::new();
-        let mut digest = Sha256::new();
-        digest.update(b"omnispace.diagnostics.salt.v1");
-        for domain in [
-            b"omnispace-salt-0".as_slice(),
-            b"omnispace-salt-1".as_slice(),
-            b"omnispace-salt-2".as_slice(),
-            b"omnispace-salt-3".as_slice(),
-        ] {
-            let mut hasher = state.build_hasher();
-            hasher.write(domain);
-            digest.update(hasher.finish().to_le_bytes());
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        digest.update(nanos.to_le_bytes());
-        // A live heap address: ASLR-dependent, and different between two
-        // exports whose allocator state has moved on.
-        let probe = Box::new(0u8);
-        digest.update(std::ptr::from_ref(probe.as_ref()).addr().to_le_bytes());
-        drop(probe);
-
-        Self::from_digest(digest)
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .unwrap_or_else(|err| panic!("the OS CSPRNG is unavailable: {err}"));
+        Self(bytes)
     }
 
     /// Deterministic salt. Tests use this to assert that identical salts agree
     /// and different salts do not; production always calls [`Self::random`].
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    fn from_digest(digest: Sha256) -> Self {
-        let out = digest.finalize();
-        let mut bytes = [0u8; 32];
-        for (slot, byte) in bytes.iter_mut().zip(out.iter()) {
-            *slot = *byte;
-        }
         Self(bytes)
     }
 }
@@ -700,6 +658,15 @@ mod tests {
             redactor(1).token_for("D:\\Data"),
             redactor(2).token_for("D:\\Data")
         );
+    }
+
+    #[test]
+    fn a_random_salt_is_a_full_fresh_draw() {
+        let a = RedactionSalt::random();
+        let b = RedactionSalt::random();
+        assert_ne!(a, b);
+        assert_ne!(a, RedactionSalt::from_bytes([0u8; 32]));
+        assert_ne!(b, RedactionSalt::from_bytes([0u8; 32]));
     }
 
     #[test]
