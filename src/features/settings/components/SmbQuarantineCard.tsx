@@ -145,7 +145,7 @@ export function SmbQuarantineCard() {
                           />
                           <Button
                             variant="outline"
-                            aria-label={`Choose quarantine folder ${index + 1}`}
+                            aria-label={`Edit quarantine folder ${index + 1}`}
                             disabled={pick.isPending}
                             onClick={() => choose(index)}
                           >

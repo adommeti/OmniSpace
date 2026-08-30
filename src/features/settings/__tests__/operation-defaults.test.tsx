@@ -157,7 +157,7 @@ describe("Settings: SMB quarantine", () => {
     const user = userEvent.setup();
     setup(<SmbQuarantineCard />, { pickDestination: () => "\\\\fs01\\eng\\picked" });
     await user.click(await screen.findByRole("button", { name: "Add share" }));
-    await user.click(screen.getByRole("button", { name: "Choose quarantine folder 1" }));
+    await user.click(screen.getByRole("button", { name: "Edit quarantine folder 1" }));
     expect(screen.getByRole("textbox", { name: "Quarantine folder 1" })).toHaveValue(
       "\\\\fs01\\eng\\picked",
     );
