@@ -10,6 +10,7 @@ import { BREAKPOINTS, useMediaQuery } from "@/hooks/use-media-query";
 import { cn } from "@/lib/utils";
 
 import { visibleNavItems, type NavItem, type RouteId } from "./navigation";
+import { RouteAnnouncer } from "./route-announcer";
 import type { AppRoute } from "./routes";
 import { ShellContext, type ShellContextValue } from "./shell-context";
 import { useTheme } from "./theme";
@@ -82,6 +83,7 @@ export function AppShell({ route, onNavigate, onNavigateRoute, children }: AppSh
 
   const items = visibleNavItems(import.meta.env.DEV);
   const activeItem = items.find((item) => item.id === active);
+  const title = activeItem?.label ?? "OmniSpace AI";
 
   return (
     <ShellContext.Provider value={shell}>
@@ -117,9 +119,8 @@ export function AppShell({ route, onNavigate, onNavigateRoute, children }: AppSh
               className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3"
             >
               <div className="flex min-w-0 items-center gap-2">
-                <h1 className="truncate text-sm font-semibold">
-                  {activeItem?.label ?? "OmniSpace AI"}
-                </h1>
+                <h1 className="truncate text-sm font-semibold">{title}</h1>
+                <RouteAnnouncer title={title} />
               </div>
               <div className="flex shrink-0 items-center gap-1">
                 <Button

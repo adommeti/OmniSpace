@@ -61,6 +61,28 @@ describe("App shell", () => {
     expect(document.documentElement).not.toHaveClass("dark");
   });
 
+  it("announces route changes politely without stealing focus from the nav (#35)", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    // Nothing is announced for the initial page: the user chose it, and the
+    // route heading is already the first thing a screen reader lands on.
+    const region = screen.getByRole("status", { name: "Current page" });
+    expect(region).toHaveAttribute("aria-live", "polite");
+    expect(region).toHaveTextContent("");
+
+    const nav = screen.getByRole("navigation", { name: "Primary" });
+    const settings = within(nav).getByRole("button", { name: "Settings" });
+    settings.focus();
+    await user.keyboard("{Enter}");
+    expect(region).toHaveTextContent("Settings page");
+    // Focus staying on the activated nav item is correct (issue #35).
+    expect(settings).toHaveFocus();
+
+    await user.click(within(nav).getByRole("button", { name: "Diagnostics" }));
+    expect(region).toHaveTextContent("Diagnostics page");
+  });
+
   it("collapses navigation to an icon rail at 1024px and expands at 1200px", () => {
     installMatchMedia(1024);
     render(<App />);
