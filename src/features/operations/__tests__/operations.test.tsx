@@ -4,6 +4,7 @@ import { act } from "react";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { SelectionOperations } from "@/features/operations";
+import { OperationItemsTable } from "@/features/operations/components/OperationItemsTable";
 import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import type { OperationItemRef } from "@/lib/tauri";
@@ -232,6 +233,36 @@ describe("file operations", () => {
     );
     const itemsTable = screen.getByRole("table", { name: /items in this operation/i });
     expect(within(itemsTable).getAllByRole("row").length).toBeGreaterThan(1);
+    backend.dispose();
+  });
+
+  it("says when a move left both the copy and the original behind", async () => {
+    const backend = mock();
+    const message = "Copied to D:\\out\\a.bin but the original at C:\\a.bin could not be removed";
+    backend.getOperationItems = async () => ({
+      items: [
+        {
+          itemId: 1,
+          scanId: "scan",
+          nodeId: 1,
+          sourcePath: "C:\\a.bin",
+          size: 10,
+          outcome: "failed",
+          issue: "copiedNotRemoved",
+          osCode: 13,
+          message,
+        },
+      ],
+      total: 1,
+      offset: 0,
+      partial: false,
+    });
+    renderWithProviders(<OperationItemsTable operationId="op-1" />, backend);
+
+    const cell = await screen.findByText(/copied, but the original could not be removed/i);
+    expect(cell).toBeVisible();
+    expect(cell).toHaveAttribute("title", message);
+    expect(cell).toHaveTextContent("(code 13)");
     backend.dispose();
   });
 });

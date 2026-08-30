@@ -894,9 +894,10 @@ fn outcome_for(issue: ItemIssue) -> ItemOutcome {
         | ItemIssue::Replaced
         | ItemIssue::Collision
         | ItemIssue::Cancelled => ItemOutcome::Skipped,
-        ItemIssue::Inaccessible | ItemIssue::Unsupported | ItemIssue::FailedIo => {
-            ItemOutcome::Failed
-        }
+        ItemIssue::Inaccessible
+        | ItemIssue::Unsupported
+        | ItemIssue::FailedIo
+        | ItemIssue::CopiedNotRemoved => ItemOutcome::Failed,
     }
 }
 
