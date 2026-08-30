@@ -85,8 +85,8 @@ Performance and before AI provider, following `PerformanceCard`:
 - Inline-editable table: Share (text), Quarantine folder (text + **Edit…**),
   Remove. "Add share" appends an empty row. Save (page-level).
 - After save, rows the backend dropped disappear and a status line says
-  "N entries were not saved: folder is not on the share" (single message,
-  `role="status"`).
+  "N entries were not saved: folder not on the share, or a duplicate share"
+  (singular "1 entry was not saved: …"; `role="status"`).
 
 ## 2. How defaults reach an operation
 
