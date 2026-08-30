@@ -231,6 +231,34 @@ describe("file operations", () => {
     backend.dispose();
   });
 
+  it("calls onStarted once a single operation has started, not once it finishes", async () => {
+    const backend = mock();
+    const items = await selection(backend, 2);
+    const user = userEvent.setup();
+    const onStarted = vi.fn();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" onStarted={onStarted} />,
+      backend,
+    );
+
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
+    const prompt = await screen.findByRole("dialog");
+    await user.type(within(prompt).getByLabelText("Path"), "D:\\out");
+    await user.click(within(prompt).getByRole("button", { name: /^copy$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    await user.click(within(preview).getByRole("button", { name: /^copy$/i }));
+
+    await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1));
+
+    // Fired at the start, not the finish: nothing has been ticked yet, so
+    // the operation this call names is still running.
+    const [record] = await backend.listOperations();
+    expect(record!.state).toBe("running");
+    backend.dispose();
+  });
+
   it("shows a finished batch in the journal with its per-item outcomes", async () => {
     const backend = mock();
     const items = await selection(backend, 3);
@@ -372,8 +400,13 @@ describe("file operations", () => {
     const local = await selectionFrom(backend, "scan-completed-01", 1);
     const share = await selectionFrom(backend, "scan-errors-01", 1);
     const user = userEvent.setup();
+    const onStarted = vi.fn();
     renderWithProviders(
-      <OperationsHarness items={[...local, ...share]} initiatedBy="test selection" />,
+      <OperationsHarness
+        items={[...local, ...share]}
+        initiatedBy="test selection"
+        onStarted={onStarted}
+      />,
       backend,
     );
     const bar = await screen.findByRole("group", { name: "File operations" });
@@ -410,6 +443,10 @@ describe("file operations", () => {
     expect(status).toHaveTextContent(
       "Quarantining share 1 of 2 — the next preview opens when this one finishes.",
     );
+    // The first share has started, but a second is still queued -- the
+    // selection this bar acts on must not be released yet, or the second
+    // share would never get previewed.
+    expect(onStarted).not.toHaveBeenCalled();
 
     const [firstRecord] = await backend.listOperations();
     if (!firstRecord) throw new Error("expected the local-drive operation to be recorded");
@@ -421,6 +458,9 @@ describe("file operations", () => {
     expect(screen.queryByText(/Quarantining share/)).toBeNull();
     await user.click(within(next).getByRole("button", { name: /^quarantine$/i }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // Only now -- once the last share has started -- is the selection released.
+    expect(onStarted).toHaveBeenCalledTimes(1);
 
     const journal = await backend.listOperations();
     expect(journal).toHaveLength(2);

@@ -111,7 +111,12 @@ interface SelectionOperationsProps {
   initiatedBy: string;
   /** A path from the selection, used for the Recycle Bin capability check. */
   contextPath?: string;
-  onCompleted?: (operationId: string) => void;
+  /**
+   * Called once every operation for this selection has started (for a
+   * multi-share quarantine, after the last share's preview is confirmed);
+   * callers release the selection here.
+   */
+  onStarted?: (operationId: string) => void;
   /**
    * When set, every action is disabled and this explanation is shown instead
    * (e.g. an imported scan: its paths have not been revalidated against this
@@ -152,7 +157,7 @@ export function SelectionOperations({
   items,
   initiatedBy,
   contextPath,
-  onCompleted,
+  onStarted,
   disabledReason,
   groups,
   selectedBytes,
@@ -605,13 +610,17 @@ export function SelectionOperations({
             onSuccess: (record) => {
               setError(null);
               setPending(null);
-              onCompleted?.(record.operationId);
               if (queue.length > 0) {
                 // More shares to go: wait for this one to finish (only one
-                // operation can run at a time) before previewing the next.
+                // operation can run at a time) before previewing the next --
+                // the selection is still needed for those, so it is not
+                // released yet.
                 setAwaiting(record.operationId);
               } else {
-                advance();
+                // Nothing left to queue: this was the only plan, or the last
+                // share of a quarantine. Every operation for this selection
+                // has now started, so it is safe to release it.
+                onStarted?.(record.operationId);
               }
             },
             onError: (e) => {

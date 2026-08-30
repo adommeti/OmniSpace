@@ -152,7 +152,7 @@ export function DuplicatesPage() {
           selectedBytes={summary.bytes}
           groupCount={summary.groups}
           onClear={clear}
-          onCompleted={clear}
+          onStarted={clear}
           disabledReason={touchesImported ? IMPORTED_SCAN_DISABLED_REASON : undefined}
         />
       )}
