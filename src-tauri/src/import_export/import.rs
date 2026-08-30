@@ -214,7 +214,7 @@ pub fn import_package(
     // validation on the staged copy.
     let scan_db_staged = staging_dir.join("scan.db");
     check_sqlite_header(&scan_db_staged)?;
-    let staged = ScanDb::open_read_only(&scan_db_staged).map_err(to_import_error)?;
+    let staged = open_staged_at_current_schema(&scan_db_staged)?;
     check_structural_integrity(staged.connection(), &scan_db_staged)?;
     let staged_meta = staged.metadata().map_err(to_import_error)?;
     drop(staged);
@@ -405,6 +405,25 @@ fn check_sqlite_header(path: &Path) -> AppResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Open the staged database read-only, migrating it first when it carries an
+/// older (but recognised) schema.
+///
+/// A package holds the schema of the build that exported it, and
+/// `open_read_only` never migrates, so without this step every package from a
+/// build before the current schema would be refused with
+/// `SCAN_DB_SCHEMA_OUTDATED`. Only that one refusal is retried: a file that
+/// is too new, has no schema, or defines core tables as views still fails
+/// with its own code, and the migration runs on the staged copy only.
+fn open_staged_at_current_schema(path: &Path) -> AppResult<ScanDb> {
+    match ScanDb::open_read_only(path) {
+        Err(err) if err.code == "SCAN_DB_SCHEMA_OUTDATED" => {
+            drop(ScanDb::open(path).map_err(to_import_error)?);
+            ScanDb::open_read_only(path).map_err(to_import_error)
+        }
+        other => other.map_err(to_import_error),
+    }
 }
 
 /// Recategorise a `ScanDb::open_read_only` failure as an import refusal

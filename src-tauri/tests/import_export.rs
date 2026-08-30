@@ -132,6 +132,24 @@ fn valid_scan_db_bytes(scratch: &Path) -> Vec<u8> {
     fs::read(&path).expect("read source scan db")
 }
 
+/// A finalized database as a build at schema 2 would have written it: no
+/// `nodes_fts`, no `fts_ready` column, `user_version = 2`.
+fn schema_2_scan_db_bytes(scratch: &Path) -> Vec<u8> {
+    drop(valid_scan_db_bytes(scratch));
+    let path = scratch.join("source.db");
+    {
+        let conn = Connection::open(&path).expect("open source scan db");
+        conn.execute_batch(
+            "DROP TABLE nodes_fts;
+             ALTER TABLE scan_metadata DROP COLUMN fts_ready;",
+        )
+        .expect("downgrade schema");
+        conn.pragma_update(None, "user_version", 2)
+            .expect("set user_version");
+    }
+    fs::read(&path).expect("read downgraded scan db")
+}
+
 fn crafted_too_new_scan_db(scratch: &Path) -> Vec<u8> {
     let path = scratch.join("newer.db");
     {
@@ -603,6 +621,41 @@ fn a_scan_database_with_a_mismatched_schema_is_rejected() {
     let err = import_package(&dirs, &catalog, &path, &cancel, &mut |_, _| {}).unwrap_err();
     assert_eq!(err.category, ErrorCategory::Import);
     assert_eq!(err.code, "SCAN_DB_SCHEMA_TOO_NEW");
+}
+
+/// Packages carry the schema of the build that exported them. A package from
+/// a schema-2 build must still import: the staged copy is migrated forward
+/// (empty trigram index, `fts_ready = 0`) before validation, so the installed
+/// scan is queryable and searches fall back to `LIKE`.
+#[test]
+fn a_package_exported_at_schema_2_is_migrated_and_imports() {
+    let (tmp, dirs, catalog) = setup();
+    let manifest = manifest_json("s", "D:\\Data", "completed", 1);
+    let scan_db = schema_2_scan_db_bytes(tmp.path());
+    let checksums = correct_checksums(&manifest, &scan_db);
+    let path = tmp.path().join("schema-2.omniscan");
+    write_zip(
+        &path,
+        &[
+            ("manifest.json", &manifest),
+            ("scan.db", &scan_db),
+            ("checksums.json", &checksums),
+        ],
+    );
+    let cancel = CancellationToken::new();
+    let imported = import_package(&dirs, &catalog, &path, &cancel, &mut |_, _| {}).unwrap();
+
+    let installed = ScanDb::open_read_only(dirs.scan_db(&imported.scan_id).unwrap()).unwrap();
+    assert_eq!(
+        installed.schema_version().unwrap(),
+        latest_scan_db_version()
+    );
+    let meta = installed.metadata().unwrap();
+    assert!(meta.aggregates_ready);
+    assert!(
+        !meta.fts_ready,
+        "the migrated index is empty and must not be used"
+    );
 }
 
 #[test]

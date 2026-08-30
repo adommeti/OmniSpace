@@ -459,6 +459,7 @@ fn main() {
         ("search ext + size", "SELECT n.id FROM nodes n LEFT JOIN directory_stats s ON s.node_id = n.id WHERE n.extension IN ('pdf') AND n.logical_size >= 1048576 ORDER BY COALESCE(s.logical_bytes, n.logical_size) DESC LIMIT 100"),
         ("search owner + modified", "SELECT n.id FROM nodes n LEFT JOIN directory_stats s ON s.node_id = n.id WHERE n.owner_sid IN ('x') AND n.modified_at < 5 ORDER BY n.modified_at DESC LIMIT 100"),
         ("errors by node (correlated)", "SELECT COUNT(*) FROM scan_errors e WHERE e.node_id = 5"),
+        ("search name contains 'report' (trigram index + LIKE re-check)", "SELECT n.id FROM nodes n WHERE n.object_type <> 1 AND n.id IN (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH 'name:\"rep\" AND name:\"epo\" AND name:\"por\" AND name:\"ort\"') AND n.name LIKE '%report%' ESCAPE '!' ORDER BY n.logical_size DESC LIMIT 250"),
     ];
     println!("\nEXPLAIN QUERY PLAN");
     for (label, sql) in plans {

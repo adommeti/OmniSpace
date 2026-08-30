@@ -15,7 +15,7 @@ use crate::scan::{PipelineWriter, ScanSink};
 
 use super::codec::{enum_to_text, u64_from_db, u64_to_db};
 use super::retry::{with_retry, RetryPolicy};
-use super::scan_db::{read_metadata, ScanDb, SCAN_DB_SECONDARY_INDEXES};
+use super::scan_db::{read_metadata, ScanDb, SCAN_DB_FTS_REBUILD, SCAN_DB_SECONDARY_INDEXES};
 
 pub struct ScanWriter {
     db: ScanDb,
@@ -236,6 +236,10 @@ impl ScanWriter {
         for (_, sql) in SCAN_DB_SECONDARY_INDEXES {
             tx.execute_batch(sql)?;
         }
+        // Substring-search index, built once from the finished `nodes` table
+        // (no triggers, so inserts above paid nothing for it). Idempotent:
+        // 'rebuild' discards whatever the index held before.
+        tx.execute_batch(SCAN_DB_FTS_REBUILD)?;
         build_directory_stats(&tx)?;
         let totals = Totals::compute(&tx)?;
         let links = hard_link_stats(&tx, None)?;
@@ -243,6 +247,7 @@ impl ScanWriter {
             "UPDATE scan_metadata SET
                 state = ?1, completed_at = ?2, logical_bytes = ?3, allocated_bytes = ?4,
                 file_count = ?5, folder_count = ?6, error_count = ?7, aggregates_ready = 1,
+                fts_ready = 1,
                 allocated_unknown_count = ?8, link_entries = ?9, link_unresolved_entries = ?10,
                 link_extra_entries = ?11, link_extra_logical_bytes = ?12,
                 link_extra_allocated_bytes = ?13",

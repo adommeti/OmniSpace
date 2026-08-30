@@ -211,3 +211,66 @@ finalize already costs 16.2 s of 62.6 s total ingest, and a seventh index is a
 write-path cost every scan pays for a filter the UI does not expose by default.
 The measurement that would settle it was not completed. Per the rule above, an
 index does not get added on the strength of an argument.
+
+## Revision — trigram substring index (2026-08-29)
+
+The Consequences section above records substring search as an unindexed scan
+"acceptable for V1; an FTS/trigram index is a possible future migration". This
+revision adds that index, as schema version 3, with the measurement the rule
+above requires (issue #19). `docs/BENCHMARKS.md` holds the paired runs.
+
+**What was added.** `nodes_fts`, an external-content FTS5 table over
+`nodes(name, display_path)` with `tokenize='trigram'` and `detail='column'`.
+There are no triggers: the scan's insert path is untouched, and the index is
+filled once in `ScanWriter::finalize` (`INSERT INTO nodes_fts(nodes_fts)
+VALUES('rebuild')`, idempotent like the rest of finalize) next to the secondary
+indexes. `scan_metadata.fts_ready` records that this happened.
+
+**How it is queried.** `name_contains` and `path_contains` add
+`n.id IN (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?)` in front of the
+existing `LIKE` predicate, which is kept. The `MATCH` argument is the term's
+trigrams, column-qualified and AND-ed (`name:"rep" AND name:"epo" ...`). Two
+facts forced that shape, both found by test rather than by reading:
+`detail='none'` (the first choice, smallest index) rejects column-qualified
+queries, and neither `none` nor `column` supports phrase queries. Keeping the
+`LIKE` is what makes the result exact — FTS5's Unicode case folding is wider
+than `LIKE`'s ASCII folding, and AND-ed trigrams need not be adjacent — so the
+index only chooses candidates. The parity test runs every term through both
+paths and against a computation that does not use SQLite.
+
+**When it is not used.** Terms shorter than three characters (no trigram to
+look up); scans that have not finalized; and databases finalized at schema 2,
+which the read/write open migrates to an empty `nodes_fts` with `fts_ready =
+0`. That last case is why `fts_ready` is a separate flag from
+`aggregates_ready`: a migrated schema-2 database has `aggregates_ready = 1`
+and nothing in the index, and routing its searches through it would return no
+rows. `path_starts_with` stays `LIKE`; a prefix pattern already uses the
+ordinary B-tree well enough and a trigram index adds nothing to it.
+
+**Import.** `.omniscan` packages carry the schema of the build that exported
+them, and import validated the staged copy through `open_read_only`, which
+never migrates — so every schema-2 package would have been refused with
+`SCAN_DB_SCHEMA_OUTDATED` on the first schema bump. Import now migrates the
+staged copy (read/write open, then the read-only validation as before) only
+when that specific refusal is returned; too-new, schema-less and crafted files
+keep their own refusals.
+
+**Measured (2,000,001-row fixture, seed 2026, same machine, same day):**
+
+| measurement                                        |       before |      after |
+| -------------------------------------------------- | -----------: | ---------: |
+| `name contains 'report'`, page 1, p50 / p95        | 218 / 220 ms | 94 / 96 ms |
+| same, with totals, cold single run (`two_million`) |        6.0 s |     178 ms |
+| `path contains 'report'`, count (CLI, warm)        |       465 ms |     102 ms |
+| term matching nothing, count (CLI, warm)           |       215 ms | 0.2–0.5 ms |
+| finalize                                           |       19.6 s |     33.5 s |
+| database file                                      |      615 MiB |   1098 MiB |
+
+`'report'` matches 76,678 rows (3.8%), so its 94 ms is mostly 76k rowid
+lookups after a 6.8 ms index probe; it was kept as the benchmark term because
+it is the unflattering case. The cost is the file: `nodes_fts` is 480 MiB, of
+which `display_path` is ~363 MiB (a name-only index measured 117 MiB, 3.4 s
+to fill), because every row's path repeats all of its ancestors' trigrams.
+Dropping `display_path` from the index — `path_contains` back to a 465 ms
+scan, file +19% instead of +79% — is the first thing to reconsider if the size
+matters more than path search; the number to decide it with is here.

@@ -78,6 +78,9 @@ pub struct ScanMetadata {
     pub hard_links: HardLinkStats,
     /// True once `directory_stats` has been materialised for the whole tree.
     pub aggregates_ready: bool,
+    /// True once `nodes_fts` has been rebuilt from `nodes` (finalize at schema
+    /// 3 or later). Until then substring search falls back to `LIKE`.
+    pub fts_ready: bool,
 }
 
 impl ScanMetadata {

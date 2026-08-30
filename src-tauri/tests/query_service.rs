@@ -1465,3 +1465,313 @@ fn open_scan_connections_are_bounded_however_many_scans_are_queried() {
     assert!(service.scope_summary(&first, None).unwrap().file_count > 0);
     assert!(service.cached_connections() <= 4);
 }
+
+// ---- trigram (FTS5) substring search, issue #19 ---------------------------
+
+/// A file record under root `1` at `C:\x\<name>`, for the substring tests.
+fn named_file(id: i64, name: &str) -> FileRecord {
+    FileRecord {
+        node_id: NodeId(id),
+        parent_id: (id != 1).then_some(NodeId(1)),
+        depth: u32::from(id != 1),
+        name: name.into(),
+        display_path: format!("C:\\x\\{name}"),
+        object_type: if id == 1 {
+            ObjectType::Directory
+        } else {
+            ObjectType::File
+        },
+        logical_size: 1,
+        allocated_size: None,
+        created_at: None,
+        modified_at: None,
+        attributes: None,
+        reparse_tag: None,
+        owner_sid: None,
+        file_identity: None,
+        hard_link_count: None,
+    }
+}
+
+const SUBSTRING_NAMES: &[&str] = &[
+    "x",
+    "Quarterly Report.xlsx",
+    "REPORT-final.doc",
+    "report",
+    "rep",
+    "50%_off.txt",
+    "50xxoff.txt",
+    "100%.txt",
+    "bang!bang.txt",
+    "say \"hi\".txt",
+    "Élan été.txt",
+    "ÉLAN.txt",
+    "elan.txt",
+    "a_b_c.txt",
+    "abc.txt",
+    "straße.txt",
+    "STRASSE.txt",
+];
+
+/// Search terms that between them exercise LIKE's specials (`%`, `_`, `!`),
+/// FTS5's special (`"`), ASCII and non-ASCII case, and lengths on both sides
+/// of the trigram minimum.
+const SUBSTRING_TERMS: &[&str] = &[
+    "report",
+    "REPORT",
+    "Report",
+    "rep",
+    "re",
+    "r",
+    "ort.x",
+    "50%",
+    "%_",
+    "%",
+    "_",
+    "!",
+    "\"hi\"",
+    "hi\"",
+    "été",
+    "ÉTÉ",
+    "Élan",
+    "élan",
+    "ELAN",
+    "a_b",
+    "abc",
+    "xxo",
+    "aße",
+    "ASSE",
+    "x",
+    ".txt",
+    "nothing-here",
+    "\\x\\",
+    "c:\\x\\5",
+];
+
+fn build_substring_scan(dir: &Path, id: &str) -> PathBuf {
+    let path = dir.join(format!("{id}.db"));
+    let db = ScanDb::create(&path, &new_scan(id, "C:\\x")).unwrap();
+    let mut writer = ScanWriter::new(db).unwrap();
+    let records: Vec<FileRecord> = SUBSTRING_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| named_file(i as i64 + 1, name))
+        .collect();
+    writer.write_records(&records).unwrap();
+    writer.finalize(ScanState::Completed, 1).unwrap();
+    path
+}
+
+fn search_ids(service: &SqliteQueryService, scan: &ScanId, filter: NodeFilter) -> Vec<i64> {
+    let mut ids: Vec<i64> = service
+        .search_nodes(
+            scan,
+            &SearchRequest {
+                filter,
+                sort: SortSpec::default(),
+                page: PageRequest {
+                    offset: 0,
+                    limit: 1_000,
+                },
+                include_totals: true,
+            },
+        )
+        .unwrap()
+        .page
+        .items
+        .iter()
+        .map(|e| e.node.node_id.0)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn set_fts_ready(path: &Path, ready: bool) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE scan_metadata SET fts_ready = ?1",
+        [i64::from(ready)],
+    )
+    .unwrap();
+}
+
+/// What `LIKE '%term%'` means: substring match, case-insensitive for ASCII
+/// letters only. Computed here without SQLite so both paths are checked
+/// against something independent, not just against each other.
+fn expected_ids(term: &str, column: impl Fn(&FileRecord) -> String) -> Vec<i64> {
+    let needle = term.to_ascii_lowercase();
+    let mut ids: Vec<i64> = SUBSTRING_NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, name)| named_file(i as i64 + 1, name))
+        .filter(|r| column(r).to_ascii_lowercase().contains(&needle))
+        .map(|r| r.node_id.0)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The trigram index narrows candidates; the `LIKE` predicate decides. Both
+/// paths must return exactly the rows `LIKE` alone would, for every term.
+#[test]
+fn indexed_and_unindexed_substring_search_return_identical_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = build_substring_scan(tmp.path(), "parity");
+    let service = SqliteQueryService::new(DirLocator(tmp.path().to_path_buf()));
+    let scan = ScanId::new("parity");
+    assert!(
+        ScanDb::open_read_only(&path)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .fts_ready
+    );
+
+    for term in SUBSTRING_TERMS {
+        let by_name = NodeFilter {
+            name_contains: Some((*term).into()),
+            ..NodeFilter::default()
+        };
+        let by_path = NodeFilter {
+            path_contains: Some((*term).into()),
+            ..NodeFilter::default()
+        };
+        set_fts_ready(&path, true);
+        let fts_name = search_ids(&service, &scan, by_name.clone());
+        let fts_path = search_ids(&service, &scan, by_path.clone());
+        set_fts_ready(&path, false);
+        let like_name = search_ids(&service, &scan, by_name);
+        let like_path = search_ids(&service, &scan, by_path);
+
+        let want_name = expected_ids(term, |r| r.name.clone());
+        let want_path = expected_ids(term, |r| r.display_path.clone());
+        assert_eq!(fts_name, want_name, "name contains {term:?} via the index");
+        assert_eq!(like_name, want_name, "name contains {term:?} via LIKE");
+        assert_eq!(fts_path, want_path, "path contains {term:?} via the index");
+        assert_eq!(like_path, want_path, "path contains {term:?} via LIKE");
+    }
+}
+
+/// Proves which branch actually ran, from the outside: empty the index while
+/// leaving `fts_ready = 1`. A search that consults the index then finds
+/// nothing; one that scans with `LIKE` still finds the rows.
+#[test]
+fn substring_search_consults_the_index_only_when_ready_and_the_term_has_a_trigram() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = build_substring_scan(tmp.path(), "route");
+    let service = SqliteQueryService::new(DirLocator(tmp.path().to_path_buf()));
+    let scan = ScanId::new("route");
+    let name = |t: &str| NodeFilter {
+        name_contains: Some(t.into()),
+        ..NodeFilter::default()
+    };
+    let path_filter = |t: &str| NodeFilter {
+        path_contains: Some(t.into()),
+        ..NodeFilter::default()
+    };
+    let path_prefix = |t: &str| NodeFilter {
+        path_starts_with: Some(t.into()),
+        ..NodeFilter::default()
+    };
+
+    let via_index = search_ids(&service, &scan, name("report"));
+    assert_eq!(via_index.len(), 3);
+
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("INSERT INTO nodes_fts(nodes_fts) VALUES('delete-all')")
+            .unwrap();
+    }
+    // Ready flag still set, index now empty: the index was consulted.
+    assert!(search_ids(&service, &scan, name("report")).is_empty());
+    assert!(search_ids(&service, &scan, path_filter("x\\rep")).is_empty());
+    // Two characters have no trigram: LIKE, unaffected by the empty index.
+    assert_eq!(search_ids(&service, &scan, name("re")).len(), 4);
+    // Prefix search never uses the index (LIKE is ASCII case-insensitive).
+    assert_eq!(
+        search_ids(&service, &scan, path_prefix("C:\\x\\rep")).len(),
+        3
+    );
+
+    // Not ready (running scan, or migrated from schema 2): LIKE for any length.
+    set_fts_ready(&path, false);
+    assert_eq!(search_ids(&service, &scan, name("report")), via_index);
+    assert_eq!(search_ids(&service, &scan, path_filter("x\\rep")).len(), 3);
+}
+
+/// The SQL shape the service emits reaches the virtual table's index once, as
+/// a materialised list, rather than probing the index per `nodes` row. (How
+/// the planner then joins the list back to `nodes` depends on table size --
+/// a bloom-filtered scan here, a rowid lookup on the 2M fixture; the
+/// benchmark example prints that plan.)
+#[test]
+fn the_indexed_substring_filter_is_planned_as_one_fts_probe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = build_substring_scan(tmp.path(), "plan");
+    let db = ScanDb::open_read_only(&path).unwrap();
+    let plan = query_plan(
+        db.connection(),
+        "SELECT n.id FROM nodes n
+         WHERE n.id IN (SELECT rowid FROM nodes_fts
+                        WHERE nodes_fts MATCH 'name:\"rep\" AND name:\"epo\" AND name:\"por\" AND name:\"ort\"')
+           AND n.name LIKE '%report%' ESCAPE '!'",
+    );
+    assert!(
+        plan.contains("VIRTUAL TABLE INDEX") && plan.contains("nodes_fts"),
+        "the trigram index must drive the query; plan was:\n{plan}"
+    );
+    assert!(
+        plan.contains("LIST SUBQUERY"),
+        "the index must be consulted once, not per row; plan was:\n{plan}"
+    );
+}
+
+/// A database finalized at schema 2 (any scan from before this index existed)
+/// gains an empty `nodes_fts` on its first read/write open. Its searches must
+/// keep answering through `LIKE` until finalize fills the index.
+#[test]
+fn a_schema_2_database_searches_by_like_until_it_is_finalized_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let (_, collected) = build_scan(&dir, "v2", &FixtureSpec::tiny(19));
+    let path = dir.join("v2.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE nodes_fts;
+             ALTER TABLE scan_metadata DROP COLUMN fts_ready;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+    // Read-only handles refuse an old schema; a read/write open migrates.
+    assert_eq!(
+        ScanDb::open_read_only(&path).unwrap_err().code,
+        "SCAN_DB_SCHEMA_OUTDATED"
+    );
+    let migrated = ScanDb::open(&path).unwrap();
+    let meta = migrated.metadata().unwrap();
+    assert!(meta.aggregates_ready && !meta.fts_ready);
+    drop(migrated);
+
+    let expected = collected
+        .records
+        .iter()
+        .filter(|r| r.name.contains("file-"))
+        .count();
+    assert!(expected > 0);
+    let service = SqliteQueryService::new(DirLocator(dir.clone()));
+    let scan = ScanId::new("v2");
+    let filter = NodeFilter {
+        name_contains: Some("file-".into()),
+        ..NodeFilter::default()
+    };
+    assert_eq!(search_ids(&service, &scan, filter.clone()).len(), expected);
+
+    // Finalize is idempotent and fills the index; the answer does not change.
+    let writer = ScanWriter::resume(ScanDb::open(&path).unwrap()).unwrap();
+    let db = writer.finalize(ScanState::CompletedWithErrors, 3).unwrap();
+    assert!(db.metadata().unwrap().fts_ready);
+    drop(db);
+    assert_eq!(search_ids(&service, &scan, filter).len(), expected);
+}
