@@ -6,6 +6,7 @@ import type { DuplicateFile } from "@/lib/tauri";
 import {
   EMPTY_SELECTION,
   fileName,
+  firstMember,
   isFullySelected,
   isSelected,
   selectedInGroup,
@@ -54,6 +55,10 @@ describe("selection functions", () => {
     expect(isSelected(one, b)).toBe(false);
   });
 
+  it("guards against a zero member count reporting full selection", () => {
+    expect(isFullySelected(toggleMember(EMPTY_SELECTION, file(1, 1), 0), 1)).toBe(false);
+  });
+
   it("keys members by scan and node so equal node ids in different scans stay apart", () => {
     const x = file(2, 5, "scan-a");
     const y = file(2, 5, "scan-b");
@@ -63,12 +68,14 @@ describe("selection functions", () => {
   });
 
   it("summarises count, groups and bytes across groups", () => {
+    expect(firstMember(EMPTY_SELECTION)).toBeUndefined();
     const sel = toggleMember(
       toggleMember(toggleMember(EMPTY_SELECTION, file(1, 1, "s", 10), 2), file(1, 2, "s", 10), 2),
       file(7, 3, "s", 5),
       4,
     );
     expect(summarize(sel)).toEqual({ count: 3, groups: 2, bytes: 25 });
+    expect(firstMember(sel)?.nodeId).toBe(1);
     expect(isFullySelected(sel, 1)).toBe(true);
     expect(isFullySelected(sel, 7)).toBe(false);
     expect(isFullySelected(sel, 99)).toBe(false);
@@ -109,5 +116,19 @@ describe("useDuplicateSelection", () => {
     act(() => result.current.toggle(file(1, 10), 2));
     act(() => result.current.clear());
     expect(result.current.selection).toBe(EMPTY_SELECTION);
+  });
+
+  it("treats a transient null runId as no run, not another run", () => {
+    const { result, rerender } = renderHook(({ runId }) => useDuplicateSelection(runId), {
+      initialProps: { runId: "run-1" as string | null },
+    });
+    act(() => result.current.toggle(file(1, 10), 2));
+    expect(summarize(result.current.selection).count).toBe(1);
+
+    rerender({ runId: null });
+    expect(summarize(result.current.selection).count).toBe(0);
+
+    rerender({ runId: "run-1" });
+    expect(summarize(result.current.selection).count).toBe(1);
   });
 });
