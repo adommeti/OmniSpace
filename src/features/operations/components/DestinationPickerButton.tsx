@@ -17,6 +17,8 @@ interface DestinationPickerButtonProps {
   onError: (error: AppError) => void;
   /** Accessible name. Required wherever more than one picker is on screen. */
   label?: string;
+  /** Called just before the backend is asked to open the dialog -- the caller's chance to clear a stale error from a previous pick. */
+  onPickStart?: () => void;
 }
 
 /**
@@ -31,6 +33,7 @@ export function DestinationPickerButton({
   onPicked,
   onError,
   label,
+  onPickStart,
 }: DestinationPickerButtonProps) {
   const pick = usePickDestination();
   return (
@@ -39,7 +42,8 @@ export function DestinationPickerButton({
       variant="outline"
       aria-label={label ?? PICKER_BUTTON_NAMES[kind]}
       disabled={pick.isPending}
-      onClick={() =>
+      onClick={() => {
+        onPickStart?.();
         pick.mutate(
           { kind, startIn },
           {
@@ -48,8 +52,8 @@ export function DestinationPickerButton({
             },
             onError: (e) => onError(toAppError(e)),
           },
-        )
-      }
+        );
+      }}
     >
       <FolderOpen aria-hidden="true" /> Edit…
     </Button>

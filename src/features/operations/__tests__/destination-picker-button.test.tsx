@@ -116,6 +116,32 @@ describe("DestinationPickerButton", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("calls onPickStart before the backend is asked to open the dialog", async () => {
+    const calls: string[] = [];
+    const pickDestination = vi.fn(() => {
+      calls.push("backend");
+      return "D:\\picked";
+    });
+    const backend = mock({ pickDestination });
+    const user = userEvent.setup();
+    const Wrapper = wrapper(backend);
+    render(
+      <Wrapper>
+        <DestinationPickerButton
+          kind="folder"
+          startIn={null}
+          onPicked={vi.fn()}
+          onError={vi.fn()}
+          onPickStart={() => calls.push("start")}
+        />
+      </Wrapper>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Edit destination folder" }));
+    await waitFor(() => expect(pickDestination).toHaveBeenCalled());
+    expect(calls).toEqual(["start", "backend"]);
+  });
+
   it("does nothing on cancel", async () => {
     const pickDestination = vi.fn(() => null);
     const backend = mock({ pickDestination });

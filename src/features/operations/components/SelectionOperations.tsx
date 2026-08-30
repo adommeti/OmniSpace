@@ -1,5 +1,5 @@
 import { Archive, Copy, FolderInput, PencilLine, ShieldAlert, Trash2, Undo2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -127,6 +127,8 @@ export function SelectionOperations({
   const [error, setError] = useState<string | null>(null);
   /** A failed native dialog, shown inside the prompt; separate from `error`, which is preview/execute failures. */
   const [pickError, setPickError] = useState<string | null>(null);
+  /** The single-value field, so a pick can return focus to it (disabling the picker button while it runs blurs the button to `body`). */
+  const destinationInputRef = useRef<HTMLInputElement>(null);
 
   const awaitedOperation = useOperation(awaiting);
 
@@ -273,6 +275,12 @@ export function SelectionOperations({
   const promptCopy = prompt ? NEEDS_DESTINATION[prompt.kind] : undefined;
   const picker = prompt ? pickerKindFor(prompt.kind) : null;
 
+  /** Cancel and a dismissal (Escape, outside click, the close button) both just close the prompt -- neither submits anything. */
+  const closePrompt = () => {
+    setPrompt(null);
+    setPickError(null);
+  };
+
   return (
     <>
       <div
@@ -364,9 +372,7 @@ export function SelectionOperations({
       <Dialog
         open={prompt !== null}
         onOpenChange={(open) => {
-          if (open) return;
-          setPrompt(null);
-          setPickError(null);
+          if (!open) closePrompt();
         }}
       >
         <DialogContent>
@@ -382,6 +388,7 @@ export function SelectionOperations({
               <div className="flex items-center gap-2">
                 <Input
                   id="operation-destination"
+                  ref={destinationInputRef}
                   value={prompt.value}
                   autoComplete="off"
                   onChange={(e) => setPrompt({ ...prompt, value: e.target.value })}
@@ -398,9 +405,10 @@ export function SelectionOperations({
                       prompt.prefilled,
                       archiveFileName(contextPath, items.length),
                     )}
+                    onPickStart={() => setPickError(null)}
                     onPicked={(path) => {
-                      setPickError(null);
                       setPrompt((p) => (p && p.kind !== "quarantine" ? { ...p, value: path } : p));
+                      destinationInputRef.current?.focus();
                     }}
                     onError={(e) => setPickError(e.message)}
                   />
@@ -446,9 +454,9 @@ export function SelectionOperations({
                     <DestinationPickerButton
                       kind="folder"
                       label={`Edit quarantine folder for ${shareLabel(row)}`}
-                      startIn={pickerStartIn("folder", row.root, row.prefilled, "")}
+                      startIn={pickerStartIn("folder", row.root, row.prefilled)}
+                      onPickStart={() => setPickError(null)}
                       onPicked={(path) => {
-                        setPickError(null);
                         setPrompt((p) =>
                           p && p.kind === "quarantine"
                             ? {
@@ -459,6 +467,7 @@ export function SelectionOperations({
                               }
                             : p,
                         );
+                        document.getElementById(`quarantine-root-${index}`)?.focus();
                       }}
                       onError={(e) => setPickError(e.message)}
                     />
@@ -478,13 +487,7 @@ export function SelectionOperations({
             </p>
           )}
           <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setPrompt(null);
-                setPickError(null);
-              }}
-            >
+            <Button variant="outline" onClick={closePrompt}>
               Cancel
             </Button>
             <Button disabled={!promptReady(prompt)} onClick={submitPrompt}>

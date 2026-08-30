@@ -59,7 +59,7 @@ export function pickerStartIn(
   kind: DestinationPickKind,
   fieldValue: string,
   prefilled: string,
-  archiveName: string,
+  archiveName: string = DEFAULT_ARCHIVE_NAME,
 ): string | null {
   const base = fieldValue.trim() || prefilled.trim();
   if (kind === "folder") return base === "" ? null : base;
