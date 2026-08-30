@@ -5,11 +5,14 @@
 //! through a plan that was previewed under an id the UI has to hand back, so
 //! nothing can be executed that was not described to the user first.
 
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::app_state::AppState;
-use crate::commands::settings::ShareQuarantine;
+use crate::commands::settings::{AppSettings, ShareQuarantine};
 use crate::db::{CatalogOperationItem, ScanDb};
 use crate::domain::{OperationId, ScanId};
 use crate::error::{AppError, AppResult};
@@ -164,6 +167,53 @@ pub fn quarantine_roots(
 }
 
 // ---------------------------------------------------------------------------
+// Destination picker (spec §3; the command lands here so the Settings cards
+// can use it, the operations prompt gains it in PR 2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DestinationPickKind {
+    /// Native folder picker.
+    Folder,
+    /// Native save dialog for a `.zip`.
+    Archive,
+}
+
+/// Where the dialog opens: the current field value if it is an existing
+/// directory, else the configured default if it is one, else `None` (the OS
+/// default). Pure apart from the `is_dir` probe, so it is unit-tested with
+/// temp directories.
+pub fn start_dir(current: Option<&str>, configured: Option<&str>) -> Option<PathBuf> {
+    [current, configured]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
+}
+
+fn configured_default(kind: DestinationPickKind, settings: &AppSettings) -> Option<&str> {
+    match kind {
+        DestinationPickKind::Folder => settings.operations.copy_move_destination.as_deref(),
+        DestinationPickKind::Archive => settings.operations.archive_folder.as_deref(),
+    }
+}
+
+fn picked_to_string(picked: tauri_plugin_dialog::FilePath) -> AppResult<String> {
+    let path = picked.into_path().map_err(|e| {
+        AppError::validation(
+            "PICK_DESTINATION_INVALID",
+            "Could not use the selected destination",
+        )
+        .with_details(e.to_string())
+    })?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------
 // Tauri command wrappers (names mirrored in `src/lib/tauri/invoke.ts`)
 // ---------------------------------------------------------------------------
 
@@ -262,6 +312,37 @@ pub async fn resolve_quarantine_roots(
     items: Vec<OperationItemRef>,
 ) -> AppResult<Vec<QuarantineRootEntry>> {
     blocking(&state, move |s| quarantine_roots(s, items)).await
+}
+
+/// Native destination picker. `Ok(None)` means the user dismissed the dialog
+/// -- a normal outcome, not an error. An `async` command runs on the async
+/// runtime, not the UI thread, so the blocking dialog call is correct here
+/// (see the note on `import_export::export_scan`).
+#[tauri::command]
+pub async fn pick_destination<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    kind: DestinationPickKind,
+    start_in: Option<String>,
+) -> AppResult<Option<String>> {
+    let settings = blocking(&state, crate::commands::settings::get).await?;
+    let directory = start_dir(start_in.as_deref(), configured_default(kind, &settings));
+
+    let mut dialog = app.dialog().file();
+    if let Some(dir) = directory {
+        dialog = dialog.set_directory(dir);
+    }
+    let picked = match kind {
+        DestinationPickKind::Folder => dialog.blocking_pick_folder(),
+        DestinationPickKind::Archive => dialog
+            .add_filter("ZIP archive", &["zip"])
+            .set_file_name("archive.zip")
+            .blocking_save_file(),
+    };
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    picked_to_string(picked).map(Some)
 }
 
 #[cfg(test)]
@@ -383,5 +464,74 @@ mod tests {
         let (_tmp, state) = state_with_scan("scan-q");
         let err = quarantine_roots(&state, vec![item("scan-missing", 1)]).unwrap_err();
         assert_eq!(err.code, "SCAN_DB_NOT_FOUND");
+    }
+
+    #[test]
+    fn start_dir_prefers_the_current_value_when_it_is_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = tmp.path().join("current");
+        let configured = tmp.path().join("configured");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&configured).unwrap();
+        assert_eq!(
+            start_dir(current.to_str(), configured.to_str()),
+            Some(current.clone())
+        );
+    }
+
+    #[test]
+    fn start_dir_falls_back_to_the_configured_default_then_to_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let configured = tmp.path().join("configured");
+        std::fs::create_dir_all(&configured).unwrap();
+        let missing = tmp.path().join("missing");
+
+        assert_eq!(
+            start_dir(missing.to_str(), configured.to_str()),
+            Some(configured.clone())
+        );
+        assert_eq!(
+            start_dir(None, configured.to_str()),
+            Some(configured.clone())
+        );
+        assert_eq!(start_dir(missing.to_str(), missing.to_str()), None);
+        assert_eq!(start_dir(None, None), None);
+        assert_eq!(start_dir(Some(""), Some("  ")), None);
+    }
+
+    #[test]
+    fn a_file_is_not_a_start_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("archive.zip");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(start_dir(file.to_str(), None), None);
+    }
+
+    #[test]
+    fn the_settings_default_for_a_kind_is_the_matching_folder() {
+        let mut settings = crate::commands::settings::AppSettings::default();
+        settings.operations.archive_folder = Some("D:\\Archives".to_string());
+        settings.operations.copy_move_destination = Some("D:\\Out".to_string());
+        assert_eq!(
+            configured_default(DestinationPickKind::Folder, &settings),
+            Some("D:\\Out")
+        );
+        assert_eq!(
+            configured_default(DestinationPickKind::Archive, &settings),
+            Some("D:\\Archives")
+        );
+    }
+
+    #[test]
+    fn pick_kind_deserialises_from_the_ts_names() {
+        assert_eq!(
+            serde_json::from_str::<DestinationPickKind>("\"folder\"").unwrap(),
+            DestinationPickKind::Folder
+        );
+        assert_eq!(
+            serde_json::from_str::<DestinationPickKind>("\"archive\"").unwrap(),
+            DestinationPickKind::Archive
+        );
+        assert!(serde_json::from_str::<DestinationPickKind>("\"file\"").is_err());
     }
 }
