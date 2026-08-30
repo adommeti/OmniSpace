@@ -261,6 +261,17 @@ Group:
 - modified times;
 - path comparison.
 
+Selection:
+
+- one checkbox per member (`aria-label="Select <name>"`); Space toggles the focused row;
+- selection spans every group and every page of the run; switching runs clears it;
+- group header shows "k of n selected";
+- no group-level or run-level select-all; nothing preselected (FR-805);
+- the bottom action bar (§12) shows "N selected across M groups · size · Clear" and the operations;
+- selecting every copy in a group shows an inline note under the group and a preview warning; nothing blocks.
+
+Imported snapshots appear in the scope picker (an analysis only reads); file operations on their members stay disabled until the location is rescanned (ADR-012).
+
 No default "delete duplicates" one-click action.
 
 ## 11. AI Analyst
@@ -292,6 +303,20 @@ Answer behavior:
 - AI never renders destructive action buttons in V1.
 
 ## 12. Operations UX
+
+### Bottom action bar
+
+The house pattern for every selectable view (Files table, Duplicates). A
+`role="region"` landmark labelled "Selection actions", rendered only while the
+selection is non-empty, pinned to the bottom of the view:
+
+- summary first: "N selected across M groups · size" (the groups clause only where groups exist);
+- Clear;
+- then the operation buttons in the danger hierarchy below;
+- announced once on first appearance through a polite live region that starts empty;
+- for an imported snapshot the buttons are replaced by the explanation, which ends "You can still find duplicates in it."
+
+No top or sticky-header toolbar remains.
 
 ### Preview drawer/modal
 
