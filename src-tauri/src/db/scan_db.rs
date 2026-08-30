@@ -108,7 +108,43 @@ CREATE TABLE owner_names (
 );
 "#,
     },
+    Migration {
+        version: 3,
+        name: "trigram_name_search",
+        // External-content FTS5 over `nodes(name, display_path)` so substring
+        // search stops being a 2M-row LIKE scan (issue #19, ADR-003 revision
+        // 2026-08-29). No triggers on purpose: the index is filled once at
+        // finalize with `INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')`
+        // (see `SCAN_DB_FTS_REBUILD`), which keeps the per-insert cost of a
+        // scan at zero.
+        //
+        // `detail='column'` is the smallest level that still answers
+        // column-qualified queries (`name:"rep"`); `detail='none'` rejects
+        // both column filters and phrases, and without a column filter a name
+        // search would take every row under a directory containing the term
+        // as a candidate. Phrases are still unavailable at this level, so the
+        // query service sends the term's trigrams AND-ed together
+        // (`query::sqlite::fts_query`).
+        //
+        // `fts_ready` is a separate flag from `aggregates_ready` because a
+        // database finalized at schema 2 and migrated here has
+        // `aggregates_ready = 1` and an *empty* `nodes_fts`; routing its
+        // searches through the index would return nothing. Until such a scan
+        // is finalized again, searches keep using LIKE.
+        sql: r#"
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name, display_path,
+    content='nodes', content_rowid='id',
+    tokenize='trigram', detail='column'
+);
+
+ALTER TABLE scan_metadata ADD COLUMN fts_ready INTEGER NOT NULL DEFAULT 0;
+"#,
+    },
 ];
+
+/// Fills `nodes_fts` from the `nodes` content table. Run once at finalize.
+pub const SCAN_DB_FTS_REBUILD: &str = "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')";
 
 /// Secondary indexes created once at finalize (sorted bulk build is far cheaper
 /// than maintaining them during 2M random inserts: 131k → 37k rows/s measured).
@@ -327,7 +363,7 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
                     logical_bytes, allocated_bytes, file_count, folder_count, error_count,
                     aggregates_ready, allocated_unknown_count, owner_state, link_entries,
                     link_unresolved_entries, link_extra_entries, link_extra_logical_bytes,
-                    link_extra_allocated_bytes
+                    link_extra_allocated_bytes, fts_ready
              FROM scan_metadata LIMIT 1",
         )?
         .query_row([], |r| {
@@ -357,6 +393,7 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
                     r.get::<_, i64>(21)?,
                     r.get::<_, i64>(22)?,
                 ],
+                r.get::<_, i64>(23)?,
             ))
         })
         .optional()?
@@ -392,6 +429,7 @@ pub(crate) fn read_metadata(conn: &Connection) -> AppResult<ScanMetadata> {
             extra_logical_bytes: u64_from_db(row.18[3]),
             extra_allocated_bytes: u64_from_db(row.18[4]),
         },
+        fts_ready: row.19 != 0,
     })
 }
 
@@ -404,7 +442,10 @@ fn apply_pragmas(conn: &Connection, read_only: bool) -> AppResult<()> {
     // `trusted_schema=OFF` is the documented switch that stops schema-resident
     // objects from invoking anything not marked innocuous, and it costs nothing
     // here because our own schema is plain tables and indexes -- no views, no
-    // triggers, no expression indexes over application functions.
+    // triggers, no expression indexes over application functions. The one
+    // virtual table (`nodes_fts`, schema 3) is FTS5, which SQLite marks
+    // `SQLITE_VTAB_INNOCUOUS`, so it opens and answers `MATCH` under this
+    // pragma; `fts5_virtual_table_opens_with_trusted_schema_off` proves it.
     //
     // This is a second lock on a door `check_core_tables` already bolts (it
     // rejects a file that defines `nodes` or `scan_meta` as a view). That check
@@ -576,6 +617,106 @@ mod tests {
         assert_eq!(
             ScanDb::open_read_only(&empty).unwrap_err().code,
             "SCAN_DB_SCHEMA_MISSING"
+        );
+    }
+
+    fn insert_node(conn: &Connection, id: i64, name: &str) {
+        conn.execute(
+            "INSERT INTO nodes (id, parent_id, depth, name, display_path, object_type)
+             VALUES (?1, NULL, 0, ?2, ?3, 2)",
+            rusqlite::params![id, name, format!("D:\\Data\\{name}")],
+        )
+        .unwrap();
+    }
+
+    fn fts_matches(conn: &Connection, query: &str) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare("SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([query], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<i64>, _>>()
+            .unwrap()
+    }
+
+    /// `apply_pragmas` sets `trusted_schema = OFF` on every handle (imported
+    /// files are untrusted). FTS5 is on SQLite's innocuous list, so the
+    /// virtual table must still open, rebuild and answer `MATCH` under it.
+    #[test]
+    fn fts5_virtual_table_opens_with_trusted_schema_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fts.db");
+        let db = ScanDb::create(&path, &new_scan("fts")).unwrap();
+        let trusted: i64 = db
+            .connection()
+            .query_row("PRAGMA trusted_schema", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(trusted, 0, "the pragma the test is about must be in force");
+
+        insert_node(db.connection(), 1, "Quarterly Report.xlsx");
+        insert_node(db.connection(), 2, "notes.txt");
+        // Nothing is indexed until finalize rebuilds the table: no triggers.
+        assert!(fts_matches(db.connection(), "name:\"rep\" AND name:\"ort\"").is_empty());
+        db.connection().execute_batch(SCAN_DB_FTS_REBUILD).unwrap();
+        assert_eq!(
+            fts_matches(db.connection(), "name:\"rep\" AND name:\"ort\""),
+            vec![1]
+        );
+        drop(db);
+
+        // Same under a read-only handle, which is what the query service uses.
+        let ro = ScanDb::open_read_only(&path).unwrap();
+        assert_eq!(fts_matches(ro.connection(), "name:\"REP\""), vec![1]);
+        assert_eq!(
+            fts_matches(
+                ro.connection(),
+                "display_path:\"a\\n\" AND display_path:\"tes\""
+            ),
+            vec![2]
+        );
+    }
+
+    /// Roll a current database back to the schema 2 shape so the v2 -> v3
+    /// migration can be exercised against a real, finalized-looking file.
+    fn downgrade_to_schema_2(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE nodes_fts;
+             ALTER TABLE scan_metadata DROP COLUMN fts_ready;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+    }
+
+    #[test]
+    fn a_schema_2_database_migrates_to_an_empty_index_that_is_not_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v2.db");
+        let db = ScanDb::create(&path, &new_scan("v2")).unwrap();
+        insert_node(db.connection(), 1, "report.pdf");
+        // Pretend finalize ran at schema 2: aggregates are ready, but the
+        // trigram index does not exist in that schema at all.
+        db.connection()
+            .execute("UPDATE scan_metadata SET aggregates_ready = 1", [])
+            .unwrap();
+        drop(db);
+        downgrade_to_schema_2(&path);
+
+        assert_eq!(
+            ScanDb::open_read_only(&path).unwrap_err().code,
+            "SCAN_DB_SCHEMA_OUTDATED"
+        );
+        let rw = ScanDb::open(&path).unwrap();
+        assert_eq!(rw.schema_version().unwrap(), 3);
+        let meta = rw.metadata().unwrap();
+        assert!(meta.aggregates_ready, "the migration keeps the old flag");
+        assert!(
+            !meta.fts_ready,
+            "an empty index must not be advertised as ready, or searches would return nothing"
+        );
+        assert!(
+            fts_matches(rw.connection(), "name:\"rep\"").is_empty(),
+            "migration creates the table but does not fill it; finalize does"
         );
     }
 }

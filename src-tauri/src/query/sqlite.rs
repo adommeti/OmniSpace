@@ -290,6 +290,47 @@ fn like_escape(text: &str) -> String {
     out
 }
 
+/// Shortest search term the trigram index can answer. Shorter terms have no
+/// trigram to look up (`MATCH` would return nothing), so they stay on `LIKE`.
+const FTS_MIN_CHARS: usize = 3;
+
+/// FTS5 query for "`column` contains `text` as a substring": every trigram
+/// of `text`, each a column-qualified quoted string, joined with `AND`.
+///
+/// `nodes_fts` is `detail='column'` (no positions), and FTS5 refuses phrase
+/// queries on such a table, so the query cannot simply be `"text"` and let the
+/// tokenizer split it. Spelling the trigrams out is what FTS5's own
+/// `LIKE`-on-a-trigram-table optimisation does internally. Inside an FTS5
+/// string the only special character is `"`, escaped by doubling; `%`, `_`,
+/// `*`, `:` and `!` are literal.
+///
+/// A row matches when its column contains every trigram -- under FTS5's
+/// Unicode case folding, which is *wider* than `LIKE`'s ASCII-only folding,
+/// and without the trigrams having to be adjacent. Both make the match a
+/// superset of the `LIKE` result; [`apply_filter`] keeps the original `LIKE`
+/// predicate alongside it so the final rows are identical to the unindexed
+/// path, and only the candidate set comes from the index.
+///
+/// Callers check [`fts_can_serve`] first; on shorter text this returns an
+/// empty query, which FTS5 would reject.
+fn fts_query(column: &str, text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut terms: Vec<String> = Vec::new();
+    for window in chars.windows(FTS_MIN_CHARS) {
+        let trigram: String = window.iter().collect();
+        let term = format!("{column}:\"{}\"", trigram.replace('"', "\"\""));
+        if !terms.contains(&term) {
+            terms.push(term);
+        }
+    }
+    terms.join(" AND ")
+}
+
+/// True when the trigram index can serve `text` (see [`FTS_MIN_CHARS`]).
+fn fts_can_serve(text: &str) -> bool {
+    text.chars().count() >= FTS_MIN_CHARS
+}
+
 /// Accumulates `WHERE` fragments and their positional parameters.
 #[derive(Default)]
 struct Where {
@@ -415,7 +456,11 @@ fn filter_is_files_only(filter: &NodeFilter) -> bool {
     !filter.object_types.is_empty() && !filter.object_types.contains(&ObjectType::Directory)
 }
 
-fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
+/// `fts_ready` is `scan_metadata.fts_ready`: finalize has rebuilt `nodes_fts`
+/// at schema 3 or later. While it is false (running scan, or a schema-2
+/// database migrated but not re-finalized) the trigram table is empty and
+/// substring filters stay on the full-table `LIKE` scan.
+fn apply_filter(filter: &NodeFilter, fts_ready: bool, w: &mut Where) -> AppResult<()> {
     // Every secondary index is partial on `WHERE object_type <> 1`. SQLite will
     // only use one if it can *prove* the query implies that predicate, and it
     // cannot prove it from `+n.object_type IN (?)` — the unary `+` below is
@@ -432,7 +477,18 @@ fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
     if filter_is_files_only(filter) {
         w.push("n.object_type <> 1", []);
     }
+    // Substring filters. On a finalized schema-3 database the trigram index
+    // narrows the candidate rows (`n.id IN (...)` is a primary-key probe per
+    // candidate); the `LIKE` predicate is kept in both branches so the result
+    // rows are the same whichever branch ran (see `fts_query`). 2M-row
+    // fixture, ADR-003 revision 2026-08-29, for the measurements.
     if let Some(text) = non_empty(&filter.path_contains) {
+        if fts_ready && fts_can_serve(text) {
+            w.push(
+                "n.id IN (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?)",
+                [Value::Text(fts_query("display_path", text))],
+            );
+        }
         w.push(
             "n.display_path LIKE ? ESCAPE '!'",
             [Value::Text(format!("%{}%", like_escape(text)))],
@@ -445,6 +501,12 @@ fn apply_filter(filter: &NodeFilter, w: &mut Where) -> AppResult<()> {
         );
     }
     if let Some(text) = non_empty(&filter.name_contains) {
+        if fts_ready && fts_can_serve(text) {
+            w.push(
+                "n.id IN (SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?)",
+                [Value::Text(fts_query("name", text))],
+            );
+        }
         w.push(
             "n.name LIKE ? ESCAPE '!'",
             [Value::Text(format!("%{}%", like_escape(text)))],
@@ -827,7 +889,7 @@ impl QueryService for SqliteQueryService {
         self.with_db(scan_id, |conn, meta| {
             let mut w = Where::default();
             let (cte, cte_params) = apply_scope(request.filter.scope, meta.aggregates_ready, &mut w);
-            apply_filter(&request.filter, &mut w)?;
+            apply_filter(&request.filter, meta.fts_ready, &mut w)?;
             let mut params = cte_params;
             params.extend(w.params.iter().cloned());
             let where_sql = w.sql();
@@ -1132,6 +1194,68 @@ mod tests {
     fn like_escaping() {
         assert_eq!(like_escape("100%_done!"), "100!%!_done!!");
         assert_eq!(like_escape("C:\\Users"), "C:\\Users");
+    }
+
+    #[test]
+    fn fts_query_is_the_anded_column_qualified_trigrams_with_quotes_doubled() {
+        assert_eq!(fts_query("name", "rep"), "name:\"rep\"");
+        assert_eq!(
+            fts_query("name", "report"),
+            "name:\"rep\" AND name:\"epo\" AND name:\"por\" AND name:\"ort\""
+        );
+        // Only `"` is special inside an FTS5 string; LIKE's specials are not.
+        assert_eq!(
+            fts_query("name", "a\"%_!"),
+            "name:\"a\"\"%\" AND name:\"\"\"%_\" AND name:\"%_!\""
+        );
+        // Trigrams are counted in characters, and repeats are sent once.
+        assert_eq!(fts_query("display_path", "ééé"), "display_path:\"ééé\"");
+        assert_eq!(fts_query("name", "aaaa"), "name:\"aaa\"");
+    }
+
+    #[test]
+    fn terms_shorter_than_a_trigram_stay_on_like() {
+        assert!(!fts_can_serve(""));
+        assert!(!fts_can_serve("ab"));
+        assert!(fts_can_serve("abc"));
+        // Characters, not bytes: three non-ASCII chars are one trigram.
+        assert!(!fts_can_serve("éé"));
+        assert!(fts_can_serve("ééé"));
+    }
+
+    #[test]
+    fn substring_filters_use_the_index_only_when_ready_and_long_enough() {
+        let filter = NodeFilter {
+            name_contains: Some("report".into()),
+            path_contains: Some("ab".into()),
+            ..NodeFilter::default()
+        };
+        let mut ready = Where::default();
+        assert!(apply_filter(&filter, true, &mut ready).is_ok());
+        let sql = ready.sql();
+        assert_eq!(sql.matches("nodes_fts MATCH").count(), 1, "{sql}");
+        assert!(sql.contains("n.name LIKE ? ESCAPE '!'"), "{sql}");
+        assert!(sql.contains("n.display_path LIKE ? ESCAPE '!'"), "{sql}");
+        assert_eq!(
+            ready.params,
+            vec![
+                Value::Text("%ab%".into()),
+                Value::Text(fts_query("name", "report")),
+                Value::Text("%report%".into()),
+            ]
+        );
+
+        let mut not_ready = Where::default();
+        assert!(apply_filter(&filter, false, &mut not_ready).is_ok());
+        assert!(
+            !not_ready.sql().contains("nodes_fts"),
+            "{}",
+            not_ready.sql()
+        );
+        assert_eq!(
+            not_ready.params,
+            vec![Value::Text("%ab%".into()), Value::Text("%report%".into()),]
+        );
     }
 
     #[test]
