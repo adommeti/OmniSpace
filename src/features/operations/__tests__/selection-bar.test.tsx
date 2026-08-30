@@ -156,7 +156,8 @@ describe("selection action bar", () => {
       backend,
     );
     const bar = screen.getByRole("region", { name: "Selection actions" });
-    expect(await within(bar).findByRole("status")).toHaveTextContent("Selection actions available");
+    const announcer = await within(bar).findByRole("status");
+    expect(announcer).toHaveTextContent("Selection actions available");
 
     rerender(
       <SelectionOperations
@@ -179,7 +180,8 @@ describe("selection action bar", () => {
     );
 
     expect(within(bar).getAllByRole("status")).toHaveLength(1);
-    expect(within(bar).getByRole("status")).toHaveTextContent("Selection actions available");
+    // The same node: a remounted announcer would re-fill and re-announce.
+    expect(within(bar).getByRole("status")).toBe(announcer);
     backend.dispose();
   });
 });
