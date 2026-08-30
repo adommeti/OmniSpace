@@ -11,7 +11,7 @@ use tauri::State;
 use crate::app_state::AppState;
 use crate::commands::settings::ShareQuarantine;
 use crate::db::{CatalogOperationItem, ScanDb};
-use crate::domain::{NodeId, OperationId, ScanId};
+use crate::domain::{OperationId, ScanId};
 use crate::error::{AppError, AppResult};
 use crate::operations::api::OperationCapabilities;
 use crate::operations::quarantine::{share_of, suggested_root};
@@ -81,7 +81,7 @@ pub fn delete(state: &AppState, operation_id: &OperationId) -> AppResult<()> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuarantineRootEntry {
-    /// `\\server\share` (lowercase), or `None` for a local drive.
+    /// `\\server\share` (lowercase), or `None` for a local or mapped drive.
     pub share: Option<String>,
     pub root: String,
     /// `true` when no Settings entry covers this share and `root` is
@@ -122,8 +122,8 @@ pub fn resolve_roots(
 }
 
 /// `display_path` of each item, read from the scan database that indexed it.
-/// Refuses an unknown scan or node rather than dropping it (same stance as
-/// `operations::plan::resolve_items`).
+/// Same refuse-rather-than-drop stance as `resolve_items` (unknown scan
+/// surfaces as `SCAN_DB_NOT_FOUND`, unknown node as `NODE_NOT_FOUND`).
 fn display_paths(
     state: &AppState,
     items: Vec<OperationItemRef>,
@@ -142,11 +142,10 @@ fn display_paths(
             .connection()
             .prepare("SELECT display_path FROM nodes WHERE id = ?1")?;
         for item in list {
-            let node_id: NodeId = item.node_id;
-            let mut rows = stmt.query([node_id.0])?;
+            let mut rows = stmt.query([item.node_id.0])?;
             let row = rows.next()?.ok_or_else(|| {
                 AppError::validation("NODE_NOT_FOUND", "That item is not in this scan")
-                    .with_details(node_id.to_string())
+                    .with_details(item.node_id.to_string())
             })?;
             let display_path: String = row.get(0)?;
             out.push((item, display_path));
