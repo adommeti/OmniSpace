@@ -147,13 +147,14 @@ pub struct SmbQuarantineSettings {
 /// A full path on either platform: UNC, drive-rooted (`D:\` or `D:/`), or
 /// POSIX-absolute. `Path::is_absolute` alone says `false` for `D:\x` on macOS,
 /// where the tests and the developer build run, so the drive form is checked
-/// by hand.
+/// by hand. Only backslash UNC is share-aware here: `//srv/share` passes as
+/// POSIX-absolute but is not recognised by `share_of`.
 fn is_full_path(value: &str) -> bool {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.starts_with("\\\\") || Path::new(trimmed).is_absolute() {
+    if share_of(trimmed).is_some() || Path::new(trimmed).is_absolute() {
         return true;
     }
     let mut chars = trimmed.chars();
@@ -170,7 +171,7 @@ fn full_path_or_none(value: Option<String>) -> Option<String> {
 }
 
 impl OperationDefaults {
-    pub fn validated(self) -> Self {
+    fn validated(self) -> Self {
         Self {
             collision_policy: match self.collision_policy {
                 CollisionPolicy::Overwrite => CollisionPolicy::Skip,
@@ -187,7 +188,7 @@ impl SmbQuarantineSettings {
     /// share is not a UNC share, whose root is not a full path, or whose root
     /// is not on that share; collapse duplicate shares (last wins, first
     /// position kept). The row is never rejected as a whole.
-    pub fn validated(self) -> Self {
+    fn validated(self) -> Self {
         let mut shares: Vec<ShareQuarantine> = Vec::with_capacity(self.shares.len());
         for entry in self.shares {
             let Some(share) = share_of(entry.share.trim()) else {
@@ -632,6 +633,8 @@ mod tests {
         assert!(!is_full_path(""));
         assert!(!is_full_path("   "));
         assert!(!is_full_path("D:archives"));
+        assert!(!is_full_path("\\\\fs01"));
+        assert!(!is_full_path("\\\\"));
     }
 
     #[test]
