@@ -350,19 +350,27 @@ impl Totals {
     }
 }
 
+/// Directory subtree rooted at the bound node, for [`hard_link_stats`]. Same
+/// shape as the scoped-query CTEs in `query::sqlite` and
+/// `duplicates::candidates`; the `object_type = 1` guard is what lets the
+/// recursion run on `idx_nodes_dir_parent` (see `scan_db`, ADR-003).
+const HARD_LINK_SUBTREE_CTE: &str = "WITH RECURSIVE sub(id) AS (
+    SELECT ?1 UNION ALL
+    SELECT n2.id FROM nodes n2 JOIN sub ON n2.parent_id = sub.id WHERE n2.object_type = 1
+)";
+
 /// Hard-link accounting over the whole scan (`scope == None`) or the subtree
 /// rooted at `scope` (which must be expressed as a `nodes.id`); see
 /// [`HardLinkStats`]. Uses `idx_nodes_hardlink`, so only multi-link rows are
 /// touched — on trees without hard links this is a handful of index probes.
 pub fn hard_link_stats(conn: &Connection, scope: Option<i64>) -> AppResult<HardLinkStats> {
     // Subtree membership by display_path prefix would be wrong for links; use
-    // the parent chain instead (recursive CTE, bounded by depth).
+    // the parent chain instead (recursive CTE, bounded by depth). `sub` holds
+    // directories only, so files are matched through their parent.
     let (cte, filter) = match scope {
         Some(_) => (
-            "WITH RECURSIVE sub(id) AS (
-                SELECT ?1 UNION ALL SELECT n.id FROM nodes n JOIN sub ON n.parent_id = sub.id
-             )",
-            "AND n.id IN (SELECT id FROM sub)",
+            HARD_LINK_SUBTREE_CTE,
+            "AND n.parent_id IN (SELECT id FROM sub)",
         ),
         None => ("", ""),
     };
@@ -728,6 +736,46 @@ mod tests {
             hard_link_stats(db.connection(), Some(5)).unwrap(),
             HardLinkStats::default()
         );
+    }
+
+    #[test]
+    fn hard_link_subtree_cte_recurses_over_directory_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = temp_writer(tmp.path(), "s-cte");
+        w.write_records(&[
+            node(1, None, 0, "root", ObjectType::Directory, 0, None, None),
+            node(2, Some(1), 1, "sub", ObjectType::Directory, 0, None, None),
+            node(3, Some(2), 2, "a.bin", ObjectType::File, 1, None, None),
+        ])
+        .unwrap();
+        let db = w.finalize(ScanState::Completed, 3).unwrap();
+        let plan: Vec<String> = db
+            .connection()
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {HARD_LINK_SUBTREE_CTE} SELECT COUNT(*) FROM sub"
+            ))
+            .unwrap()
+            .query_map([1i64], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|d| d.contains("idx_nodes_dir_parent")),
+            "subtree recursion must use the directory-only index, got {plan:?}"
+        );
+        // Files pulled into `sub` are wasted parent_id probes; only directories
+        // belong there.
+        let members: Vec<i64> = db
+            .connection()
+            .prepare(&format!(
+                "{HARD_LINK_SUBTREE_CTE} SELECT id FROM sub ORDER BY id"
+            ))
+            .unwrap()
+            .query_map([1i64], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(members, vec![1, 2]);
     }
 
     #[test]
