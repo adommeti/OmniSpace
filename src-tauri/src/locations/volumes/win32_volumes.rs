@@ -18,7 +18,13 @@
 //! "please insert a disk" hard-error popup from `GetVolumeInformationW`/
 //! `GetDiskFreeSpaceExW`. `ErrorModeGuard` suppresses that for the calling
 //! thread via `SetThreadErrorMode(SEM_FAILCRITICALERRORS, ..)` for the
-//! duration of the enumeration and restores the previous mode on drop.
+//! duration of each probe and restores the previous mode on drop.
+//!
+//! None of these calls can be cancelled or given a timeout, and on a mapped
+//! drive whose server is unreachable they block for the SMB timeout. Each
+//! probe therefore runs on its own worker thread under
+//! `super::probe_within_deadline`, which reports a drive that has not
+//! answered by `super::PROBE_TIMEOUT` as unavailable instead of waiting.
 //!
 //! Signatures were verified against `windows` 0.62.2 sources
 //! (`~/.cargo/registry/src/*/windows-0.62.2/src/Windows/Win32/...`).
@@ -38,7 +44,9 @@ use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
 use crate::error::AppResult;
 
-use super::{kind_for_drive_type, root_path_for_letter, VolumeInfo};
+use super::{
+    kind_for_drive_type, probe_within_deadline, root_path_for_letter, VolumeInfo, PROBE_TIMEOUT,
+};
 
 /// A UTF-16, NUL-terminated encoding of `s`. Valid for the duration of the
 /// call that borrows its pointer, same convention as
@@ -107,7 +115,10 @@ fn remote_path_for_letter(letter: char) -> Option<String> {
 
 /// Probe a single present drive letter. Never fails: per-API failures
 /// degrade individual fields rather than the whole entry (see module docs).
+/// Engages its own `ErrorModeGuard`: the error mode is per-thread, and this
+/// runs on a worker thread under `probe_within_deadline`.
 fn probe_volume(letter: char) -> VolumeInfo {
+    let _guard = ErrorModeGuard::engage();
     let (root_path, drive_letter) = root_path_for_letter(letter);
     let root_wide = to_wide_z(&root_path);
     let root = PCWSTR(root_wide.as_ptr());
@@ -188,14 +199,13 @@ fn probe_volume(letter: char) -> VolumeInfo {
 /// for signature stability with the rest of `locations::` and so a future
 /// fallible step does not become a breaking API change.
 pub(super) fn list_volumes() -> AppResult<Vec<VolumeInfo>> {
-    let _guard = ErrorModeGuard::engage();
     // SAFETY: takes no arguments; returns a bitmask of present drive letters.
     let mask = unsafe { GetLogicalDrives() };
-    let volumes = (0..26u32)
+    let letters: Vec<char> = (0..26u32)
         .filter(|bit| mask & (1 << bit) != 0)
-        .map(|bit| probe_volume(char::from(b'A' + bit as u8)))
+        .map(|bit| char::from(b'A' + bit as u8))
         .collect();
-    Ok(volumes)
+    Ok(probe_within_deadline(&letters, PROBE_TIMEOUT, probe_volume))
 }
 
 /// See `super::volume_for_letter`.
@@ -203,12 +213,11 @@ pub(super) fn volume_for_letter(letter: char) -> AppResult<Option<VolumeInfo>> {
     if !letter.is_ascii_alphabetic() {
         return Ok(None);
     }
-    let _guard = ErrorModeGuard::engage();
     let bit = u32::from(letter.to_ascii_uppercase() as u8 - b'A');
     // SAFETY: takes no arguments; returns a bitmask of present drive letters.
     let mask = unsafe { GetLogicalDrives() };
     if mask & (1 << bit) == 0 {
         return Ok(None);
     }
-    Ok(Some(probe_volume(letter)))
+    Ok(probe_within_deadline(&[letter], PROBE_TIMEOUT, probe_volume).pop())
 }
