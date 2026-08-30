@@ -12,28 +12,28 @@
 
 ## File structure
 
-| Action | Path | Responsibility |
-| --- | --- | --- |
-| Modify | `src-tauri/src/commands/settings.rs` | `OperationDefaults`, `SmbQuarantineSettings`, `ShareQuarantine` structs; `AppSettings` gains two `serde(default)` fields; `validated()` coerce/drop rules; tests |
-| Modify | `src-tauri/src/commands/operations.rs` | `QuarantineRootEntry`, pure `resolve_roots`, `display_paths` scan-DB reader, `resolve_quarantine_roots` command; `DestinationPickKind`, pure `start_dir`, `pick_destination` command; tests |
-| Modify | `src-tauri/src/commands/mod.rs` | Register the two new commands; update the module doc list |
-| Modify | `src/lib/tauri/dto/settings.ts` | `OperationDefaults`, `SmbQuarantineSettings`, `ShareQuarantine` interfaces; `DEFAULT_APP_SETTINGS` extended |
-| Modify | `src/lib/tauri/dto/operations.ts` | `QuarantineRootEntry`, `DestinationPickKind` |
-| Modify | `src/lib/tauri/index.ts` | Export the new types |
-| Modify | `src/lib/tauri/invoke.ts` | `COMMANDS.resolveQuarantineRoots`, `COMMANDS.pickDestination` |
-| Modify | `src/lib/tauri/commands/operations.ts` | `resolveQuarantineRoots`, `pickDestination` wrappers |
-| Modify | `src/lib/backend/types.ts` | Add both methods to `OmniSpaceBackend` |
-| Modify | `src/lib/backend/tauri.ts` | Wire both wrappers |
-| Modify | `src/lib/backend/mock/index.ts` | `clampSettings` normalises the new fields; `resolveQuarantineRoots`; `pickDestination` scripted via `MockBackendOptions.pickDestination` |
-| Create | `src/lib/backend/__tests__/mock-operation-defaults.test.ts` | Mock parity: settings normalisation, root resolution, picker cancel |
-| Modify | `src/features/operations/hooks.ts` | `useResolveQuarantineRoots`, `usePickDestination` |
-| Create | `src/features/settings/components/OperationsCard.tsx` | "File operations" card |
-| Create | `src/features/settings/components/SmbQuarantineCard.tsx` | "SMB quarantine" card with inline table and dropped-entries status line |
-| Modify | `src/features/settings/SettingsPage.tsx` | Place the two cards after Performance, before AI provider |
-| Create | `src/features/settings/__tests__/operation-defaults.test.tsx` | RTL tests for both cards |
-| Modify | `src/features/operations/components/SelectionOperations.tsx` | Prefill copy/move/archive from settings; quarantine per-share rows; one plan per share; plan collision policy from settings |
-| Modify | `src/features/operations/__tests__/operations.test.tsx` | Prefill and per-share tests |
-| Modify | `UX_SPEC.md` | New `## 18. Settings` section |
+| Action | Path                                                          | Responsibility                                                                                                                                                                              |
+| ------ | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Modify | `src-tauri/src/commands/settings.rs`                          | `OperationDefaults`, `SmbQuarantineSettings`, `ShareQuarantine` structs; `AppSettings` gains two `serde(default)` fields; `validated()` coerce/drop rules; tests                            |
+| Modify | `src-tauri/src/commands/operations.rs`                        | `QuarantineRootEntry`, pure `resolve_roots`, `display_paths` scan-DB reader, `resolve_quarantine_roots` command; `DestinationPickKind`, pure `start_dir`, `pick_destination` command; tests |
+| Modify | `src-tauri/src/commands/mod.rs`                               | Register the two new commands; update the module doc list                                                                                                                                   |
+| Modify | `src/lib/tauri/dto/settings.ts`                               | `OperationDefaults`, `SmbQuarantineSettings`, `ShareQuarantine` interfaces; `DEFAULT_APP_SETTINGS` extended                                                                                 |
+| Modify | `src/lib/tauri/dto/operations.ts`                             | `QuarantineRootEntry`, `DestinationPickKind`                                                                                                                                                |
+| Modify | `src/lib/tauri/index.ts`                                      | Export the new types                                                                                                                                                                        |
+| Modify | `src/lib/tauri/invoke.ts`                                     | `COMMANDS.resolveQuarantineRoots`, `COMMANDS.pickDestination`                                                                                                                               |
+| Modify | `src/lib/tauri/commands/operations.ts`                        | `resolveQuarantineRoots`, `pickDestination` wrappers                                                                                                                                        |
+| Modify | `src/lib/backend/types.ts`                                    | Add both methods to `OmniSpaceBackend`                                                                                                                                                      |
+| Modify | `src/lib/backend/tauri.ts`                                    | Wire both wrappers                                                                                                                                                                          |
+| Modify | `src/lib/backend/mock/index.ts`                               | `clampSettings` normalises the new fields; `resolveQuarantineRoots`; `pickDestination` scripted via `MockBackendOptions.pickDestination`                                                    |
+| Create | `src/lib/backend/__tests__/mock-operation-defaults.test.ts`   | Mock parity: settings normalisation, root resolution, picker cancel                                                                                                                         |
+| Modify | `src/features/operations/hooks.ts`                            | `useResolveQuarantineRoots`, `usePickDestination`                                                                                                                                           |
+| Create | `src/features/settings/components/OperationsCard.tsx`         | "File operations" card                                                                                                                                                                      |
+| Create | `src/features/settings/components/SmbQuarantineCard.tsx`      | "SMB quarantine" card with inline table and dropped-entries status line                                                                                                                     |
+| Modify | `src/features/settings/SettingsPage.tsx`                      | Place the two cards after Performance, before AI provider                                                                                                                                   |
+| Create | `src/features/settings/__tests__/operation-defaults.test.tsx` | RTL tests for both cards                                                                                                                                                                    |
+| Modify | `src/features/operations/components/SelectionOperations.tsx`  | Prefill copy/move/archive from settings; quarantine per-share rows; one plan per share; plan collision policy from settings                                                                 |
+| Modify | `src/features/operations/__tests__/operations.test.tsx`       | Prefill and per-share tests                                                                                                                                                                 |
+| Modify | `UX_SPEC.md`                                                  | New `## 18. Settings` section                                                                                                                                                               |
 
 Commands to know (from `CONTRIBUTING.md` / `package.json`):
 
@@ -49,6 +49,7 @@ Conventions enforced: clippy denies `unwrap_used`/`expect_used` outside `#[cfg(t
 ### Task 1: Rust settings DTO — new structs, `serde(default)`, validation rules
 
 **Files:**
+
 - Modify: `src-tauri/src/commands/settings.rs` (structs after `PerformanceSettings` impl at line 99; `AppSettings` at lines 103–132; tests module at line 205)
 - Test: `src-tauri/src/commands/settings.rs` (inline `mod tests`)
 
@@ -418,6 +419,7 @@ git commit -m "feat(settings): store operation defaults and per-share quarantine
 ### Task 2: `resolve_quarantine_roots` — pure resolver, scan-DB reader, thin command
 
 **Files:**
+
 - Modify: `src-tauri/src/commands/operations.rs` (imports lines 8–16; new section after `delete` at line 70; command after `delete_operation` at line 161; new `mod tests`)
 - Test: `src-tauri/src/commands/operations.rs` (inline `mod tests`)
 
@@ -715,6 +717,7 @@ git commit -m "feat(operations): resolve quarantine roots per share for a select
 ### Task 3: `pick_destination` command and pure `start_dir`
 
 **Files:**
+
 - Modify: `src-tauri/src/commands/operations.rs` (imports; new section before the command wrappers; new command; tests)
 - Test: `src-tauri/src/commands/operations.rs` (inline `mod tests`)
 
@@ -922,6 +925,7 @@ git commit -m "feat(operations): native destination picker command with start di
 ### Task 4: Register the commands
 
 **Files:**
+
 - Modify: `src-tauri/src/commands/mod.rs` (doc comment lines 21–25; `handler()` list lines 109–117)
 
 - [ ] **Step 1: Write the failing check**
@@ -969,6 +973,7 @@ git commit -m "feat(commands): register quarantine-root resolver and picker"
 ### Task 5: TS DTOs, command wrappers, backend interface, mock backend
 
 **Files:**
+
 - Modify: `src/lib/tauri/dto/settings.ts`
 - Modify: `src/lib/tauri/dto/operations.ts` (after `OperationCapabilities` at line 153)
 - Modify: `src/lib/tauri/index.ts` (lines 108–133 operations exports; line 126 settings exports)
@@ -1088,7 +1093,9 @@ describe("mock backend: quarantine roots", () => {
     ]);
 
     await b.updateAppSettings(
-      withShares([{ share: "\\\\FS02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" }]),
+      withShares([
+        { share: "\\\\FS02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" },
+      ]),
     );
     const mapped = await b.resolveQuarantineRoots(share);
     expect(mapped).toEqual([
@@ -1112,7 +1119,9 @@ describe("mock backend: quarantine roots", () => {
 describe("mock backend: destination picker", () => {
   it("is a dismissed dialog unless the test scripts a pick", async () => {
     expect(await backend().pickDestination("folder", null)).toBeNull();
-    const scripted = backend({ pickDestination: (kind) => (kind === "folder" ? "D:\\picked" : null) });
+    const scripted = backend({
+      pickDestination: (kind) => (kind === "folder" ? "D:\\picked" : null),
+    });
     expect(await scripted.pickDestination("folder", "D:\\start")).toBe("D:\\picked");
     expect(await scripted.pickDestination("archive", null)).toBeNull();
   });
@@ -1394,38 +1403,38 @@ function clampSettings(input: AppSettings): AppSettings {
 Inside `createMockBackend`, after `const operations = new MockOperationEngine(...)`, add:
 
 ```ts
-  const pickDestinationScript = options.pickDestination ?? (() => null);
+const pickDestinationScript = options.pickDestination ?? (() => null);
 
-  /** Mirrors `commands::operations::resolve_roots`: group by share or suggested local root. */
-  function resolveQuarantineRoots(items: OperationItemRef[]): QuarantineRootEntry[] {
-    const out: { key: string; entry: QuarantineRootEntry }[] = [];
-    for (const item of items) {
-      const [node] = query.nodesByIds(item.scanId, [item.nodeId]);
-      if (!node) throw new Error("NODE_NOT_FOUND");
-      const share = shareOf(node.displayPath);
-      const base = share ?? node.displayPath.match(/^[A-Za-z]:/)?.[0] ?? "";
-      const suggestion = `${base}\\.omnispace-quarantine`;
-      const key = share ?? suggestion;
-      const existing = out.find((e) => e.key === key);
-      if (existing) {
-        existing.entry.items.push(item);
-        continue;
-      }
-      const configured = share
-        ? settings.smbQuarantine.shares.find((s) => s.share === share)?.root
-        : undefined;
-      out.push({
-        key,
-        entry: {
-          share,
-          root: configured ?? suggestion,
-          suggested: configured === undefined,
-          items: [item],
-        },
-      });
+/** Mirrors `commands::operations::resolve_roots`: group by share or suggested local root. */
+function resolveQuarantineRoots(items: OperationItemRef[]): QuarantineRootEntry[] {
+  const out: { key: string; entry: QuarantineRootEntry }[] = [];
+  for (const item of items) {
+    const [node] = query.nodesByIds(item.scanId, [item.nodeId]);
+    if (!node) throw new Error("NODE_NOT_FOUND");
+    const share = shareOf(node.displayPath);
+    const base = share ?? node.displayPath.match(/^[A-Za-z]:/)?.[0] ?? "";
+    const suggestion = `${base}\\.omnispace-quarantine`;
+    const key = share ?? suggestion;
+    const existing = out.find((e) => e.key === key);
+    if (existing) {
+      existing.entry.items.push(item);
+      continue;
     }
-    return out.map((e) => e.entry);
+    const configured = share
+      ? settings.smbQuarantine.shares.find((s) => s.share === share)?.root
+      : undefined;
+    out.push({
+      key,
+      entry: {
+        share,
+        root: configured ?? suggestion,
+        suggested: configured === undefined,
+        items: [item],
+      },
+    });
   }
+  return out.map((e) => e.entry);
+}
 ```
 
 In the `backend` object, after `deleteOperation: ...`, add:
@@ -1460,6 +1469,7 @@ git commit -m "feat(backend): mirror operation defaults, root resolver and picke
 ### Task 6: Hooks — `useResolveQuarantineRoots`, `usePickDestination`
 
 **Files:**
+
 - Modify: `src/features/operations/hooks.ts` (after `useOperationCapabilities`, line 92)
 
 No separate test: both are one-line `useMutation` wrappers exercised by the card and prompt tests in Tasks 7–9.
@@ -1507,6 +1517,7 @@ git commit -m "feat(operations): hooks for quarantine roots and the picker"
 ### Task 7: `OperationsCard`
 
 **Files:**
+
 - Create: `src/features/settings/components/OperationsCard.tsx`
 - Create: `src/features/settings/__tests__/operation-defaults.test.tsx`
 
@@ -1526,10 +1537,7 @@ import { memoryStorage } from "@/lib/backend/mock/storage";
 
 import { OperationsCard } from "../components/OperationsCard";
 
-function setup(
-  ui: React.ReactElement,
-  options: Parameters<typeof createMockBackend>[0] = {},
-) {
+function setup(ui: React.ReactElement, options: Parameters<typeof createMockBackend>[0] = {}) {
   const backend = createMockBackend({
     tickMs: null,
     latencyMs: 0,
@@ -1557,7 +1565,10 @@ describe("Settings: file operations", () => {
     expect(screen.getByText(/Overwrite is never a default/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("radio", { name: "Keep both (suffix the new one)" }));
-    await user.type(screen.getByRole("textbox", { name: "Default archive folder" }), "D:\\Archives");
+    await user.type(
+      screen.getByRole("textbox", { name: "Default archive folder" }),
+      "D:\\Archives",
+    );
     const copyMove = screen.getByRole("textbox", { name: "Default copy / move destination" });
     expect(copyMove).toHaveAttribute("placeholder", "Leave empty to always ask");
     await user.type(copyMove, "\\\\fs01\\eng\\staging");
@@ -1716,7 +1727,10 @@ export function OperationsCard() {
               <RadioGroup
                 value={draft.collisionPolicy}
                 onValueChange={(value) =>
-                  setEdits({ ...draft, collisionPolicy: value === "keepBoth" ? "keepBoth" : "skip" })
+                  setEdits({
+                    ...draft,
+                    collisionPolicy: value === "keepBoth" ? "keepBoth" : "skip",
+                  })
                 }
               >
                 <div className="flex items-center gap-2">
@@ -1819,6 +1833,7 @@ git commit -m "feat(settings): file operations card with collision and folder de
 ### Task 8: `SmbQuarantineCard` with dropped-entries status line
 
 **Files:**
+
 - Create: `src/features/settings/components/SmbQuarantineCard.tsx`
 - Modify: `src/features/settings/__tests__/operation-defaults.test.tsx`
 
@@ -1838,7 +1853,10 @@ describe("Settings: SMB quarantine", () => {
 
     await user.click(screen.getByRole("button", { name: "Add share" }));
     await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\FS01\\Eng");
-    await user.type(screen.getByRole("textbox", { name: "Quarantine folder 1" }), "\\\\fs01\\eng\\q");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q",
+    );
     await user.click(save);
     expect(await screen.findByText("Saved")).toBeInTheDocument();
     expect((await backend.getAppSettings()).smbQuarantine.shares).toEqual([
@@ -1861,16 +1879,20 @@ describe("Settings: SMB quarantine", () => {
     await user.click(screen.getByRole("button", { name: "Add share" }));
     await user.click(screen.getByRole("button", { name: "Add share" }));
     await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\fs01\\eng");
-    await user.type(screen.getByRole("textbox", { name: "Quarantine folder 1" }), "\\\\fs01\\eng\\q");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q",
+    );
     await user.type(screen.getByRole("textbox", { name: "Share 2" }), "\\\\fs02\\home$");
-    await user.type(screen.getByRole("textbox", { name: "Quarantine folder 2" }), "\\\\fs01\\eng\\q2");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 2" }),
+      "\\\\fs01\\eng\\q2",
+    );
     await user.type(screen.getByRole("textbox", { name: "Share 3" }), "\\\\fs03\\finance");
     await user.type(screen.getByRole("textbox", { name: "Quarantine folder 3" }), "relative");
     await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
 
-    const status = await screen.findByText(
-      "2 entries were not saved: folder is not on the share",
-    );
+    const status = await screen.findByText("2 entries were not saved: folder is not on the share");
     expect(status).toHaveAttribute("role", "status");
     expect(screen.getAllByRole("textbox", { name: /^Share \d$/ })).toHaveLength(1);
     expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
@@ -2007,10 +2029,10 @@ export function SmbQuarantineCard() {
               <table className="w-full text-sm">
                 <thead>
                   <tr className="text-muted-foreground text-left text-xs">
-                    <th scope="col" className="pb-1 pr-2 font-medium">
+                    <th scope="col" className="pr-2 pb-1 font-medium">
                       Share
                     </th>
-                    <th scope="col" className="pb-1 pr-2 font-medium">
+                    <th scope="col" className="pr-2 pb-1 font-medium">
                       Quarantine folder
                     </th>
                     <th scope="col" className="pb-1">
@@ -2134,6 +2156,7 @@ git commit -m "feat(settings): per-share SMB quarantine table with dropped-row s
 ### Task 9: Wire the cards into `SettingsPage`
 
 **Files:**
+
 - Modify: `src/features/settings/SettingsPage.tsx` (imports lines 10–13; grid lines 26–85)
 - Modify: `src/features/settings/__tests__/settings.test.tsx` (append one test)
 
@@ -2142,14 +2165,14 @@ git commit -m "feat(settings): per-share SMB quarantine table with dropped-row s
 Append to the `describe("Settings: scan defaults and performance", ...)` block in `src/features/settings/__tests__/settings.test.tsx`:
 
 ```tsx
-  it("places file operations and SMB quarantine after Performance and before AI provider", async () => {
-    setup();
-    await screen.findByText("Performance");
-    const titles = screen
-      .getAllByText(/^(Performance|File operations|SMB quarantine|AI provider)$/)
-      .map((el) => el.textContent);
-    expect(titles).toEqual(["Performance", "File operations", "SMB quarantine", "AI provider"]);
-  });
+it("places file operations and SMB quarantine after Performance and before AI provider", async () => {
+  setup();
+  await screen.findByText("Performance");
+  const titles = screen
+    .getAllByText(/^(Performance|File operations|SMB quarantine|AI provider)$/)
+    .map((el) => el.textContent);
+  expect(titles).toEqual(["Performance", "File operations", "SMB quarantine", "AI provider"]);
+});
 ```
 
 The AI card's title is exactly "AI provider" (`src/features/settings/components/AiProviderCard.tsx` line 74).
@@ -2174,21 +2197,19 @@ import { SmbQuarantineCard } from "./components/SmbQuarantineCard";
 and change the grid so the order is ScanDefaults (full width), Performance, **File operations**, **SMB quarantine (full width)**, Backend, Updates, AI provider:
 
 ```tsx
-    <div className="mx-auto grid max-w-5xl gap-4 lg:grid-cols-2">
-      <div className="lg:col-span-2">
-        <ScanDefaultsCard />
-      </div>
-      <PerformanceCard />
-      <OperationsCard />
-      <div className="lg:col-span-2">
-        <SmbQuarantineCard />
-      </div>
-      <Card>
-        ...unchanged Backend card...
-      </Card>
-      <UpdatesCard />
-      <AiProviderCard />
-    </div>
+<div className="mx-auto grid max-w-5xl gap-4 lg:grid-cols-2">
+  <div className="lg:col-span-2">
+    <ScanDefaultsCard />
+  </div>
+  <PerformanceCard />
+  <OperationsCard />
+  <div className="lg:col-span-2">
+    <SmbQuarantineCard />
+  </div>
+  <Card>...unchanged Backend card...</Card>
+  <UpdatesCard />
+  <AiProviderCard />
+</div>
 ```
 
 - [ ] **Step 4: Run — expect pass**
@@ -2210,6 +2231,7 @@ git commit -m "feat(settings): show file operation and SMB quarantine cards"
 ### Task 10: `SelectionOperations` prefill — copy/move/archive defaults, per-share quarantine rows, one plan per share
 
 **Files:**
+
 - Modify: `src/features/operations/components/SelectionOperations.tsx`
 - Modify: `src/features/operations/__tests__/operations.test.tsx`
 
@@ -2225,138 +2247,131 @@ Behaviour (spec §2):
 Append to `describe("file operations", ...)` in `src/features/operations/__tests__/operations.test.tsx`:
 
 ```tsx
-  it("prefills copy, move and archive prompts from the Settings defaults", async () => {
-    const backend = mock();
-    const settings = await backend.getAppSettings();
-    await backend.updateAppSettings({
-      ...settings,
-      operations: {
-        collisionPolicy: "keepBoth",
-        archiveFolder: "D:\\Archives",
-        copyMoveDestination: "D:\\Staging",
-      },
-    });
-    const items = await selection(backend);
-    const user = userEvent.setup();
-    renderWithProviders(
-      <SelectionOperations items={items} initiatedBy="test selection" />,
-      backend,
-    );
-    const bar = await screen.findByRole("group", { name: "File operations" });
-
-    await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
-    let dialog = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
-    );
-    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    await user.click(within(bar).getByRole("button", { name: /^move$/i }));
-    dialog = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
-    );
-    await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    await user.click(within(bar).getByRole("button", { name: /archive to zip/i }));
-    dialog = await screen.findByRole("dialog");
-    await waitFor(() =>
-      expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Archives"),
-    );
-    // The plan carries the configured collision policy: confirm and read the journal.
-    await user.click(within(dialog).getByRole("button", { name: /archive to zip/i }));
-    const preview = await screen.findByRole("dialog");
-    await user.click(within(preview).getByRole("button", { name: /archive to zip/i }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    const [record] = await backend.listOperations();
-    expect(record?.collisionPolicy).toBe("keepBoth");
-    backend.dispose();
+it("prefills copy, move and archive prompts from the Settings defaults", async () => {
+  const backend = mock();
+  const settings = await backend.getAppSettings();
+  await backend.updateAppSettings({
+    ...settings,
+    operations: {
+      collisionPolicy: "keepBoth",
+      archiveFolder: "D:\\Archives",
+      copyMoveDestination: "D:\\Staging",
+    },
   });
+  const items = await selection(backend);
+  const user = userEvent.setup();
+  renderWithProviders(<SelectionOperations items={items} initiatedBy="test selection" />, backend);
+  const bar = await screen.findByRole("group", { name: "File operations" });
 
-  it("leaves the destination empty when no default is configured", async () => {
-    const backend = mock();
-    const items = await selection(backend);
-    const user = userEvent.setup();
-    renderWithProviders(
-      <SelectionOperations items={items} initiatedBy="test selection" />,
-      backend,
-    );
-    const bar = await screen.findByRole("group", { name: "File operations" });
-    await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("");
-    expect(within(dialog).getByRole("button", { name: /^copy$/i })).toBeDisabled();
-    backend.dispose();
+  await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
+  let dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
+  );
+  await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  await user.click(within(bar).getByRole("button", { name: /^move$/i }));
+  dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Staging"),
+  );
+  await user.click(within(dialog).getByRole("button", { name: /cancel/i }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  await user.click(within(bar).getByRole("button", { name: /archive to zip/i }));
+  dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("D:\\Archives"),
+  );
+  // The plan carries the configured collision policy: confirm and read the journal.
+  await user.click(within(dialog).getByRole("button", { name: /archive to zip/i }));
+  const preview = await screen.findByRole("dialog");
+  await user.click(within(preview).getByRole("button", { name: /archive to zip/i }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  const [record] = await backend.listOperations();
+  expect(record?.collisionPolicy).toBe("keepBoth");
+  backend.dispose();
+});
+
+it("leaves the destination empty when no default is configured", async () => {
+  const backend = mock();
+  const items = await selection(backend);
+  const user = userEvent.setup();
+  renderWithProviders(<SelectionOperations items={items} initiatedBy="test selection" />, backend);
+  const bar = await screen.findByRole("group", { name: "File operations" });
+  await user.click(within(bar).getByRole("button", { name: /^copy$/i }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).getByRole("textbox", { name: "Path" })).toHaveValue("");
+  expect(within(dialog).getByRole("button", { name: /^copy$/i })).toBeDisabled();
+  backend.dispose();
+});
+
+it("quarantine shows one row per share, tags suggestions, and runs one plan per share", async () => {
+  const backend = mock();
+  const settings = await backend.getAppSettings();
+  await backend.updateAppSettings({
+    ...settings,
+    smbQuarantine: {
+      shares: [{ share: "\\\\fs02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" }],
+    },
   });
+  const local = await selectionFrom(backend, "scan-completed-01", 1);
+  const share = await selectionFrom(backend, "scan-errors-01", 1);
+  const user = userEvent.setup();
+  renderWithProviders(
+    <SelectionOperations items={[...local, ...share]} initiatedBy="test selection" />,
+    backend,
+  );
+  const bar = await screen.findByRole("group", { name: "File operations" });
+  await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
 
-  it("quarantine shows one row per share, tags suggestions, and runs one plan per share", async () => {
-    const backend = mock();
-    const settings = await backend.getAppSettings();
-    await backend.updateAppSettings({
-      ...settings,
-      smbQuarantine: {
-        shares: [{ share: "\\\\fs02.corp.example\\home$", root: "\\\\fs02.corp.example\\home$\\q" }],
-      },
-    });
-    const local = await selectionFrom(backend, "scan-completed-01", 1);
-    const share = await selectionFrom(backend, "scan-errors-01", 1);
-    const user = userEvent.setup();
-    renderWithProviders(
-      <SelectionOperations items={[...local, ...share]} initiatedBy="test selection" />,
-      backend,
-    );
-    const bar = await screen.findByRole("group", { name: "File operations" });
-    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
-
-    const dialog = await screen.findByRole("dialog");
-    const localRow = await within(dialog).findByRole("textbox", { name: "Quarantine folder for Local drive" });
-    expect(localRow).toHaveValue("C:\\.omnispace-quarantine");
-    const shareRow = within(dialog).getByRole("textbox", {
-      name: "Quarantine folder for \\\\fs02.corp.example\\home$",
-    });
-    expect(shareRow).toHaveValue("\\\\fs02.corp.example\\home$\\q");
-    expect(within(dialog).getAllByText("suggested — not configured")).toHaveLength(1);
-    expect(within(dialog).getByText("This will run as 2 operations, one per share.")).toBeVisible();
-
-    await user.click(within(dialog).getByRole("button", { name: /^quarantine$/i }));
-
-    // First preview: the local drive. Confirm it.
-    let preview = await screen.findByRole("dialog");
-    expect(within(preview).getByText(/C:\\\.omnispace-quarantine/)).toBeInTheDocument();
-    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
-
-    // Second preview follows automatically: the share.
-    await waitFor(() => {
-      const next = screen.getByRole("dialog");
-      expect(within(next).getByText(/fs02\.corp\.example\\home\$\\q/)).toBeInTheDocument();
-    });
-    preview = screen.getByRole("dialog");
-    await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    const journal = await backend.listOperations();
-    expect(journal).toHaveLength(2);
-    expect(journal.map((r) => r.kind.kind)).toEqual(["quarantine", "quarantine"]);
-    backend.dispose();
+  const dialog = await screen.findByRole("dialog");
+  const localRow = await within(dialog).findByRole("textbox", {
+    name: "Quarantine folder for Local drive",
   });
-
-  it("a single-share quarantine does not mention multiple operations", async () => {
-    const backend = mock();
-    const items = await selectionFrom(backend, "scan-completed-01", 2);
-    const user = userEvent.setup();
-    renderWithProviders(
-      <SelectionOperations items={items} initiatedBy="test selection" />,
-      backend,
-    );
-    const bar = await screen.findByRole("group", { name: "File operations" });
-    await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
-    const dialog = await screen.findByRole("dialog");
-    await within(dialog).findByRole("textbox", { name: "Quarantine folder for Local drive" });
-    expect(within(dialog).queryByText(/one per share/)).toBeNull();
-    backend.dispose();
+  expect(localRow).toHaveValue("C:\\.omnispace-quarantine");
+  const shareRow = within(dialog).getByRole("textbox", {
+    name: "Quarantine folder for \\\\fs02.corp.example\\home$",
   });
+  expect(shareRow).toHaveValue("\\\\fs02.corp.example\\home$\\q");
+  expect(within(dialog).getAllByText("suggested — not configured")).toHaveLength(1);
+  expect(within(dialog).getByText("This will run as 2 operations, one per share.")).toBeVisible();
+
+  await user.click(within(dialog).getByRole("button", { name: /^quarantine$/i }));
+
+  // First preview: the local drive. Confirm it.
+  let preview = await screen.findByRole("dialog");
+  expect(within(preview).getByText(/C:\\\.omnispace-quarantine/)).toBeInTheDocument();
+  await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+
+  // Second preview follows automatically: the share.
+  await waitFor(() => {
+    const next = screen.getByRole("dialog");
+    expect(within(next).getByText(/fs02\.corp\.example\\home\$\\q/)).toBeInTheDocument();
+  });
+  preview = screen.getByRole("dialog");
+  await user.click(within(preview).getByRole("button", { name: /^quarantine$/i }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  const journal = await backend.listOperations();
+  expect(journal).toHaveLength(2);
+  expect(journal.map((r) => r.kind.kind)).toEqual(["quarantine", "quarantine"]);
+  backend.dispose();
+});
+
+it("a single-share quarantine does not mention multiple operations", async () => {
+  const backend = mock();
+  const items = await selectionFrom(backend, "scan-completed-01", 2);
+  const user = userEvent.setup();
+  renderWithProviders(<SelectionOperations items={items} initiatedBy="test selection" />, backend);
+  const bar = await screen.findByRole("group", { name: "File operations" });
+  await user.click(within(bar).getByRole("button", { name: /^quarantine$/i }));
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByRole("textbox", { name: "Quarantine folder for Local drive" });
+  expect(within(dialog).queryByText(/one per share/)).toBeNull();
+  backend.dispose();
+});
 ```
 
 Add this helper next to `selection` at the top of the test file:
@@ -2820,6 +2835,7 @@ git commit -m "feat(operations): prefill prompts from defaults, one quarantine p
 ### Task 11: UX_SPEC Settings section
 
 **Files:**
+
 - Modify: `UX_SPEC.md` (append after `## 17. Responsive test matrix`)
 
 Existing code references UX_SPEC §15 and §16 by number, so sections are not renumbered; the new section is appended as §18.
@@ -2907,36 +2923,36 @@ Settings → File operations: pick a folder with **Edit…**, save, reload the p
 
 ## Spec coverage
 
-| Spec requirement (sections 1–2, plus the picker command from 3) | Task |
-| --- | --- |
-| §1 `AppSettings` gains `operations` and `smb_quarantine` with `serde(default)`; no migration, `version` stays 1 | 1 |
-| §1 `OperationDefaults { collision_policy (default Skip), archive_folder, copy_move_destination }` | 1 |
-| §1 `SmbQuarantineSettings { shares }`, `ShareQuarantine { share (lowercase UNC), root }` | 1 |
-| §1 Validation: Overwrite → Skip | 1 |
-| §1 Validation: non-absolute `archive_folder` / `copy_move_destination` → `None` | 1 |
-| §1 Validation: share normalised lowercase; root not absolute or not on share via `share_of` → dropped; duplicates collapse, last wins; row never rejected | 1 |
-| §1 `update_app_settings` returns the row as stored | 1 (existing `update` returns `validated()` result) |
-| §1 Mirrored in `src/lib/tauri/dto/settings.ts` and the mock backend | 5 |
-| §1 UI: two cards after Performance, before AI provider, following `PerformanceCard` | 7, 8, 9 |
-| §1 File operations card: radio labels, Overwrite help text, archive folder + Edit…, copy/move destination + Edit… with "Leave empty to always ask", Save | 7 |
-| §1 SMB quarantine card: help text, inline table (Share, Quarantine folder + Edit…, Remove), "Add share", Save | 8 |
-| §1 After save, dropped rows disappear; single `role="status"` line "N entries were not saved: folder is not on the share" | 8 |
-| §2 Copy/Move prompt prefilled with `copyMoveDestination` or empty | 10 |
-| §2 Archive prompt prefilled with `archiveFolder` or empty | 10 |
-| §2 Quarantine prompt: per-share roots from `resolve_quarantine_roots` | 2, 10 |
-| §2 `resolve_quarantine_roots` groups by share or local drive; mapped root when configured, else `suggested_root()` with `suggested: true` | 2 |
-| §2 Prompt shows one row per share; suggested rows carry "suggested — not configured" | 10 |
-| §2 `OperationKind::Quarantine` keeps a single root; multi-share selection submits one plan per share, previewed and confirmed in turn | 10 |
-| §2 Prompt says "This will run as N operations, one per share." | 10 |
-| §2 Plan collision policy initialised from `operations.collisionPolicy` | 10 |
-| §3 `pick_destination(kind: "folder" \| "archive", start_in) -> Option<String>` using `DialogExt`, `None` on cancel, no new capability entries | 3 |
-| §3 Start directory chain: current value if existing dir → Settings default → OS default, pure `start_dir` unit-tested | 3 |
-| §3 Settings cards use the same picker command | 7, 8 |
-| Handler registration (`commands/mod.rs`) and `COMMANDS` in `invoke.ts` | 4, 5 |
-| Frontend `pickDestination` wrapper and mock (scripted via `MockBackendOptions.pickDestination`) | 5 |
-| §7 Rust tests: settings round-trip with/without new fields; `validated()` drop/coerce; resolver mapping vs suggestion vs local drive; `start_dir` chain | 1, 2, 3 |
-| §7 Frontend tests: both cards edit/save and show dropped entries; prompt prefill per operation and picker cancel | 7, 8, 10 |
-| §8 UX_SPEC gains a Settings section | 11 |
-| §7 Full `pnpm check` | 12 |
+| Spec requirement (sections 1–2, plus the picker command from 3)                                                                                           | Task                                               |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| §1 `AppSettings` gains `operations` and `smb_quarantine` with `serde(default)`; no migration, `version` stays 1                                           | 1                                                  |
+| §1 `OperationDefaults { collision_policy (default Skip), archive_folder, copy_move_destination }`                                                         | 1                                                  |
+| §1 `SmbQuarantineSettings { shares }`, `ShareQuarantine { share (lowercase UNC), root }`                                                                  | 1                                                  |
+| §1 Validation: Overwrite → Skip                                                                                                                           | 1                                                  |
+| §1 Validation: non-absolute `archive_folder` / `copy_move_destination` → `None`                                                                           | 1                                                  |
+| §1 Validation: share normalised lowercase; root not absolute or not on share via `share_of` → dropped; duplicates collapse, last wins; row never rejected | 1                                                  |
+| §1 `update_app_settings` returns the row as stored                                                                                                        | 1 (existing `update` returns `validated()` result) |
+| §1 Mirrored in `src/lib/tauri/dto/settings.ts` and the mock backend                                                                                       | 5                                                  |
+| §1 UI: two cards after Performance, before AI provider, following `PerformanceCard`                                                                       | 7, 8, 9                                            |
+| §1 File operations card: radio labels, Overwrite help text, archive folder + Edit…, copy/move destination + Edit… with "Leave empty to always ask", Save  | 7                                                  |
+| §1 SMB quarantine card: help text, inline table (Share, Quarantine folder + Edit…, Remove), "Add share", Save                                             | 8                                                  |
+| §1 After save, dropped rows disappear; single `role="status"` line "N entries were not saved: folder is not on the share"                                 | 8                                                  |
+| §2 Copy/Move prompt prefilled with `copyMoveDestination` or empty                                                                                         | 10                                                 |
+| §2 Archive prompt prefilled with `archiveFolder` or empty                                                                                                 | 10                                                 |
+| §2 Quarantine prompt: per-share roots from `resolve_quarantine_roots`                                                                                     | 2, 10                                              |
+| §2 `resolve_quarantine_roots` groups by share or local drive; mapped root when configured, else `suggested_root()` with `suggested: true`                 | 2                                                  |
+| §2 Prompt shows one row per share; suggested rows carry "suggested — not configured"                                                                      | 10                                                 |
+| §2 `OperationKind::Quarantine` keeps a single root; multi-share selection submits one plan per share, previewed and confirmed in turn                     | 10                                                 |
+| §2 Prompt says "This will run as N operations, one per share."                                                                                            | 10                                                 |
+| §2 Plan collision policy initialised from `operations.collisionPolicy`                                                                                    | 10                                                 |
+| §3 `pick_destination(kind: "folder" \| "archive", start_in) -> Option<String>` using `DialogExt`, `None` on cancel, no new capability entries             | 3                                                  |
+| §3 Start directory chain: current value if existing dir → Settings default → OS default, pure `start_dir` unit-tested                                     | 3                                                  |
+| §3 Settings cards use the same picker command                                                                                                             | 7, 8                                               |
+| Handler registration (`commands/mod.rs`) and `COMMANDS` in `invoke.ts`                                                                                    | 4, 5                                               |
+| Frontend `pickDestination` wrapper and mock (scripted via `MockBackendOptions.pickDestination`)                                                           | 5                                                  |
+| §7 Rust tests: settings round-trip with/without new fields; `validated()` drop/coerce; resolver mapping vs suggestion vs local drive; `start_dir` chain   | 1, 2, 3                                            |
+| §7 Frontend tests: both cards edit/save and show dropped entries; prompt prefill per operation and picker cancel                                          | 7, 8, 10                                           |
+| §8 UX_SPEC gains a Settings section                                                                                                                       | 11                                                 |
+| §7 Full `pnpm check`                                                                                                                                      | 12                                                 |
 
 Not in this PR (by design): **Edit…** inside the operations prompt and `<selection>.zip` file name for the archive picker (PR 2); duplicate selection, bottom action bar, `EVERY_COPY_SELECTED`, AT-08 (PR 3).

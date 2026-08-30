@@ -14,14 +14,14 @@
 
 Stated here so a worker can check them in Task 1 rather than discover them mid-task.
 
-| Item                       | Assumed shape (from PR 1)                                                                                                                                                                                                     |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rust command               | `#[tauri::command] pub async fn pick_destination(app: AppHandle<R>, kind: PickKind /* "folder" \| "archive" */, start_in: Option<String>) -> AppResult<Option<String>>` in `src-tauri/src/commands/operations.rs`, registered in `src-tauri/src/lib.rs` |
-| Rust start directory       | pure `fn start_dir(...)` in the same module: current value if it is an existing directory → relevant Settings default → OS default. Existence checks live there, **not** in the frontend.                                       |
-| Archive default file name  | For `kind == "archive"`, `start_in` may name a **file** (`…\selection.zip`); the command opens the dialog in its parent directory and passes the file name to `set_file_name(...)`. Task 1 verifies this and adds it if PR 1 did not. |
-| TS wrapper                 | `export function pickDestination(kind: "folder" \| "archive", startIn?: string): Promise<string \| null>` in `src/lib/tauri/commands/operations.ts`; `COMMANDS.pickDestination = "pick_destination"` in `src/lib/tauri/invoke.ts`      |
-| Backend contract           | `pickDestination(kind: "folder" \| "archive", startIn?: string): Promise<string \| null>` on `OmniSpaceBackend` (`src/lib/backend/types.ts`), wired in `src/lib/backend/tauri.ts` and `src/lib/backend/mock/index.ts` (mock body in `src/lib/backend/mock/operations.ts`) |
-| Prompt prefill             | `SelectionOperations.openPrompt` prefills copy/move from `operations.copyMoveDestination`, archive from `operations.archiveFolder`, quarantine from `resolve_quarantine_roots`. The prompt state is still `{ kind: OperationKindId; value: string }` (plus whatever PR 1 added). |
+| Item                      | Assumed shape (from PR 1)                                                                                                                                                                                                                                                        |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust command              | `#[tauri::command] pub async fn pick_destination(app: AppHandle<R>, kind: PickKind /* "folder" \| "archive" */, start_in: Option<String>) -> AppResult<Option<String>>` in `src-tauri/src/commands/operations.rs`, registered in `src-tauri/src/lib.rs`                          |
+| Rust start directory      | pure `fn start_dir(...)` in the same module: current value if it is an existing directory → relevant Settings default → OS default. Existence checks live there, **not** in the frontend.                                                                                        |
+| Archive default file name | For `kind == "archive"`, `start_in` may name a **file** (`…\selection.zip`); the command opens the dialog in its parent directory and passes the file name to `set_file_name(...)`. Task 1 verifies this and adds it if PR 1 did not.                                            |
+| TS wrapper                | `export function pickDestination(kind: "folder" \| "archive", startIn?: string): Promise<string \| null>` in `src/lib/tauri/commands/operations.ts`; `COMMANDS.pickDestination = "pick_destination"` in `src/lib/tauri/invoke.ts`                                                |
+| Backend contract          | `pickDestination(kind: "folder" \| "archive", startIn?: string): Promise<string \| null>` on `OmniSpaceBackend` (`src/lib/backend/types.ts`), wired in `src/lib/backend/tauri.ts` and `src/lib/backend/mock/index.ts` (mock body in `src/lib/backend/mock/operations.ts`)        |
+| Prompt prefill            | `SelectionOperations.openPrompt` prefills copy/move from `operations.copyMoveDestination`, archive from `operations.archiveFolder`, quarantine from `resolve_quarantine_roots`. The prompt state is still `{ kind: OperationKindId; value: string }` (plus whatever PR 1 added). |
 
 `null` from `pickDestination` means the user cancelled. A rejected promise carries an `AppErrorException` (plugin failure).
 
@@ -29,18 +29,18 @@ Stated here so a worker can check them in Task 1 rather than discover them mid-t
 
 ## File structure
 
-| Path                                                                          | Action | Responsibility                                                                                                                         |
-| ----------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/features/operations/destination.ts`                                      | Create | Pure helpers: which picker a prompt kind gets, the `<selection>.zip` name, and the `startIn` to send. No React, no backend.             |
-| `src/features/operations/__tests__/destination.test.ts`                       | Create | Unit tests for the helpers above.                                                                                                      |
-| `src/features/operations/hooks.ts`                                            | Modify | Add `usePickDestination` (a `useMutation` over `backend.pickDestination`).                                                             |
-| `src/features/operations/components/DestinationPickerButton.tsx`              | Create | The **Edit…** button: accessible name per picker kind, disabled while a dialog is open, routes pick / cancel / error to callbacks.      |
-| `src/features/operations/__tests__/destination-picker-button.test.tsx`        | Create | RTL tests for the button in isolation (name, pending state, callbacks).                                                                |
-| `src/features/operations/components/SelectionOperations.tsx`                  | Modify | Mount the button beside the prompt's `Input`; keep `prefilled` in prompt state; show picker errors inside the prompt.                  |
-| `src/features/operations/__tests__/operations.test.tsx`                       | Modify | End-to-end prompt tests: pick replaces the field, cancel leaves it, error is shown and typed paths still submit, archive default name.  |
-| `docs/adr/ADR-010-manual-file-operations.md`                                  | Modify | Dated revision section: the picker is no longer deferred; how it is reached.                                                           |
-| `UX_SPEC.md` (§12)                                                            | Modify | "Destination prompt" subsection: text field + Edit…, picker kinds, start directory, cancel/error behaviour.                             |
-| `src-tauri/src/commands/operations.rs`                                        | Verify (modify only if Task 1 finds the archive file name is not honoured) | Archive save dialog uses the file-name component of `start_in`. |
+| Path                                                                   | Action                                                                     | Responsibility                                                                                                                         |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/features/operations/destination.ts`                               | Create                                                                     | Pure helpers: which picker a prompt kind gets, the `<selection>.zip` name, and the `startIn` to send. No React, no backend.            |
+| `src/features/operations/__tests__/destination.test.ts`                | Create                                                                     | Unit tests for the helpers above.                                                                                                      |
+| `src/features/operations/hooks.ts`                                     | Modify                                                                     | Add `usePickDestination` (a `useMutation` over `backend.pickDestination`).                                                             |
+| `src/features/operations/components/DestinationPickerButton.tsx`       | Create                                                                     | The **Edit…** button: accessible name per picker kind, disabled while a dialog is open, routes pick / cancel / error to callbacks.     |
+| `src/features/operations/__tests__/destination-picker-button.test.tsx` | Create                                                                     | RTL tests for the button in isolation (name, pending state, callbacks).                                                                |
+| `src/features/operations/components/SelectionOperations.tsx`           | Modify                                                                     | Mount the button beside the prompt's `Input`; keep `prefilled` in prompt state; show picker errors inside the prompt.                  |
+| `src/features/operations/__tests__/operations.test.tsx`                | Modify                                                                     | End-to-end prompt tests: pick replaces the field, cancel leaves it, error is shown and typed paths still submit, archive default name. |
+| `docs/adr/ADR-010-manual-file-operations.md`                           | Modify                                                                     | Dated revision section: the picker is no longer deferred; how it is reached.                                                           |
+| `UX_SPEC.md` (§12)                                                     | Modify                                                                     | "Destination prompt" subsection: text field + Edit…, picker kinds, start directory, cancel/error behaviour.                            |
+| `src-tauri/src/commands/operations.rs`                                 | Verify (modify only if Task 1 finds the archive file name is not honoured) | Archive save dialog uses the file-name component of `start_in`.                                                                        |
 
 ---
 
@@ -813,7 +813,9 @@ describe("destination picker in the prompt", () => {
     await user.type(within(prompt).getByLabelText("Path"), "D:\\typed");
     await user.click(within(prompt).getByRole("button", { name: "Choose destination folder" }));
 
-    await waitFor(() => expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\typed"));
+    await waitFor(() =>
+      expect(backend.pickDestination).toHaveBeenCalledWith("folder", "D:\\typed"),
+    );
     backend.dispose();
   });
 
@@ -821,7 +823,9 @@ describe("destination picker in the prompt", () => {
     const backend = mock();
     backend.pickDestination = vi.fn(async () => null);
     const user = userEvent.setup();
-    const prompt = await openPrompt(backend, user, /quarantine/i, { contextPath: "D:\\data\\a.bin" });
+    const prompt = await openPrompt(backend, user, /quarantine/i, {
+      contextPath: "D:\\data\\a.bin",
+    });
 
     const field = within(prompt).getByLabelText("Path");
     const prefilled = (field as HTMLInputElement).value;
@@ -925,7 +929,9 @@ describe("destination picker in the prompt", () => {
     await user.clear(within(prompt).getByLabelText("Path"));
     await user.click(within(prompt).getByRole("button", { name: "Choose archive file" }));
 
-    await waitFor(() => expect(backend.pickDestination).toHaveBeenCalledWith("archive", "selection.zip"));
+    await waitFor(() =>
+      expect(backend.pickDestination).toHaveBeenCalledWith("archive", "selection.zip"),
+    );
     backend.dispose();
   });
 
@@ -972,19 +978,19 @@ import { DestinationPickerButton } from "./DestinationPickerButton";
 (b) Extend the prompt state. Replace
 
 ```tsx
-  const [prompt, setPrompt] = useState<{ kind: OperationKindId; value: string } | null>(null);
+const [prompt, setPrompt] = useState<{ kind: OperationKindId; value: string } | null>(null);
 ```
 
 with
 
 ```tsx
-  const [prompt, setPrompt] = useState<{
-    kind: OperationKindId;
-    value: string;
-    /** What the field opened with, so the picker can start there after the user clears it. */
-    prefilled: string;
-  } | null>(null);
-  const [pickError, setPickError] = useState<string | null>(null);
+const [prompt, setPrompt] = useState<{
+  kind: OperationKindId;
+  value: string;
+  /** What the field opened with, so the picker can start there after the user clears it. */
+  prefilled: string;
+} | null>(null);
+const [pickError, setPickError] = useState<string | null>(null);
 ```
 
 If PR 1 already widened this state (for example with per-share rows), keep PR 1's fields and add `prefilled: string` and the `pickError` state alongside them.
@@ -992,12 +998,11 @@ If PR 1 already widened this state (for example with per-share rows), keep PR 1'
 (c) Record the prefill in `openPrompt`. Bind whatever expression PR 1 uses for the initial value to `prefilled` and store it twice. Against the pre-PR-1 shape this reads:
 
 ```tsx
-  const openPrompt = (kind: OperationKindId) => {
-    const prefilled =
-      kind === "quarantine" ? (capabilities.data?.suggestedQuarantineRoot ?? "") : "";
-    setPickError(null);
-    setPrompt({ kind, value: prefilled, prefilled });
-  };
+const openPrompt = (kind: OperationKindId) => {
+  const prefilled = kind === "quarantine" ? (capabilities.data?.suggestedQuarantineRoot ?? "") : "";
+  setPickError(null);
+  setPrompt({ kind, value: prefilled, prefilled });
+};
 ```
 
 With PR 1 merged, `prefilled` is PR 1's computed default for copy/move (`operations.copyMoveDestination ?? ""`), archive (`operations.archiveFolder ?? ""`) and quarantine (the resolved root); the rest of the function stays as PR 1 wrote it.
@@ -1020,68 +1025,64 @@ and in the footer's `Cancel` button `onClick={() => setPrompt(null)}` becomes `o
 (e) Render the button beside the field. Replace the block
 
 ```tsx
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="operation-destination">
-              {prompt?.kind === "rename" ? "New name" : "Path"}
-            </Label>
-            <Input
-              id="operation-destination"
-              value={prompt?.value ?? ""}
-              autoComplete="off"
-              onChange={(e) => setPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") submitPrompt();
-              }}
-            />
-          </div>
+<div className="flex flex-col gap-1.5">
+  <Label htmlFor="operation-destination">{prompt?.kind === "rename" ? "New name" : "Path"}</Label>
+  <Input
+    id="operation-destination"
+    value={prompt?.value ?? ""}
+    autoComplete="off"
+    onChange={(e) => setPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
+    onKeyDown={(e) => {
+      if (e.key === "Enter") submitPrompt();
+    }}
+  />
+</div>
 ```
 
 with
 
 ```tsx
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="operation-destination">
-              {prompt?.kind === "rename" ? "New name" : "Path"}
-            </Label>
-            <div className="flex items-center gap-2">
-              <Input
-                id="operation-destination"
-                value={prompt?.value ?? ""}
-                autoComplete="off"
-                onChange={(e) => setPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") submitPrompt();
-                }}
-              />
-              {prompt && picker && (
-                <DestinationPickerButton
-                  kind={picker}
-                  startIn={pickerStartIn(
-                    picker,
-                    prompt.value,
-                    prompt.prefilled,
-                    archiveFileName(contextPath, items.length),
-                  )}
-                  onPicked={(path) => {
-                    setPickError(null);
-                    setPrompt((p) => (p ? { ...p, value: path } : p));
-                  }}
-                  onError={(e) => setPickError(e.message)}
-                />
-              )}
-            </div>
-            {pickError && (
-              <p role="alert" className="text-destructive text-xs">
-                {pickError}
-              </p>
-            )}
-          </div>
+<div className="flex flex-col gap-1.5">
+  <Label htmlFor="operation-destination">{prompt?.kind === "rename" ? "New name" : "Path"}</Label>
+  <div className="flex items-center gap-2">
+    <Input
+      id="operation-destination"
+      value={prompt?.value ?? ""}
+      autoComplete="off"
+      onChange={(e) => setPrompt((p) => (p ? { ...p, value: e.target.value } : p))}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") submitPrompt();
+      }}
+    />
+    {prompt && picker && (
+      <DestinationPickerButton
+        kind={picker}
+        startIn={pickerStartIn(
+          picker,
+          prompt.value,
+          prompt.prefilled,
+          archiveFileName(contextPath, items.length),
+        )}
+        onPicked={(path) => {
+          setPickError(null);
+          setPrompt((p) => (p ? { ...p, value: path } : p));
+        }}
+        onError={(e) => setPickError(e.message)}
+      />
+    )}
+  </div>
+  {pickError && (
+    <p role="alert" className="text-destructive text-xs">
+      {pickError}
+    </p>
+  )}
+</div>
 ```
 
 and add, next to the existing `const promptCopy = prompt ? NEEDS_DESTINATION[prompt.kind] : undefined;` line:
 
 ```tsx
-  const picker = prompt ? pickerKindFor(prompt.kind) : null;
+const picker = prompt ? pickerKindFor(prompt.kind) : null;
 ```
 
 `submitPrompt` is unchanged: it still trims, still refuses empty, and still hands the value to `start(...)`, so `operations::plan` remains the gate for typed and picked paths alike.
@@ -1134,7 +1135,6 @@ Expected: one hit in the ADR; two hits in UX_SPEC (the sentence, then the §13 h
 Append to the end of `docs/adr/ADR-010-manual-file-operations.md` (after the final Consequences bullet, following the dated-revision convention of `docs/adr/ADR-003-*.md`):
 
 ```markdown
-
 ## Revision — native destination picker (2026-08-30)
 
 The last consequence above records that destinations are typed as text
@@ -1167,7 +1167,6 @@ never checks the filesystem to decide where a dialog opens.
 Insert into `UX_SPEC.md` immediately after the line `Never style Quarantine/Recycle and Permanent Delete identically.` (keep one blank line on each side):
 
 ```markdown
-
 ### Destination prompt
 
 Copy, Move, Archive and SMB Quarantine open a prompt before the preview; the
@@ -1232,21 +1231,21 @@ Expected: no uncommitted changes; the log shows the commits from Tasks 1 (if any
 
 ## Spec coverage (spec §3, plus §6 and §7 as they apply to #7)
 
-| Requirement (spec §3 / §6 / §7)                                                                                    | Task     |
-| ------------------------------------------------------------------------------------------------------------------ | -------- |
-| `pick_destination(kind: "folder" \| "archive", start_in)` exists on the initialised dialog plugin; `None` on cancel | PR 1; verified in Task 1 |
-| `start_dir` chain (field value → Settings default → OS default), unit-tested, no new capability entries            | PR 1; verified in Task 1 |
-| Archive save dialog defaults to `<selection>.zip`                                                                  | Task 1 (Rust honours file name), Task 2 (`archiveFileName`, `pickerStartIn`), Task 5 (wired) |
-| Prompt keeps its text field and gains **Edit…** beside it                                                          | Task 4, Task 5 |
-| Folder picker for copy / move / quarantine rows; save dialog for archive; none for rename                          | Task 2 (`pickerKindFor`), Task 5 |
-| A pick replaces the field value                                                                                    | Task 4, Task 5 |
-| Cancel leaves the field untouched                                                                                  | Task 4, Task 5 |
-| Picker start directory = current field value if non-empty, else the prefilled default                              | Task 2 (`pickerStartIn`), Task 5 (`prefilled` in prompt state) |
-| Keyboard-accessible button with an accessible name naming the field                                                | Task 4 |
-| Picker failure surfaces as an `AppError` message and the field remains usable (§6)                                 | Task 4 (`onError`), Task 5 (inline `role="alert"`) |
-| `operations::plan` validation unchanged; typed paths still validated; empty path still refused                     | Task 5 (`submitPrompt` untouched; empty-path test) |
-| Settings cards use the same command                                                                                | PR 1 (out of scope here; same `backend.pickDestination`) |
-| Frontend tests: prompt picker pick / cancel / error (§7)                                                            | Task 3, Task 4, Task 5 |
-| ADR-010: picker no longer deferred (§8)                                                                             | Task 6 |
-| UX_SPEC §12: prompt + picker (§8)                                                                                   | Task 6 |
-| Full `pnpm check` green (§7)                                                                                        | Task 7 |
+| Requirement (spec §3 / §6 / §7)                                                                                     | Task                                                                                         |
+| ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `pick_destination(kind: "folder" \| "archive", start_in)` exists on the initialised dialog plugin; `None` on cancel | PR 1; verified in Task 1                                                                     |
+| `start_dir` chain (field value → Settings default → OS default), unit-tested, no new capability entries             | PR 1; verified in Task 1                                                                     |
+| Archive save dialog defaults to `<selection>.zip`                                                                   | Task 1 (Rust honours file name), Task 2 (`archiveFileName`, `pickerStartIn`), Task 5 (wired) |
+| Prompt keeps its text field and gains **Edit…** beside it                                                           | Task 4, Task 5                                                                               |
+| Folder picker for copy / move / quarantine rows; save dialog for archive; none for rename                           | Task 2 (`pickerKindFor`), Task 5                                                             |
+| A pick replaces the field value                                                                                     | Task 4, Task 5                                                                               |
+| Cancel leaves the field untouched                                                                                   | Task 4, Task 5                                                                               |
+| Picker start directory = current field value if non-empty, else the prefilled default                               | Task 2 (`pickerStartIn`), Task 5 (`prefilled` in prompt state)                               |
+| Keyboard-accessible button with an accessible name naming the field                                                 | Task 4                                                                                       |
+| Picker failure surfaces as an `AppError` message and the field remains usable (§6)                                  | Task 4 (`onError`), Task 5 (inline `role="alert"`)                                           |
+| `operations::plan` validation unchanged; typed paths still validated; empty path still refused                      | Task 5 (`submitPrompt` untouched; empty-path test)                                           |
+| Settings cards use the same command                                                                                 | PR 1 (out of scope here; same `backend.pickDestination`)                                     |
+| Frontend tests: prompt picker pick / cancel / error (§7)                                                            | Task 3, Task 4, Task 5                                                                       |
+| ADR-010: picker no longer deferred (§8)                                                                             | Task 6                                                                                       |
+| UX_SPEC §12: prompt + picker (§8)                                                                                   | Task 6                                                                                       |
+| Full `pnpm check` green (§7)                                                                                        | Task 7                                                                                       |

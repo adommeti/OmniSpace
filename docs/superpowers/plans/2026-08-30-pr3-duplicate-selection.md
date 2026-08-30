@@ -14,30 +14,30 @@
 
 ## File structure
 
-| File | Action | Responsibility |
-| --- | --- | --- |
-| `src-tauri/src/operations/plan.rs` | Modify | `PlanGroup` type, `groups` field on `OperationPlan`, pure `fully_selected_groups()` + unit test |
-| `src-tauri/src/operations/mod.rs` | Modify | Re-export `PlanGroup` |
-| `src-tauri/src/operations/service.rs` | Modify | `describe()` appends the every-copy warning |
-| `src-tauri/tests/file_operations.rs` | Modify | Struct literals gain `groups`; one preview test for the warning |
-| `src/lib/tauri/dto/operations.ts` | Modify | `OperationPlanGroup`, optional `groups` on `OperationPlan`, `EVERY_COPY_SELECTED_WARNING` helper |
-| `src/lib/tauri/index.ts` | Modify | Export the new type and helper |
-| `src/lib/backend/mock/operations.ts` | Modify | Mock preview emits the same warning |
-| `src/lib/backend/mock/__tests__/operations-groups.test.ts` | Create | Mock parity test |
-| `src/features/duplicates/selection.ts` | Create | Pure selection functions + `useDuplicateSelection` hook |
-| `src/features/duplicates/__tests__/selection.test.ts` | Create | Unit tests for the pure functions and the hook |
-| `src/features/duplicates/components/GroupMembers.tsx` | Modify | Checkbox column, `aria-label="Select <name>"` |
-| `src/features/duplicates/components/GroupsView.tsx` | Modify | Thread selection props; "k of n selected" badge; inline all-copies note |
-| `src/features/duplicates/DuplicatesPage.tsx` | Modify | Own the selection; render the bottom bar; imported-scan gate |
-| `src/features/duplicates/components/RunSetup.tsx` | Modify | Mark imported scans in the scope picker |
-| `src/features/duplicates/__tests__/duplicates.test.tsx` | Modify | Flip the "no checkboxes" assertion; selection-across-pages, bar totals, imported-scan run tests |
+| File                                                         | Action | Responsibility                                                                                                          |
+| ------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `src-tauri/src/operations/plan.rs`                           | Modify | `PlanGroup` type, `groups` field on `OperationPlan`, pure `fully_selected_groups()` + unit test                         |
+| `src-tauri/src/operations/mod.rs`                            | Modify | Re-export `PlanGroup`                                                                                                   |
+| `src-tauri/src/operations/service.rs`                        | Modify | `describe()` appends the every-copy warning                                                                             |
+| `src-tauri/tests/file_operations.rs`                         | Modify | Struct literals gain `groups`; one preview test for the warning                                                         |
+| `src/lib/tauri/dto/operations.ts`                            | Modify | `OperationPlanGroup`, optional `groups` on `OperationPlan`, `EVERY_COPY_SELECTED_WARNING` helper                        |
+| `src/lib/tauri/index.ts`                                     | Modify | Export the new type and helper                                                                                          |
+| `src/lib/backend/mock/operations.ts`                         | Modify | Mock preview emits the same warning                                                                                     |
+| `src/lib/backend/mock/__tests__/operations-groups.test.ts`   | Create | Mock parity test                                                                                                        |
+| `src/features/duplicates/selection.ts`                       | Create | Pure selection functions + `useDuplicateSelection` hook                                                                 |
+| `src/features/duplicates/__tests__/selection.test.ts`        | Create | Unit tests for the pure functions and the hook                                                                          |
+| `src/features/duplicates/components/GroupMembers.tsx`        | Modify | Checkbox column, `aria-label="Select <name>"`                                                                           |
+| `src/features/duplicates/components/GroupsView.tsx`          | Modify | Thread selection props; "k of n selected" badge; inline all-copies note                                                 |
+| `src/features/duplicates/DuplicatesPage.tsx`                 | Modify | Own the selection; render the bottom bar; imported-scan gate                                                            |
+| `src/features/duplicates/components/RunSetup.tsx`            | Modify | Mark imported scans in the scope picker                                                                                 |
+| `src/features/duplicates/__tests__/duplicates.test.tsx`      | Modify | Flip the "no checkboxes" assertion; selection-across-pages, bar totals, imported-scan run tests                         |
 | `src/features/operations/components/SelectionOperations.tsx` | Modify | Bottom action bar: region, summary, Clear, announcement, `groups` passthrough, exported `IMPORTED_SCAN_DISABLED_REASON` |
-| `src/features/operations/index.ts` | Modify | Export `IMPORTED_SCAN_DISABLED_REASON` |
-| `src/features/operations/__tests__/selection-bar.test.tsx` | Create | Bar region, summary text, Clear, announcement |
-| `src/features/explorer/components/FilesView.tsx` | Modify | Drop the local status wrapper; pass `selectedBytes`/`onClear`; use the shared reason constant |
-| `PRD.md` | Modify | AT-08 amendment |
-| `UX_SPEC.md` | Modify | §10 selection bullets; §12 bottom action bar |
-| `docs/ACCESSIBILITY.md` | Modify | Selection action bar and duplicate member checkboxes |
+| `src/features/operations/index.ts`                           | Modify | Export `IMPORTED_SCAN_DISABLED_REASON`                                                                                  |
+| `src/features/operations/__tests__/selection-bar.test.tsx`   | Create | Bar region, summary text, Clear, announcement                                                                           |
+| `src/features/explorer/components/FilesView.tsx`             | Modify | Drop the local status wrapper; pass `selectedBytes`/`onClear`; use the shared reason constant                           |
+| `PRD.md`                                                     | Modify | AT-08 amendment                                                                                                         |
+| `UX_SPEC.md`                                                 | Modify | §10 selection bullets; §12 bottom action bar                                                                            |
+| `docs/ACCESSIBILITY.md`                                      | Modify | Selection action bar and duplicate member checkboxes                                                                    |
 
 Commands (from `CONTRIBUTING.md` / `package.json`):
 
@@ -50,6 +50,7 @@ Commands (from `CONTRIBUTING.md` / `package.json`):
 ### Task 1: Rust — `groups` on the plan and the every-copy warning
 
 **Files:**
+
 - Modify: `src-tauri/src/operations/plan.rs` (struct at line 39; tests module at line 432)
 - Modify: `src-tauri/src/operations/mod.rs` (re-export block at line 41)
 - Modify: `src-tauri/src/operations/service.rs` (`describe`, warnings block at lines 255–309)
@@ -110,6 +111,7 @@ Append inside the existing `mod tests` in `src-tauri/src/operations/plan.rs` (af
 ```
 cargo test --manifest-path src-tauri/Cargo.toml -p omnispace counts_groups_whose_every_member
 ```
+
 Expected: compile error — `PlanGroup` and `fully_selected_groups` do not exist, `plan.groups` has no such field.
 
 - [ ] **Step 3: Add the type, the field and the counter**
@@ -195,6 +197,7 @@ In `src-tauri/tests/file_operations.rs`, add `groups: Vec::new(),` to each of th
 ```
 cargo test --manifest-path src-tauri/Cargo.toml -p omnispace counts_groups_whose_every_member
 ```
+
 Expected: `test operations::plan::tests::counts_groups_whose_every_member_is_in_the_plan ... ok`.
 
 - [ ] **Step 5: Write the failing integration test for the preview warning**
@@ -249,6 +252,7 @@ fn preview_warns_when_every_copy_in_a_group_is_selected() {
 ```
 cargo test --manifest-path src-tauri/Cargo.toml -p omnispace preview_warns_when_every_copy
 ```
+
 Expected: the first assertion fails — `warnings were ["Permanently deleted items cannot be restored ..."]`.
 
 - [ ] **Step 7: Emit the warning from `describe`**
@@ -296,6 +300,7 @@ cargo test --manifest-path src-tauri/Cargo.toml -p omnispace preview_warns_when_
 cargo test --manifest-path src-tauri/Cargo.toml -p omnispace --test file_operations
 cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 ```
+
 Expected: both pass; clippy clean (no `unwrap`/`expect` was added outside tests).
 
 - [ ] **Step 9: Commit**
@@ -310,6 +315,7 @@ git commit -m "feat(operations): warn when a selection covers every copy in a gr
 ### Task 2: TS DTO and mock parity
 
 **Files:**
+
 - Modify: `src/lib/tauri/dto/operations.ts` (`OperationItemRef`/`OperationPlan` at lines 60–71)
 - Modify: `src/lib/tauri/index.ts` (operations export blocks at lines 100–125)
 - Modify: `src/lib/backend/mock/operations.ts` (`describe`, lines 391–425)
@@ -404,6 +410,7 @@ describe("mock preview", () => {
 ```
 pnpm vitest run src/lib/backend/mock/__tests__/operations-groups.test.ts
 ```
+
 Expected: typecheck/runtime failure — `fullySelectedGroups`, `everyCopySelectedWarning` are not exported from `@/lib/tauri`, and `groups` is not a known property of `OperationPlan`.
 
 - [ ] **Step 3: Add the DTO, the helpers and the mock warning**
@@ -466,8 +473,8 @@ In `src/lib/tauri/index.ts`, add `OperationPlanGroup,` to the `export type { ...
 In `src/lib/backend/mock/operations.ts`, extend the `@/lib/tauri` value import at line 19 to `import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";` and, in `describe`, after the `permanentDelete` warning push, add:
 
 ```ts
-    const everyCopy = fullySelectedGroups(plan);
-    if (everyCopy > 0) warnings.push(everyCopySelectedWarning(everyCopy));
+const everyCopy = fullySelectedGroups(plan);
+if (everyCopy > 0) warnings.push(everyCopySelectedWarning(everyCopy));
 ```
 
 - [ ] **Step 4: Run the test and the typecheck**
@@ -476,6 +483,7 @@ In `src/lib/backend/mock/operations.ts`, extend the `@/lib/tauri` value import a
 pnpm vitest run src/lib/backend/mock/__tests__/operations-groups.test.ts
 pnpm typecheck
 ```
+
 Expected: 3 tests pass; typecheck clean.
 
 - [ ] **Step 5: Commit**
@@ -490,6 +498,7 @@ git commit -m "feat(mock): mirror the every-copy preview warning and plan groups
 ### Task 3: Selection store module
 
 **Files:**
+
 - Create: `src/features/duplicates/selection.ts`
 - Test: `src/features/duplicates/__tests__/selection.test.ts`
 
@@ -618,6 +627,7 @@ describe("useDuplicateSelection", () => {
 ```
 pnpm vitest run src/features/duplicates/__tests__/selection.test.ts
 ```
+
 Expected: fails to resolve `../selection`.
 
 - [ ] **Step 3: Implement the module**
@@ -794,6 +804,7 @@ export function useDuplicateSelection(runId: string | null) {
 pnpm vitest run src/features/duplicates/__tests__/selection.test.ts
 pnpm typecheck
 ```
+
 Expected: 5 tests pass; typecheck clean.
 
 - [ ] **Step 5: Commit**
@@ -808,6 +819,7 @@ git commit -m "feat(duplicates): run-scoped member selection store"
 ### Task 4: Checkboxes in `GroupMembers`, badge and note in `GroupsView`, test flip
 
 **Files:**
+
 - Modify: `src/features/duplicates/components/GroupMembers.tsx`
 - Modify: `src/features/duplicates/components/GroupsView.tsx`
 - Modify: `src/features/duplicates/__tests__/duplicates.test.tsx` (test at lines 127–145)
@@ -819,62 +831,62 @@ This task compiles only together with Task 6's `DuplicatesPage` change (new requ
 In `src/features/duplicates/__tests__/duplicates.test.tsx`, replace the test `"never offers to delete a duplicate or preselects a copy"` with:
 
 ```ts
-  it("preselects nothing, offers no select-all and never nominates a copy", async () => {
-    const { backend } = recording(mock());
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
+it("preselects nothing, offers no select-all and never nominates a copy", async () => {
+  const { backend } = recording(mock());
+  const user = userEvent.setup();
+  renderApp(backend, "#/duplicates");
 
-    const setup = await screen.findByRole("region", { name: "New analysis" });
-    await startWithNoMinimum(user, setup);
-    await finishRun(backend);
+  const setup = await screen.findByRole("region", { name: "New analysis" });
+  await startWithNoMinimum(user, setup);
+  await finishRun(backend);
 
-    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
-    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
-    const table = within(groups).getByRole("table");
+  const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+  await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+  const table = within(groups).getByRole("table");
 
-    // Members are selectable one at a time, and none is selected on load.
-    const boxes = within(table).getAllByRole("checkbox");
-    expect(boxes.length).toBeGreaterThan(1);
-    for (const box of boxes) expect(box).toHaveAttribute("aria-checked", "false");
-    expect(within(groups).queryByRole("checkbox", { name: /select all/i })).toBeNull();
-    expect(within(table).queryAllByRole("radio")).toHaveLength(0);
+  // Members are selectable one at a time, and none is selected on load.
+  const boxes = within(table).getAllByRole("checkbox");
+  expect(boxes.length).toBeGreaterThan(1);
+  for (const box of boxes) expect(box).toHaveAttribute("aria-checked", "false");
+  expect(within(groups).queryByRole("checkbox", { name: /select all/i })).toBeNull();
+  expect(within(table).queryAllByRole("radio")).toHaveLength(0);
 
-    // No control selects more than one row.
-    await user.click(boxes[0]!);
-    expect(within(table).getAllByRole("checkbox", { checked: true })).toHaveLength(1);
-    expect(screen.queryByRole("region", { name: "Selection actions" })).not.toBeNull();
+  // No control selects more than one row.
+  await user.click(boxes[0]!);
+  expect(within(table).getAllByRole("checkbox", { checked: true })).toHaveLength(1);
+  expect(screen.queryByRole("region", { name: "Selection actions" })).not.toBeNull();
 
-    // And nothing in the results says which copy to remove.
-    expect(within(groups).queryByText(/safe to delete/i)).toBeNull();
-    expect(within(groups).queryByRole("button", { name: /delete duplicates?/i })).toBeNull();
-    expect(within(groups).queryByRole("button", { name: /clean ?up/i })).toBeNull();
-  });
+  // And nothing in the results says which copy to remove.
+  expect(within(groups).queryByText(/safe to delete/i)).toBeNull();
+  expect(within(groups).queryByRole("button", { name: /delete duplicates?/i })).toBeNull();
+  expect(within(groups).queryByRole("button", { name: /clean ?up/i })).toBeNull();
+});
 
-  it("shows k of n selected on the group and notes when every copy is selected", async () => {
-    const { backend } = recording(mock());
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
+it("shows k of n selected on the group and notes when every copy is selected", async () => {
+  const { backend } = recording(mock());
+  const user = userEvent.setup();
+  renderApp(backend, "#/duplicates");
 
-    const setup = await screen.findByRole("region", { name: "New analysis" });
-    await startWithNoMinimum(user, setup);
-    await finishRun(backend);
+  const setup = await screen.findByRole("region", { name: "New analysis" });
+  await startWithNoMinimum(user, setup);
+  await finishRun(backend);
 
-    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
-    const header = within(groups).getAllByRole("button", { expanded: false })[0]!;
-    const memberCount = Number(/(\d+) identical files/.exec(header.textContent ?? "")?.[1]);
-    expect(memberCount).toBeGreaterThan(1);
-    await user.click(header);
-    const table = within(groups).getByRole("table");
-    const boxes = within(table).getAllByRole("checkbox");
+  const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+  const header = within(groups).getAllByRole("button", { expanded: false })[0]!;
+  const memberCount = Number(/(\d+) identical files/.exec(header.textContent ?? "")?.[1]);
+  expect(memberCount).toBeGreaterThan(1);
+  await user.click(header);
+  const table = within(groups).getByRole("table");
+  const boxes = within(table).getAllByRole("checkbox");
 
-    await user.click(boxes[0]!);
-    expect(within(groups).getByText(`1 of ${memberCount} selected`)).toBeVisible();
-    expect(within(groups).queryByText(/every copy in this group/i)).toBeNull();
+  await user.click(boxes[0]!);
+  expect(within(groups).getByText(`1 of ${memberCount} selected`)).toBeVisible();
+  expect(within(groups).queryByText(/every copy in this group/i)).toBeNull();
 
-    for (const box of boxes.slice(1, memberCount)) await user.click(box);
-    expect(within(groups).getByText(`${memberCount} of ${memberCount} selected`)).toBeVisible();
-    expect(within(groups).getByText(/every copy in this group is selected/i)).toBeVisible();
-  });
+  for (const box of boxes.slice(1, memberCount)) await user.click(box);
+  expect(within(groups).getByText(`${memberCount} of ${memberCount} selected`)).toBeVisible();
+  expect(within(groups).getByText(/every copy in this group is selected/i)).toBeVisible();
+});
 ```
 
 The group members page size is 100 (`DUPLICATE_LIMITS.membersPageSize`), so every member of a mock group is on the first page.
@@ -884,6 +896,7 @@ The group members page size is 100 (`DUPLICATE_LIMITS.membersPageSize`), so ever
 ```
 pnpm vitest run src/features/duplicates/__tests__/duplicates.test.tsx
 ```
+
 Expected: both new tests fail — `getAllByRole("checkbox")` finds nothing inside the table.
 
 - [ ] **Step 3: Add the checkbox column to `GroupMembers`**
@@ -918,7 +931,13 @@ interface GroupMembersProps {
  * preselected, there is no select-all, and nothing is marked "safe to delete"
  * — that judgement is the user's (PRD FR-805).
  */
-export function GroupMembers({ runId, groupId, memberCount, selection, onToggle }: GroupMembersProps) {
+export function GroupMembers({
+  runId,
+  groupId,
+  memberCount,
+  selection,
+  onToggle,
+}: GroupMembersProps) {
   const [pageIndex, setPageIndex] = useState(0);
   const page: PageRequest = {
     offset: pageIndex * DUPLICATE_LIMITS.membersPageSize,
@@ -1051,19 +1070,17 @@ export function GroupsView({ runId, ready, selection, onToggleMember }: GroupsVi
 Pass them on in the `items.map`:
 
 ```tsx
-          <GroupRow
-            key={group.groupId}
-            runId={runId}
-            group={group}
-            open={openGroup === group.groupId}
-            selected={selectedInGroup(selection, group.groupId)}
-            allCopies={isFullySelected(selection, group.groupId)}
-            selection={selection}
-            onToggleMember={onToggleMember}
-            onToggle={() =>
-              setOpenGroup((current) => (current === group.groupId ? null : group.groupId))
-            }
-          />
+<GroupRow
+  key={group.groupId}
+  runId={runId}
+  group={group}
+  open={openGroup === group.groupId}
+  selected={selectedInGroup(selection, group.groupId)}
+  allCopies={isFullySelected(selection, group.groupId)}
+  selection={selection}
+  onToggleMember={onToggleMember}
+  onToggle={() => setOpenGroup((current) => (current === group.groupId ? null : group.groupId))}
+/>
 ```
 
 Replace `GroupRow` with:
@@ -1152,6 +1169,7 @@ The `text-warning-foreground dark:text-warning` classes are the ones `SelectionO
 ```
 pnpm typecheck
 ```
+
 Expected: one error — `DuplicatesPage.tsx` renders `<GroupsView>` without `selection`/`onToggleMember`. Task 6 resolves it; proceed to Task 5 and Task 6 before committing this task together with Task 6 (single commit in Task 6, Step 6). Do **not** commit a red typecheck.
 
 ---
@@ -1159,6 +1177,7 @@ Expected: one error — `DuplicatesPage.tsx` renders `<GroupsView>` without `sel
 ### Task 5: `SelectionOperations` becomes the bottom action bar
 
 **Files:**
+
 - Modify: `src/features/operations/components/SelectionOperations.tsx`
 - Modify: `src/features/operations/index.ts`
 - Modify: `src/features/explorer/components/FilesView.tsx` (lines 258–295)
@@ -1220,9 +1239,7 @@ describe("selection action bar", () => {
     expect(within(bar).getByRole("group", { name: "File operations" })).toBeInTheDocument();
 
     // First appearance is announced through a live region that starts empty.
-    expect(await within(bar).findByRole("status")).toHaveTextContent(
-      "Selection actions available",
-    );
+    expect(await within(bar).findByRole("status")).toHaveTextContent("Selection actions available");
 
     await user.click(within(bar).getByRole("button", { name: /clear/i }));
     expect(onClear).toHaveBeenCalledTimes(1);
@@ -1232,7 +1249,10 @@ describe("selection action bar", () => {
   it("omits the groups clause and the size when it has neither", () => {
     const backend = mock();
     renderWithProviders(
-      <SelectionOperations items={[{ scanId: "scan-completed-01", nodeId: 1 }]} initiatedBy="test" />,
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+      />,
       backend,
     );
     const bar = screen.getByRole("region", { name: "Selection actions" });
@@ -1268,6 +1288,7 @@ describe("selection action bar", () => {
 ```
 pnpm vitest run src/features/operations/__tests__/selection-bar.test.tsx
 ```
+
 Expected: the region query fails (the component renders a `group`, not a region) and `selectedBytes`/`groupCount`/`onClear` are type errors.
 
 - [ ] **Step 3: Restyle the component into the bar**
@@ -1401,7 +1422,7 @@ export function SelectionOperations({
 Replace the early `if (blocked) { return (<p role="status" ...>) }` block with an empty-selection guard (the blocked message moves into the bar):
 
 ```tsx
-  if (items.length === 0) return null;
+if (items.length === 0) return null;
 ```
 
 In `start`, pass the groups through:
@@ -1420,53 +1441,53 @@ In `start`, pass the groups through:
 Build the summary just before the `return`:
 
 ```tsx
-  const summary = [
-    `${formatCount(items.length)} selected${
-      groupCount !== undefined
-        ? ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`
-        : ""
-    }`,
-    ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
-  ].join(" · ");
+const summary = [
+  `${formatCount(items.length)} selected${
+    groupCount !== undefined
+      ? ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`
+      : ""
+  }`,
+  ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
+].join(" · ");
 ```
 
 Replace the outer `<div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="File operations">…</div>` and the following `{error && ...}` with:
 
 ```tsx
+<div
+  role="region"
+  aria-label="Selection actions"
+  className="bg-secondary text-secondary-foreground sticky bottom-0 z-30 -mx-1 flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-md"
+>
+  <span className="font-medium">{summary}</span>
+  {onClear && (
+    <Button variant="ghost" size="sm" className="ml-auto h-7" onClick={onClear}>
+      <X aria-hidden="true" /> Clear
+    </Button>
+  )}
+  <div className="basis-full" />
+  {blocked ? (
+    <p role="status" className="text-muted-foreground text-xs">
+      File operations are disabled for this scan: {disabledReason}
+    </p>
+  ) : (
+    <>
+      <SelectionAnnouncer />
       <div
-        role="region"
-        aria-label="Selection actions"
-        className="bg-secondary text-secondary-foreground sticky bottom-0 z-30 -mx-1 flex flex-wrap items-center gap-2 rounded-md border px-3 py-1.5 text-xs shadow-md"
+        className="flex flex-wrap items-center gap-1.5"
+        role="group"
+        aria-label="File operations"
       >
-        <span className="font-medium">{summary}</span>
-        {onClear && (
-          <Button variant="ghost" size="sm" className="ml-auto h-7" onClick={onClear}>
-            <X aria-hidden="true" /> Clear
-          </Button>
-        )}
-        <div className="basis-full" />
-        {blocked ? (
-          <p role="status" className="text-muted-foreground text-xs">
-            File operations are disabled for this scan: {disabledReason}
-          </p>
-        ) : (
-          <>
-            <SelectionAnnouncer />
-            <div
-              className="flex flex-wrap items-center gap-1.5"
-              role="group"
-              aria-label="File operations"
-            >
-              {/* the seven existing buttons, unchanged */}
-            </div>
-          </>
-        )}
-        {error && (
-          <p role="alert" className="text-destructive basis-full text-xs">
-            {error}
-          </p>
-        )}
+        {/* the seven existing buttons, unchanged */}
       </div>
+    </>
+  )}
+  {error && (
+    <p role="alert" className="text-destructive basis-full text-xs">
+      {error}
+    </p>
+  )}
+</div>
 ```
 
 Keep the seven `<Button>` elements exactly as they are inside the `role="group"` div. The `disabled` computation is unchanged; `blocked` still comes from `disabledReason !== undefined`.
@@ -1501,34 +1522,34 @@ import { ChevronLeft, ChevronRight, Columns3, Rows3 } from "lucide-react";
 Replace the `return (<> {selectedIds.length > 0 && (<div role="status" ...>…</div>)} <FilesGrid … /> </>)` in `FilesSection` with:
 
 ```tsx
-  return (
-    <>
-      <FilesGrid
-        rows={rows}
-        sort={state.sort}
-        onSortChange={(sort) => update({ sort, page: 0 })}
-        columnVisibility={columnVisibility}
-        onColumnVisibilityChange={onColumnVisibilityChange}
-        selection={selection}
-        onSelectionChange={setSelection}
-        density={density}
-        onActivate={onActivate}
-        loading={loading}
-        className={cn(loading && "opacity-80")}
+return (
+  <>
+    <FilesGrid
+      rows={rows}
+      sort={state.sort}
+      onSortChange={(sort) => update({ sort, page: 0 })}
+      columnVisibility={columnVisibility}
+      onColumnVisibilityChange={onColumnVisibilityChange}
+      selection={selection}
+      onSelectionChange={setSelection}
+      density={density}
+      onActivate={onActivate}
+      loading={loading}
+      className={cn(loading && "opacity-80")}
+    />
+    {selectedIds.length > 0 && (
+      <SelectionOperations
+        items={selectedItems}
+        initiatedBy="Scan workspace selection"
+        contextPath={selectedRows[0]?.node.displayPath}
+        selectedBytes={selectedRows.length > 0 ? selectedBytes : undefined}
+        onClear={() => setSelection({})}
+        onCompleted={() => setSelection({})}
+        disabledReason={scan.source === "imported" ? IMPORTED_SCAN_DISABLED_REASON : undefined}
       />
-      {selectedIds.length > 0 && (
-        <SelectionOperations
-          items={selectedItems}
-          initiatedBy="Scan workspace selection"
-          contextPath={selectedRows[0]?.node.displayPath}
-          selectedBytes={selectedRows.length > 0 ? selectedBytes : undefined}
-          onClear={() => setSelection({})}
-          onCompleted={() => setSelection({})}
-          disabledReason={scan.source === "imported" ? IMPORTED_SCAN_DISABLED_REASON : undefined}
-        />
-      )}
-    </>
-  );
+    )}
+  </>
+);
 ```
 
 If `formatBytes` and `formatCount` are now unused in `FilesView.tsx`, remove them from the imports (the lint gate fails on unused imports); `formatCount` is still used by the pager further down — check before removing.
@@ -1541,6 +1562,7 @@ pnpm vitest run src/features/operations src/features/explorer
 pnpm lint
 pnpm typecheck
 ```
+
 Expected: the bar test passes (4 tests). `imported-scan-gate.test.tsx` still passes: the isolated blocked render has exactly one `role="status"` (the explanation) and the workspace test still finds `/1 selected/`, `/file operations are disabled/` and `/revalidated against this machine/`. `operations.test.tsx` and `operation-started-announcement.test.tsx` still find `role="group"` `File operations`. `workspace.test.tsx` still finds `/1 selected/`, `/3 selected/`, and no `/selected/` after Escape. Typecheck reports only the `DuplicatesPage` error from Task 4 — fix it in Task 6 before committing.
 
 - [ ] **Step 6: Commit (together with Task 6 if the typecheck is still red — see Task 6 Step 6)**
@@ -1557,6 +1579,7 @@ git commit -m "feat(operations): selection actions move to a bottom action bar"
 ### Task 6: Wire `DuplicatesPage` — selection, bar, imported-scan gate
 
 **Files:**
+
 - Modify: `src/features/duplicates/DuplicatesPage.tsx`
 - Test: `src/features/duplicates/__tests__/duplicates.test.tsx`
 
@@ -1565,82 +1588,82 @@ git commit -m "feat(operations): selection actions move to a bottom action bar"
 Append to the `describe("duplicates workspace")` block in `src/features/duplicates/__tests__/duplicates.test.tsx`:
 
 ```ts
-  it("keeps the selection across group pages and totals it in the bottom bar", async () => {
-    const { backend } = recording(mock());
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
+it("keeps the selection across group pages and totals it in the bottom bar", async () => {
+  const { backend } = recording(mock());
+  const user = userEvent.setup();
+  renderApp(backend, "#/duplicates");
 
-    const setup = await screen.findByRole("region", { name: "New analysis" });
-    // Two scopes make enough groups to page at 50 per page in the mock.
-    const scopes = within(setup).getAllByRole("checkbox");
-    await user.click(scopes[0]!);
-    if (scopes[1]) await user.click(scopes[1]);
-    await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
-    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
-    await finishRun(backend);
+  const setup = await screen.findByRole("region", { name: "New analysis" });
+  // Two scopes make enough groups to page at 50 per page in the mock.
+  const scopes = within(setup).getAllByRole("checkbox");
+  await user.click(scopes[0]!);
+  if (scopes[1]) await user.click(scopes[1]);
+  await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
+  await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+  await finishRun(backend);
 
-    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
-    const [first, second] = within(groups).getAllByRole("button", { expanded: false });
-    await user.click(first!);
-    const firstBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
-    await user.click(firstBoxes[0]!);
+  const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+  const [first, second] = within(groups).getAllByRole("button", { expanded: false });
+  await user.click(first!);
+  const firstBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
+  await user.click(firstBoxes[0]!);
 
-    const bar = await screen.findByRole("region", { name: "Selection actions" });
-    expect(within(bar).getByText(/^1 selected across 1 group · /)).toBeVisible();
+  const bar = await screen.findByRole("region", { name: "Selection actions" });
+  expect(within(bar).getByText(/^1 selected across 1 group · /)).toBeVisible();
 
-    await user.click(second!);
-    const secondBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
-    await user.click(secondBoxes[0]!);
+  await user.click(second!);
+  const secondBoxes = within(within(groups).getByRole("table")).getAllByRole("checkbox");
+  await user.click(secondBoxes[0]!);
+  expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
+
+  // Paging away and back does not lose the ticks.
+  const next = within(groups).queryByRole("button", { name: "Next" });
+  if (next) {
+    await user.click(next);
+    await user.click(within(groups).getByRole("button", { name: "Prev" }));
     expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
+  }
 
-    // Paging away and back does not lose the ticks.
-    const next = within(groups).queryByRole("button", { name: "Next" });
-    if (next) {
-      await user.click(next);
-      await user.click(within(groups).getByRole("button", { name: "Prev" }));
-      expect(within(bar).getByText(/^2 selected across 2 groups · /)).toBeVisible();
-    }
+  // The bar carries the same actions the explorer offers, and Clear empties it.
+  expect(within(bar).getByRole("group", { name: "File operations" })).toBeInTheDocument();
+  await user.click(within(bar).getByRole("button", { name: /clear/i }));
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
+  );
+});
 
-    // The bar carries the same actions the explorer offers, and Clear empties it.
-    expect(within(bar).getByRole("group", { name: "File operations" })).toBeInTheDocument();
-    await user.click(within(bar).getByRole("button", { name: /clear/i }));
-    await waitFor(() =>
-      expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
-    );
-  });
+it("clears the selection when the user switches to another analysis", async () => {
+  const { backend } = recording(mock());
+  const user = userEvent.setup();
+  renderApp(backend, "#/duplicates");
 
-  it("clears the selection when the user switches to another analysis", async () => {
-    const { backend } = recording(mock());
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
+  const setup = await screen.findByRole("region", { name: "New analysis" });
+  await startWithNoMinimum(user, setup);
+  await finishRun(backend);
+  await startWithNoMinimum(user, setup);
+  await finishRun(backend);
 
-    const setup = await screen.findByRole("region", { name: "New analysis" });
-    await startWithNoMinimum(user, setup);
-    await finishRun(backend);
-    await startWithNoMinimum(user, setup);
-    await finishRun(backend);
+  const groups = await screen.findByRole("region", { name: /confirmed groups/i });
+  await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+  await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
+  expect(await screen.findByRole("region", { name: "Selection actions" })).toBeVisible();
 
-    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
-    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
-    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
-    expect(await screen.findByRole("region", { name: "Selection actions" })).toBeVisible();
-
-    const picker = screen.getByLabelText("Choose a duplicate analysis");
-    const other = [...picker.querySelectorAll("option")].find(
-      (o) => o.value !== (picker as HTMLSelectElement).value,
-    )!;
-    await user.selectOptions(picker, other.value);
-    await waitFor(() =>
-      expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
-    );
-  });
+  const picker = screen.getByLabelText("Choose a duplicate analysis");
+  const other = [...picker.querySelectorAll("option")].find(
+    (o) => o.value !== (picker as HTMLSelectElement).value,
+  )!;
+  await user.selectOptions(picker, other.value);
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "Selection actions" })).toBeNull(),
+  );
+});
 ```
 
 `startWithNoMinimum` ticks the first scope checkbox; on the second call that scope is already ticked, so the second `user.click` unticks it and Start stays disabled. Make the helper idempotent — replace its first line with:
 
 ```ts
-  const box = within(setup).getAllByRole("checkbox")[0]!;
-  if (box.getAttribute("aria-checked") !== "true") await user.click(box);
+const box = within(setup).getAllByRole("checkbox")[0]!;
+if (box.getAttribute("aria-checked") !== "true") await user.click(box);
 ```
 
 - [ ] **Step 2: Run the file and watch the new tests fail**
@@ -1648,6 +1671,7 @@ Append to the `describe("duplicates workspace")` block in `src/features/duplicat
 ```
 pnpm vitest run src/features/duplicates/__tests__/duplicates.test.tsx
 ```
+
 Expected: typecheck error from `GroupsView` props (Task 4) and, at runtime, no `Selection actions` region.
 
 - [ ] **Step 3: Wire the page**
@@ -1677,13 +1701,7 @@ import {
   useDuplicateRuns,
   useStartDuplicateRun,
 } from "./hooks";
-import {
-  firstMember,
-  summarize,
-  toItems,
-  toPlanGroups,
-  useDuplicateSelection,
-} from "./selection";
+import { firstMember, summarize, toItems, toPlanGroups, useDuplicateSelection } from "./selection";
 
 /**
  * Duplicate workspace (UX_SPEC §10): choose scopes, run the staged analysis,
@@ -1830,6 +1848,7 @@ pnpm vitest run src/features/duplicates
 pnpm typecheck
 pnpm lint
 ```
+
 Expected: all duplicates tests pass (the original four, minus the replaced one, plus the four added in Tasks 4 and 6, plus the selection unit tests); typecheck and lint clean.
 
 - [ ] **Step 5: Run the accessibility suite**
@@ -1837,6 +1856,7 @@ Expected: all duplicates tests pass (the original four, minus the replaced one, 
 ```
 pnpm vitest run src/app/__tests__/accessibility.test.tsx
 ```
+
 Expected: pass. If axe flags the checkbox column header, the `sr-only` "Select" text in the `<th>` is what gives it a name — confirm it is present.
 
 - [ ] **Step 6: Commit**
@@ -1858,6 +1878,7 @@ git commit -m "feat(duplicates): select group members and act on them"
 ### Task 7: Imported scans in the run scope picker
 
 **Files:**
+
 - Modify: `src/features/duplicates/components/RunSetup.tsx` (eligible list at lines 41–46; scope list at lines 92–110)
 - Test: `src/features/duplicates/__tests__/duplicates.test.tsx`
 
@@ -1868,33 +1889,33 @@ git commit -m "feat(duplicates): select group members and act on them"
 Append to `duplicates.test.tsx`:
 
 ```ts
-  it("lets an imported scan start an analysis and labels it as a snapshot", async () => {
-    const { backend } = recording(mock());
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
+it("lets an imported scan start an analysis and labels it as a snapshot", async () => {
+  const { backend } = recording(mock());
+  const user = userEvent.setup();
+  renderApp(backend, "#/duplicates");
 
-    const setup = await screen.findByRole("region", { name: "New analysis" });
-    const imported = within(setup).getByRole("checkbox", {
-      name: /include imported: fs03 finance/i,
-    });
-    expect(within(setup).getByText("imported snapshot")).toBeVisible();
-
-    await user.click(imported);
-    await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
-    await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
-    await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
-    await finishRun(backend);
-
-    expect(await screen.findByRole("region", { name: /confirmed groups/i })).toBeVisible();
-
-    // The run reads; operating on its members does not.
-    const groups = screen.getByRole("region", { name: /confirmed groups/i });
-    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
-    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
-    const bar = await screen.findByRole("region", { name: "Selection actions" });
-    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
-    expect(within(bar).getByRole("status")).toHaveTextContent(/still find duplicates in it/i);
+  const setup = await screen.findByRole("region", { name: "New analysis" });
+  const imported = within(setup).getByRole("checkbox", {
+    name: /include imported: fs03 finance/i,
   });
+  expect(within(setup).getByText("imported snapshot")).toBeVisible();
+
+  await user.click(imported);
+  await user.selectOptions(within(setup).getByLabelText("Smallest file to consider"), "No minimum");
+  await user.click(within(setup).getByRole("button", { name: /start analysis/i }));
+  await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
+  await finishRun(backend);
+
+  expect(await screen.findByRole("region", { name: /confirmed groups/i })).toBeVisible();
+
+  // The run reads; operating on its members does not.
+  const groups = screen.getByRole("region", { name: /confirmed groups/i });
+  await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
+  await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
+  const bar = await screen.findByRole("region", { name: "Selection actions" });
+  expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+  expect(within(bar).getByRole("status")).toHaveTextContent(/still find duplicates in it/i);
+});
 ```
 
 The mock seed names the imported scan "Imported: FS03 Finance (Q2 snapshot)" (`src/lib/backend/mock/seed.ts` line 140).
@@ -1904,6 +1925,7 @@ The mock seed names the imported scan "Imported: FS03 Finance (Q2 snapshot)" (`s
 ```
 pnpm vitest run src/features/duplicates/__tests__/duplicates.test.tsx -t "imported scan"
 ```
+
 Expected: `getByText("imported snapshot")` fails — the picker shows the name and size only. If the checkbox itself is absent, the mock `listScans` is hiding it; the assertion pinpoints which.
 
 - [ ] **Step 3: Label imported scans in the picker**
@@ -1911,29 +1933,29 @@ Expected: `getByText("imported snapshot")` fails — the picker shows the name a
 In `src/features/duplicates/components/RunSetup.tsx`, replace the `<label>` body inside `eligible.map` with:
 
 ```tsx
-              <label className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1.5 text-sm">
-                <Checkbox
-                  checked={selected.includes(scan.scanId)}
-                  onCheckedChange={() => toggle(scan.scanId)}
-                  aria-label={`Include ${scan.displayName}`}
-                />
-                <span className="min-w-0 flex-1 truncate">{scan.displayName}</span>
-                {scan.source === "imported" && (
-                  <span className="text-muted-foreground shrink-0 text-xs">imported snapshot</span>
-                )}
-                <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
-                  {formatBytes(scan.logicalBytes)}
-                </span>
-              </label>
+<label className="hover:bg-accent flex items-center gap-2 rounded-md px-2 py-1.5 text-sm">
+  <Checkbox
+    checked={selected.includes(scan.scanId)}
+    onCheckedChange={() => toggle(scan.scanId)}
+    aria-label={`Include ${scan.displayName}`}
+  />
+  <span className="min-w-0 flex-1 truncate">{scan.displayName}</span>
+  {scan.source === "imported" && (
+    <span className="text-muted-foreground shrink-0 text-xs">imported snapshot</span>
+  )}
+  <span className="text-muted-foreground shrink-0 text-xs tabular-nums">
+    {formatBytes(scan.logicalBytes)}
+  </span>
+</label>
 ```
 
 And extend the scopes help text so the reason is stated where the choice is made:
 
 ```tsx
-        <p className="text-muted-foreground text-xs">
-          Select one or more scans. A group may span every scope you pick. Imported snapshots
-          can be analysed; acting on their files needs a rescan first.
-        </p>
+<p className="text-muted-foreground text-xs">
+  Select one or more scans. A group may span every scope you pick. Imported snapshots can be
+  analysed; acting on their files needs a rescan first.
+</p>
 ```
 
 - [ ] **Step 4: Run the test**
@@ -1941,6 +1963,7 @@ And extend the scopes help text so the reason is stated where the choice is made
 ```
 pnpm vitest run src/features/duplicates/__tests__/duplicates.test.tsx
 ```
+
 Expected: all pass, including the new one. If the mock's imported scan yields no groups (its tree has no same-size same-bucket files at "No minimum"), the test's `findByRole("region", { name: /confirmed groups/i })` will time out: in that case check `query.duplicateCandidates("scan-imported-01", null, 1)` in a quick `vitest` REPL and, if empty, tick the completed scan too (`/include .*archive/i` or whichever local scan the first test uses) so the run has groups; the imported member gate then needs a member whose `scanId` is the imported one — pick the group whose table row `title` starts with `\\fs03.corp.example`.
 
 - [ ] **Step 5: Commit**
@@ -1955,6 +1978,7 @@ git commit -m "feat(duplicates): let imported snapshots start an analysis"
 ### Task 8: Documentation — PRD AT-08, UX_SPEC §10 and §12, ACCESSIBILITY.md
 
 **Files:**
+
 - Modify: `PRD.md` (line 1009)
 - Modify: `UX_SPEC.md` (§10 at lines 239–264; §12 at lines 294–316)
 - Modify: `docs/ACCESSIBILITY.md` (after the "Files grid" table, before "### Dialogs and batch operations" at line 141)
@@ -2045,6 +2069,7 @@ selected a `role="note"` under the header says so. Neither is a live region.
 ```
 pnpm format:check
 ```
+
 Expected: clean (Prettier covers Markdown in this repo; if it reports the new blocks, run `pnpm format` and re-check).
 
 ```
@@ -2063,6 +2088,7 @@ git commit -m "docs: bottom action bar, duplicate selection, and AT-08 with a re
 ```
 pnpm check
 ```
+
 Expected: lint, typecheck, vitest, format check, rustfmt, clippy and `cargo test --workspace` all pass. Windows-only code (`operations/windows.rs`) compiles only in CI — untouched by this PR.
 
 - [ ] **Step 2: Real-browser sanity pass (per `memory/browser-verification.md`)**
@@ -2070,6 +2096,7 @@ Expected: lint, typecheck, vitest, format check, rustfmt, clippy and `cargo test
 ```
 pnpm dev
 ```
+
 Open `#/duplicates` with the mock backend: start an analysis with "No minimum", open a group, tick two members, confirm the bar appears at the bottom with "2 selected across 1 group · …", page the groups list and back, confirm the ticks persist, tick every member of one group, confirm the inline note and — via Permanent delete → preview — the "Every copy in 1 duplicate group is selected…" warning, then Cancel the preview. Open `#/scans/scan-completed-01/files`, select rows, confirm the same bar. Nothing to commit from this step.
 
 - [ ] **Step 3: Push and open the PR**
@@ -2083,25 +2110,25 @@ gh pr create --title "feat(duplicates): select members and act on them" --body "
 
 ## Spec coverage
 
-| Spec requirement (§4–§5) | Task |
-| --- | --- |
-| §4 Store: selection keyed by run id, `Map<groupId, Map<member, {scanId, nodeId, size, name}>>`, switching runs clears it | Task 3 (module + hook), Task 6 (page owns it) |
-| §4 Store: paging re-renders checkboxes from the map; selection survives paging | Task 3 (pure map), Task 4 (`GroupMembers` reads it), Task 6 test "keeps the selection across group pages" |
-| §4 Rows: leading checkbox column, `aria-label="Select <name>"`, Space toggles | Task 4 |
-| §4 Rows: group header shows "k of n selected" | Task 4 |
-| §4 Rows: no group-level or run-level select-all; nothing preselected (FR-805) | Task 4 (test flip asserts both) |
-| §4 Bar: `SelectionOperations` is a bottom action bar, `role="region"` `aria-label="Selection actions"`, rendered only when non-empty | Task 5 |
-| §4 Bar: "N selected across M groups · size · Clear" then operation buttons | Task 5 (summary), Task 6 (groups/bytes/Clear wired) |
-| §4 Bar: same imported-scan `disabledReason` gate | Task 5 (`IMPORTED_SCAN_DISABLED_REASON`), Task 6 (`touchesImported`), Task 7 test |
-| §4 Bar: explorer picks up the bottom bar by sharing the component; explorer tests keep passing | Task 5 (FilesView rewire + suite run) |
-| §4 Bar: first appearance announced via the existing live-region mechanism | Task 5 (`SelectionAnnouncer`, mount-empty like `RouteAnnouncer`) |
-| §4 All-copies: plan gains optional `groups: [{groupId, memberCount}]` | Task 1 (Rust `PlanGroup`), Task 2 (TS `OperationPlanGroup`), Task 3 (`toPlanGroups`), Task 5 (passthrough) |
-| §4 All-copies: `operations::preview` counts selected per group and adds the every-copy warning; nothing blocks | Task 1 (`fully_selected_groups`, `describe`), Task 2 (mock parity) |
-| §4 All-copies: inline note under a fully-selected group, derived client-side | Task 3 (`isFullySelected`), Task 4 (`role="note"` in `GroupRow`) |
-| §4 Test change: "no checkboxes" becomes "none checked on load, no control selects more than one row" | Task 4 Step 1 |
-| §5 Duplicates "New run" scope picker accepts imported scans | Task 7 |
-| §5 Explorer imported-scan `disabledReason` adds "You can still find duplicates in it." | Task 5 (constant), Task 7 (asserted) |
-| §5 PRD AT-08 amended | Task 8 Step 1 |
-| §8 Docs: UX_SPEC §10 (duplicate selection) and §12 (bottom action bar is the house pattern) | Task 8 Steps 2–3 |
-| §7 Testing: Rust every-copy counting; frontend selection across pages, bar totals, no preselection, no select-all, explorer still works, imported scan can start a run; full `pnpm check` | Tasks 1, 4, 5, 6, 7, 9 |
-| ACCESSIBILITY.md records the new keyboard surface | Task 8 Step 4 |
+| Spec requirement (§4–§5)                                                                                                                                                                  | Task                                                                                                       |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| §4 Store: selection keyed by run id, `Map<groupId, Map<member, {scanId, nodeId, size, name}>>`, switching runs clears it                                                                  | Task 3 (module + hook), Task 6 (page owns it)                                                              |
+| §4 Store: paging re-renders checkboxes from the map; selection survives paging                                                                                                            | Task 3 (pure map), Task 4 (`GroupMembers` reads it), Task 6 test "keeps the selection across group pages"  |
+| §4 Rows: leading checkbox column, `aria-label="Select <name>"`, Space toggles                                                                                                             | Task 4                                                                                                     |
+| §4 Rows: group header shows "k of n selected"                                                                                                                                             | Task 4                                                                                                     |
+| §4 Rows: no group-level or run-level select-all; nothing preselected (FR-805)                                                                                                             | Task 4 (test flip asserts both)                                                                            |
+| §4 Bar: `SelectionOperations` is a bottom action bar, `role="region"` `aria-label="Selection actions"`, rendered only when non-empty                                                      | Task 5                                                                                                     |
+| §4 Bar: "N selected across M groups · size · Clear" then operation buttons                                                                                                                | Task 5 (summary), Task 6 (groups/bytes/Clear wired)                                                        |
+| §4 Bar: same imported-scan `disabledReason` gate                                                                                                                                          | Task 5 (`IMPORTED_SCAN_DISABLED_REASON`), Task 6 (`touchesImported`), Task 7 test                          |
+| §4 Bar: explorer picks up the bottom bar by sharing the component; explorer tests keep passing                                                                                            | Task 5 (FilesView rewire + suite run)                                                                      |
+| §4 Bar: first appearance announced via the existing live-region mechanism                                                                                                                 | Task 5 (`SelectionAnnouncer`, mount-empty like `RouteAnnouncer`)                                           |
+| §4 All-copies: plan gains optional `groups: [{groupId, memberCount}]`                                                                                                                     | Task 1 (Rust `PlanGroup`), Task 2 (TS `OperationPlanGroup`), Task 3 (`toPlanGroups`), Task 5 (passthrough) |
+| §4 All-copies: `operations::preview` counts selected per group and adds the every-copy warning; nothing blocks                                                                            | Task 1 (`fully_selected_groups`, `describe`), Task 2 (mock parity)                                         |
+| §4 All-copies: inline note under a fully-selected group, derived client-side                                                                                                              | Task 3 (`isFullySelected`), Task 4 (`role="note"` in `GroupRow`)                                           |
+| §4 Test change: "no checkboxes" becomes "none checked on load, no control selects more than one row"                                                                                      | Task 4 Step 1                                                                                              |
+| §5 Duplicates "New run" scope picker accepts imported scans                                                                                                                               | Task 7                                                                                                     |
+| §5 Explorer imported-scan `disabledReason` adds "You can still find duplicates in it."                                                                                                    | Task 5 (constant), Task 7 (asserted)                                                                       |
+| §5 PRD AT-08 amended                                                                                                                                                                      | Task 8 Step 1                                                                                              |
+| §8 Docs: UX_SPEC §10 (duplicate selection) and §12 (bottom action bar is the house pattern)                                                                                               | Task 8 Steps 2–3                                                                                           |
+| §7 Testing: Rust every-copy counting; frontend selection across pages, bar totals, no preselection, no select-all, explorer still works, imported scan can start a run; full `pnpm check` | Tasks 1, 4, 5, 6, 7, 9                                                                                     |
+| ACCESSIBILITY.md records the new keyboard surface                                                                                                                                         | Task 8 Step 4                                                                                              |
