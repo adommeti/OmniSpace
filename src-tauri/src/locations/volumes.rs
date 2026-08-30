@@ -10,9 +10,23 @@
 #[cfg(windows)]
 mod win32_volumes;
 
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppResult;
+
+/// Upper bound on how long one enumeration or lookup waits for the OS to
+/// answer for a drive. The Win32 volume calls have no timeout of their own,
+/// and a mapped drive whose server is unreachable can block them for the SMB
+/// timeout (tens of seconds) — long enough to freeze the location picker.
+/// Drives still unanswered at the deadline are reported as
+/// [`unavailable_volume`] rather than awaited. Same non-Windows
+/// reachability note as [`kind_for_drive_type`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Coarse classification of a logical drive, mirrored by the TypeScript
 /// `VolumeKind` in `src/lib/tauri/dto/locations.ts`.
@@ -87,13 +101,76 @@ pub(crate) fn root_path_for_letter(letter: char) -> (String, String) {
     (format!("{upper}:\\"), upper.to_string())
 }
 
+/// The entry reported for a drive whose probe did not answer within the
+/// deadline: present (its letter is in `GetLogicalDrives`), but nothing else
+/// about it is known. `ready: false` is what the UI and `validate_location`
+/// already treat as "cannot scan this right now".
+pub(crate) fn unavailable_volume(letter: char) -> VolumeInfo {
+    let (root_path, drive_letter) = root_path_for_letter(letter);
+    VolumeInfo {
+        root_path,
+        drive_letter,
+        kind: VolumeKind::Unknown,
+        label: String::new(),
+        filesystem: None,
+        capacity_bytes: None,
+        free_bytes: None,
+        remote_path: None,
+        ready: false,
+    }
+}
+
+/// Run `probe` for every letter concurrently, one worker thread each, and
+/// wait at most `timeout` in total for the answers. Letters whose worker has
+/// not reported by the deadline come back as [`unavailable_volume`]; their
+/// threads are left to finish (and be discarded) on their own, since a
+/// blocked Win32 call cannot be cancelled. Results keep the order of
+/// `letters`. Platform-neutral so the deadline logic is tested on every
+/// platform, even though only the Windows enumerator calls it in production.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn probe_within_deadline<F>(
+    letters: &[char],
+    timeout: Duration,
+    probe: F,
+) -> Vec<VolumeInfo>
+where
+    F: Fn(char) -> VolumeInfo + Send + Sync + 'static,
+{
+    let probe = Arc::new(probe);
+    let deadline = Instant::now() + timeout;
+    let receivers: Vec<(char, mpsc::Receiver<VolumeInfo>)> = letters
+        .iter()
+        .map(|&letter| {
+            let (tx, rx) = mpsc::channel();
+            let probe = Arc::clone(&probe);
+            thread::spawn(move || {
+                // The receiver is gone if we answered after the deadline;
+                // the result is simply discarded then.
+                let _ = tx.send(probe(letter));
+            });
+            (letter, rx)
+        })
+        .collect();
+    receivers
+        .into_iter()
+        .map(|(letter, rx)| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            rx.recv_timeout(remaining)
+                .unwrap_or_else(|_| unavailable_volume(letter))
+        })
+        .collect()
+}
+
 /// All logical drives, ordered by drive letter ascending.
 ///
 /// On Windows this walks `GetLogicalDrives()` and probes each present letter
 /// (see [`win32_volumes`]). Per-drive probe failures (no media, a
 /// disconnected mapped drive) are reported as `ready: false` entries, not
 /// enumeration failures — only a failure of `GetLogicalDrives` itself is
-/// surfaced as `Err`.
+/// surfaced as `Err`. Drives are probed concurrently and the whole call
+/// returns within about [`PROBE_TIMEOUT`]; a drive still blocking the OS at
+/// that point (a mapped drive to an unreachable server) is reported as
+/// [`unavailable_volume`].
 ///
 /// On non-Windows platforms this always returns an empty list (ADR-005):
 /// there is no honest logical-drive concept to report here.
@@ -217,6 +294,65 @@ mod tests {
         assert_eq!(json["capacityBytes"], 1_000);
         assert_eq!(json["freeBytes"], 500);
         assert_eq!(json["remotePath"], "\\\\server\\share");
+    }
+
+    fn ready(letter: char) -> VolumeInfo {
+        VolumeInfo {
+            ready: true,
+            ..unavailable_volume(letter)
+        }
+    }
+
+    #[test]
+    fn deadline_degrades_a_stalled_probe_and_keeps_the_others() {
+        fn probe(letter: char) -> VolumeInfo {
+            if letter == 'Z' {
+                // Stands in for a Win32 call blocked on an unreachable server.
+                std::thread::sleep(Duration::from_secs(30));
+            }
+            ready(letter)
+        }
+        let started = Instant::now();
+        let volumes = probe_within_deadline(&['C', 'Z', 'D'], Duration::from_millis(200), probe);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "caller waited {:?}",
+            started.elapsed()
+        );
+        let letters: Vec<&str> = volumes.iter().map(|v| v.drive_letter.as_str()).collect();
+        assert_eq!(letters, ["C", "Z", "D"], "order follows the input");
+        assert!(volumes[0].ready);
+        assert!(volumes[2].ready);
+        assert_eq!(volumes[1], unavailable_volume('Z'));
+        assert!(!volumes[1].ready);
+        assert_eq!(volumes[1].kind, VolumeKind::Unknown);
+        assert_eq!(volumes[1].root_path, "Z:\\");
+    }
+
+    #[test]
+    fn deadline_bounds_the_whole_batch_not_each_probe() {
+        fn slow(letter: char) -> VolumeInfo {
+            std::thread::sleep(Duration::from_secs(30));
+            ready(letter)
+        }
+        let started = Instant::now();
+        let volumes =
+            probe_within_deadline(&['A', 'B', 'C', 'D'], Duration::from_millis(200), slow);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "caller waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(volumes.len(), 4);
+        assert!(volumes.iter().all(|v| !v.ready));
+    }
+
+    #[test]
+    fn fast_probes_return_before_the_deadline() {
+        let started = Instant::now();
+        let volumes = probe_within_deadline(&['C'], Duration::from_secs(30), ready);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(volumes, vec![ready('C')]);
     }
 
     #[cfg(not(windows))]
