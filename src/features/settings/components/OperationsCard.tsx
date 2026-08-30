@@ -98,8 +98,11 @@ export function OperationsCard() {
         {draft && (
           <>
             <fieldset className="flex flex-col gap-2">
-              <legend className="mb-1 font-medium">When a file already exists</legend>
+              <legend id={`${id}-collision`} className="mb-1 font-medium">
+                When a file already exists
+              </legend>
               <RadioGroup
+                aria-labelledby={`${id}-collision`}
                 value={draft.collisionPolicy}
                 onValueChange={(value) =>
                   setEdits({
@@ -134,7 +137,7 @@ export function OperationsCard() {
                 />
                 <Button
                   variant="outline"
-                  aria-label="Choose default archive folder"
+                  aria-label="Edit default archive folder"
                   disabled={pick.isPending}
                   onClick={() => choose("archiveFolder")}
                 >
@@ -155,7 +158,7 @@ export function OperationsCard() {
                 />
                 <Button
                   variant="outline"
-                  aria-label="Choose default copy / move destination"
+                  aria-label="Edit default copy / move destination"
                   disabled={pick.isPending}
                   onClick={() => choose("copyMoveDestination")}
                 >

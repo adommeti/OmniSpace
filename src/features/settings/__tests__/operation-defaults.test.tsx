@@ -33,6 +33,9 @@ describe("Settings: file operations", () => {
     const backend = setup(<OperationsCard />);
     const save = await screen.findByRole("button", { name: "Save file operations" });
     expect(save).toBeDisabled();
+    expect(
+      screen.getByRole("radiogroup", { name: "When a file already exists" }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Skip it and report" })).toBeChecked();
     expect(screen.getByText(/Overwrite is never a default/)).toBeInTheDocument();
 
@@ -71,10 +74,24 @@ describe("Settings: file operations", () => {
       pickDestination: (_kind, startIn) => (startIn === null ? "D:\\Picked" : null),
     });
     const archive = await screen.findByRole("textbox", { name: "Default archive folder" });
-    await user.click(screen.getByRole("button", { name: "Choose default archive folder" }));
+    await user.click(screen.getByRole("button", { name: "Edit default archive folder" }));
     expect(await screen.findByDisplayValue("D:\\Picked")).toBe(archive);
     // Second pick: startIn is now "D:\\Picked", the script cancels, value stays.
-    await user.click(screen.getByRole("button", { name: "Choose default archive folder" }));
+    await user.click(screen.getByRole("button", { name: "Edit default archive folder" }));
     expect(archive).toHaveValue("D:\\Picked");
+  });
+
+  it("shows the picker error and leaves the field untouched when the dialog rejects", async () => {
+    const user = userEvent.setup();
+    setup(<OperationsCard />, {
+      pickDestination: () => {
+        throw new Error("Dialog failed to open.");
+      },
+    });
+    const archive = await screen.findByRole("textbox", { name: "Default archive folder" });
+    await user.type(archive, "D:\\Archives");
+    await user.click(screen.getByRole("button", { name: "Edit default archive folder" }));
+    expect(await screen.findByText("Dialog failed to open.")).toBeInTheDocument();
+    expect(archive).toHaveValue("D:\\Archives");
   });
 });
