@@ -1,3 +1,4 @@
+import type { CollisionPolicy } from "./operations";
 import type { PerformancePreset, ReparsePolicy, ScanProfileId } from "./scans";
 
 /**
@@ -22,11 +23,37 @@ export interface PerformanceSettings {
   networkHashWorkers: number;
 }
 
+/**
+ * Defaults that prefill an operation prompt. The prompt still opens. The
+ * backend never stores `"overwrite"` here; it is coerced to `"skip"`.
+ */
+export interface OperationDefaults {
+  collisionPolicy: CollisionPolicy;
+  /** Absolute folder, or `null` for "always ask". */
+  archiveFolder: string | null;
+  /** Absolute folder, or `null` for "always ask". */
+  copyMoveDestination: string | null;
+}
+
+/** One share → its quarantine folder (PRD FR-905 same-share preference). */
+export interface ShareQuarantine {
+  /** `\\server\share`; the backend lowercases it. */
+  share: string;
+  /** Absolute path on that share; the backend drops entries that are not. */
+  root: string;
+}
+
+export interface SmbQuarantineSettings {
+  shares: ShareQuarantine[];
+}
+
 export interface AppSettings {
   /** Schema version of this DTO. */
   version: 1;
   scanDefaults: ScanDefaultSettings;
   performance: PerformanceSettings;
+  operations: OperationDefaults;
+  smbQuarantine: SmbQuarantineSettings;
 }
 
 export const PERFORMANCE_LIMITS = {
@@ -54,4 +81,10 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     localHashWorkers: 4,
     networkHashWorkers: 2,
   },
+  operations: {
+    collisionPolicy: "skip",
+    archiveFolder: null,
+    copyMoveDestination: null,
+  },
+  smbQuarantine: { shares: [] },
 };

@@ -18,6 +18,7 @@ import type {
   AgeBreakdownRequest,
   AppSettings,
   Breakdown,
+  DestinationPickKind,
   ExportDiagnosticsRequest,
   ExportOutcome,
   ExportReportRequest,
@@ -36,9 +37,11 @@ import type {
   OperationCapabilities,
   OperationEvent,
   OperationItemRecord,
+  OperationItemRef,
   OperationPlan,
   OperationPreview,
   OperationRecord,
+  QuarantineRootEntry,
   StartDuplicateRunRequest,
   SearchRequest,
   SearchResult,
@@ -178,6 +181,10 @@ export interface OmniSpaceBackend {
   }): Promise<Page<OperationItemRecord>>;
   /** Removes the journal entry only; never touches a file. */
   deleteOperation(operationId: string): Promise<void>;
+  /** One row per share (or local drive) in the selection; suggested rows carry `suggested: true`. */
+  resolveQuarantineRoots(items: OperationItemRef[]): Promise<QuarantineRootEntry[]>;
+  /** Native picker. `null` means the user dismissed it. */
+  pickDestination(kind: DestinationPickKind, startIn: string | null): Promise<string | null>;
   /** Bounded stream of operation state/progress changes. */
   onOperationEvent(listener: (event: OperationEvent) => void): Unsubscribe;
 

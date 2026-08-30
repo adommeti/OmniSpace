@@ -106,6 +106,8 @@ export function createTauriBackend(): OmniSpaceBackend {
     getOperation: operationCommands.getOperation,
     getOperationItems: operationCommands.getOperationItems,
     deleteOperation: operationCommands.deleteOperation,
+    resolveQuarantineRoots: operationCommands.resolveQuarantineRoots,
+    pickDestination: operationCommands.pickDestination,
     onOperationEvent(listener) {
       let disposed = false;
       let unlisten: (() => void) | undefined;

@@ -97,6 +97,7 @@ export {
 } from "./dto/duplicates";
 export type {
   CollisionPolicy,
+  DestinationPickKind,
   ItemIssue,
   ItemOutcome,
   OperationCapabilities,
@@ -113,6 +114,7 @@ export type {
   OperationState,
   OperationTone,
   PreviewItem,
+  QuarantineRootEntry,
   Recoverability,
 } from "./dto/operations";
 export {
@@ -123,7 +125,14 @@ export {
   isActiveOperation,
   removesOriginals,
 } from "./dto/operations";
-export type { AppSettings, PerformanceSettings, ScanDefaultSettings } from "./dto/settings";
+export type {
+  AppSettings,
+  OperationDefaults,
+  PerformanceSettings,
+  ScanDefaultSettings,
+  ShareQuarantine,
+  SmbQuarantineSettings,
+} from "./dto/settings";
 export { DEFAULT_APP_SETTINGS, PERFORMANCE_LIMITS } from "./dto/settings";
 export type {
   ExportOutcome,

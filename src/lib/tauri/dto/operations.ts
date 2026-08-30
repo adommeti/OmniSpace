@@ -152,6 +152,19 @@ export interface OperationCapabilities {
   suggestedQuarantineRoot?: string;
 }
 
+/** One quarantine prompt row (`resolve_quarantine_roots`): the items on one share or local drive. */
+export interface QuarantineRootEntry {
+  /** `\\server\share` (lowercase), or `null` for a local drive. */
+  share: string | null;
+  root: string;
+  /** No Settings entry covers this share; `root` is the suggestion. */
+  suggested: boolean;
+  items: OperationItemRef[];
+}
+
+/** `folder` opens a folder picker; `archive` a save dialog for a `.zip`. */
+export type DestinationPickKind = "folder" | "archive";
+
 export type OperationEventKind = "progress" | "state";
 
 export interface OperationEvent {
