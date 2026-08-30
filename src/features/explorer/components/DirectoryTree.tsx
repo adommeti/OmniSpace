@@ -9,7 +9,7 @@ import {
   Loader2,
   Search,
 } from "lucide-react";
-import { useCallback, useMemo, useState, type KeyboardEvent } from "react";
+import { useCallback, useMemo, useRef, useState, type KeyboardEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,6 +30,9 @@ import type { SizeMode } from "../workspace-state";
  * to `LIMITS.treeMaxLoaded`, after which the grid takes over. Nothing here ever
  * asks for a whole subtree.
  */
+/** Keystrokes closer together than this extend the type-ahead prefix. */
+const TYPEAHEAD_RESET_MS = 500;
+
 export function DirectoryTree({ className }: { className?: string }) {
   const { scan, state, setScope, drillToFiles } = useWorkspace();
   const sort = useMemo<SortSpec>(
@@ -61,6 +64,10 @@ export function DirectoryTree({ className }: { className?: string }) {
   // the user had actually been navigating - `null` means "nothing yet",
   // which falls back to the selected node in TreeNode.
   const [focusedId, setFocusedId] = useState<number | null>(null);
+  // Type-ahead buffer (WAI-ARIA treeview): characters typed in quick
+  // succession form one prefix; a pause starts a new one. A ref, not state -
+  // nothing renders from it.
+  const typeahead = useRef({ text: "", at: 0 });
 
   const toggle = useCallback(
     (id: number, open?: boolean) => {
@@ -137,7 +144,34 @@ export function DirectoryTree({ className }: { className?: string }) {
         event.preventDefault();
         item.click();
         break;
-      default:
+      default: {
+        // Type-ahead: a printable character jumps to the next visible node
+        // whose label starts with the typed prefix, case-insensitively,
+        // wrapping at the end. Modified keys are shortcuts, not typing.
+        if (event.key.length !== 1 || event.ctrlKey || event.metaKey || event.altKey) return;
+        event.preventDefault();
+        const now = Date.now();
+        const buffer = typeahead.current;
+        const key = event.key.toLowerCase();
+        const text = now - buffer.at < TYPEAHEAD_RESET_MS ? buffer.text + key : key;
+        typeahead.current = { text, at: now };
+        // The same character repeated cycles through its matches ("p", "p",
+        // "p"...) rather than looking for a node called "ppp".
+        const repeated = text.split("").every((c) => c === key);
+        const prefix = repeated ? key : text;
+        // A growing prefix keeps refining from the current node (so "ar"
+        // stays on "archive" reached via "a"); a fresh or repeated character
+        // searches from the node after it.
+        const start = repeated || text.length === 1 ? index + 1 : index;
+        for (let step = 0; step < items.length; step++) {
+          const i = (start + step) % items.length;
+          const label = items[i]!.dataset.label;
+          if (label !== undefined && label.toLowerCase().startsWith(prefix)) {
+            focusAt(i);
+            break;
+          }
+        }
+      }
     }
   };
 
@@ -277,6 +311,7 @@ function TreeNode({
         tabIndex={isFocusTarget ? 0 : -1}
         data-node-id={id}
         data-parent-id={parentId ?? ""}
+        data-label={label}
         aria-level={level}
         aria-expanded={isBranch ? isOpen : undefined}
         aria-selected={selected}
