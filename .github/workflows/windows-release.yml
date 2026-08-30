@@ -25,12 +25,6 @@ on:
   push:
     tags:
       - "v*"
-    # TEMPORARY, to be removed before this branch merges. `workflow_dispatch`
-    # only becomes available once the workflow file is on the default branch,
-    # so running it from the branch is the only way to prove the packaging path
-    # works before merging an untested pipeline.
-    branches:
-      - feat/windows-release-pipeline
 
 # One at a time. Every job here shares a single self-hosted machine and a single
 # CARGO_TARGET_DIR, and a cancelled bundle can leave a half-written installer
