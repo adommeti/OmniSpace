@@ -65,6 +65,23 @@ describe("mock backend: operation defaults", () => {
     ]);
   });
 
+  it("recognises the \\\\?\\UNC\\server\\share long-path form like the Rust share_of", async () => {
+    const saved = await backend().updateAppSettings(
+      withShares([
+        {
+          share: "\\\\?\\UNC\\fs04\\data",
+          root: "\\\\?\\UNC\\fs04\\data\\.omnispace-quarantine",
+        },
+      ]),
+    );
+    expect(saved.smbQuarantine.shares).toEqual([
+      {
+        share: "\\\\fs04\\data",
+        root: "\\\\?\\UNC\\fs04\\data\\.omnispace-quarantine",
+      },
+    ]);
+  });
+
   it("survives a stored row written before the operation fields existed", async () => {
     const storage = memoryStorage();
     const { operations: _o, smbQuarantine: _q, ...legacy } = DEFAULT_APP_SETTINGS;
@@ -76,6 +93,19 @@ describe("mock backend: operation defaults", () => {
 });
 
 describe("mock backend: quarantine roots", () => {
+  // No test skipped here for the drive-letter-casing fix (upper-casing the
+  // matched drive letter, falling back to the trimmed display path when there
+  // is neither a share nor a drive letter): every seeded scan and every path
+  // `startScans`/`validate` can produce already has an upper-cased drive
+  // letter (`parseWindowsPath` upper-cases it), so there is no reachable seam
+  // in this backend-level test file that feeds `resolveQuarantineRoots` a
+  // lowercase-drive `displayPath`. `MockQueryEngine`/`buildMockTree` (used
+  // directly in `mock-query.test.ts`) build their tree from a scan's
+  // `displayPath` too, so they don't offer a lower-level seam either without
+  // exposing the private `resolveQuarantineRoots` closure from `mock/index.ts`.
+  // The fix mirrors Rust's `suggested_root` for parity and safety, but is not
+  // independently exercised by a test today.
+
   async function items(b: ReturnType<typeof backend>, scanId: string, count: number) {
     const largest = await b.getLargestFiles({ scanId, limit: 20 });
     return largest.items

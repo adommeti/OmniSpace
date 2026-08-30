@@ -198,9 +198,12 @@ function isLocationList(v: unknown): v is SavedLocation[] {
   return Array.isArray(v) && v.every((l) => isRecord(l) && typeof l.locationId === "string");
 }
 
-/** `\\server\share` (lowercase) of a UNC path, else `null`. Mirrors `quarantine::share_of`. */
+/**
+ * `\\server\share` (lowercase) of a UNC path, else `null`. Mirrors
+ * `quarantine::share_of`, including the `\\?\UNC\server\share` long-path form.
+ */
 function shareOf(path: string): string | null {
-  const m = /^\\\\(?![?.])([^\\]+)\\([^\\]+)/.exec(path);
+  const m = /^(?:\\\\\?\\UNC\\|\\\\(?![?.]))([^\\]+)\\([^\\]+)/.exec(path);
   return m ? `\\\\${m[1]}\\${m[2]}`.toLowerCase() : null;
 }
 
@@ -215,7 +218,7 @@ function fullPathOrNull(value: string | null | undefined): string | null {
 }
 
 /** Same rules as `SmbQuarantineSettings::validated`: normalise, drop, last wins. */
-function normaliseShares(input: ShareQuarantine[] | undefined): ShareQuarantine[] {
+function normaliseShares(input: Partial<ShareQuarantine>[] | undefined): ShareQuarantine[] {
   const out: ShareQuarantine[] = [];
   for (const entry of input ?? []) {
     const share = shareOf(String(entry.share ?? "").trim());
@@ -352,7 +355,8 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       const [node] = query.nodesByIds(item.scanId, [item.nodeId]);
       if (!node) throw new Error("NODE_NOT_FOUND");
       const share = shareOf(node.displayPath);
-      const base = share ?? node.displayPath.match(/^[A-Za-z]:/)?.[0] ?? "";
+      const drive = node.displayPath.match(/^[A-Za-z]:/)?.[0].toUpperCase();
+      const base = share ?? drive ?? node.displayPath.replace(/\\+$/, "");
       const suggestion = `${base}\\.omnispace-quarantine`;
       const key = share ?? suggestion;
       const existing = out.find((e) => e.key === key);
