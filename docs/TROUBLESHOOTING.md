@@ -180,7 +180,9 @@ with stale information. Re-scan and retry.
 ### File operations are unavailable for a scan
 
 Imported scans are offline snapshots of another machine's filesystem, so
-operations are disabled for them entirely.
+operations are disabled for them entirely. Duplicate analysis still works —
+it only reads. You can still find duplicates in it. Rescan the location to
+lift the block.
 
 ### I need to undo an operation
 

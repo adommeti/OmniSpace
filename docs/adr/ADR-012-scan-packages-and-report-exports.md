@@ -199,8 +199,8 @@ explorer's disabled-operations explanation for an imported scan gains one
 sentence: "You can still find duplicates in it."
 
 **What changed elsewhere.** `PRD.md` AT-08 is amended, openly and in the
-same commit as this decision (2b3caac), from asking the round trip to
-reproduce "summary/filters/duplicate metadata" to: "Export a completed scan,
+same pull request as this decision (see PRD.md AT-08), from asking the round
+trip to reproduce "summary/filters/duplicate metadata" to: "Export a completed scan,
 delete its local app copy, import the exported package, re-run duplicates,
 and reproduce summary, filters and duplicate results." Decision 1's
 allowlist and the container format are unchanged — file operations on an

@@ -36,7 +36,7 @@ export interface SelectionSummary {
 
 export const EMPTY_SELECTION: Selection = new Map();
 
-export function memberKey(ref: OperationItemRef): MemberKey {
+function memberKey(ref: OperationItemRef): MemberKey {
   return `${ref.scanId}:${ref.nodeId}`;
 }
 
