@@ -1243,4 +1243,20 @@ fn preview_warns_when_every_copy_in_a_group_is_selected() {
     let plain = fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]);
     let preview = fx.state.operations.preview(plain).expect("preview");
     assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
+
+    // A Copy never removes an original, so the warning would be false there:
+    // it must not appear even when every member of a group is selected.
+    let mut copy_plan = fx.plan(
+        OperationKind::Copy {
+            destination: fx.out.to_string_lossy().into_owned(),
+        },
+        &["alpha.txt", "beta.txt"],
+    );
+    copy_plan.groups = vec![PlanGroup {
+        group_id: 1,
+        member_count: 2,
+        items: fx.refs(&["alpha.txt", "beta.txt"]),
+    }];
+    let preview = fx.state.operations.preview(copy_plan).expect("preview");
+    assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
 }

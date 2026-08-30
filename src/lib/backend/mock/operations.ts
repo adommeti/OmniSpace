@@ -406,7 +406,9 @@ export class MockOperationEngine {
       warnings.push("Permanently deleted items cannot be restored by OmniSpace or by Windows.");
     }
     const everyCopy = fullySelectedGroups(plan);
-    if (everyCopy > 0) warnings.push(everyCopySelectedWarning(everyCopy));
+    if (removesOriginals(plan.kind.kind) && everyCopy > 0) {
+      warnings.push(everyCopySelectedWarning(everyCopy));
+    }
     const scanIds = [...new Set(items.map((i) => i.scanId))];
     return {
       operationId,

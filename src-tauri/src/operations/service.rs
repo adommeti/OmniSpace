@@ -38,8 +38,8 @@ use super::api::{
 use super::archive::ArchiveBuilder;
 use super::fsops::{self, FileMutator};
 use super::plan::{
-    fully_selected_groups, resolve_items, OperationPlan, OperationPreview, PreviewItem,
-    Recoverability, ResolvedItem, MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
+    resolve_items, OperationPlan, OperationPreview, PreviewItem, Recoverability, ResolvedItem,
+    MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
 };
 use super::quarantine;
 use super::validate::{self, Rejection};
@@ -306,8 +306,8 @@ impl OperationManager {
                 "{unsupported} item(s) cannot take part in this operation"
             ));
         }
-        let every_copy = fully_selected_groups(plan);
-        if every_copy > 0 {
+        let every_copy = plan.fully_selected_groups();
+        if plan.kind.removes_originals() && every_copy > 0 {
             warnings.push(every_copy_selected_warning(every_copy));
         }
 
@@ -913,7 +913,8 @@ fn preview_issue_message(issue: ItemIssue) -> String {
 
 /// Spec §4 "all-copies warning": the selection covers every member of `groups`
 /// duplicate groups. A warning, never a refusal — deleting every copy is a
-/// legitimate choice, it just deserves to be said out loud (FR-903).
+/// legitimate choice, it just deserves to be said out loud (FR-903). TS twin:
+/// `everyCopySelectedWarning` in `src/lib/tauri/dto/operations.ts`.
 fn every_copy_selected_warning(groups: u64) -> String {
     let noun = if groups == 1 {
         "duplicate group is"

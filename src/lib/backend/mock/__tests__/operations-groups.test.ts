@@ -31,6 +31,17 @@ describe("fullySelectedGroups", () => {
     expect(fullySelectedGroups({ items: plan.items })).toBe(0);
   });
 
+  it("counts two entries sharing the same groupId once", () => {
+    const plan: Pick<OperationPlan, "items" | "groups"> = {
+      items: [ref(1), ref(2)],
+      groups: [
+        { groupId: 20, memberCount: 1, items: [ref(1)] },
+        { groupId: 20, memberCount: 1, items: [ref(2)] },
+      ],
+    };
+    expect(fullySelectedGroups(plan)).toBe(1);
+  });
+
   it("words the warning like the Rust service", () => {
     expect(everyCopySelectedWarning(1)).toBe(
       "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is.",
@@ -66,6 +77,25 @@ describe("mock preview", () => {
       initiatedBy: "test",
     });
     expect(without.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+    backend.dispose();
+  });
+
+  it("stays silent for a Copy, which never removes an original", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 2);
+    expect(files.length).toBe(2);
+    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+
+    const preview = await backend.previewOperation({
+      kind: { kind: "copy", destination: "C:\\out" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+      groups: [{ groupId: 1, memberCount: 2, items }],
+    });
+    expect(preview.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
     backend.dispose();
   });
 });
