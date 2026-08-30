@@ -155,6 +155,15 @@ export function parseWindowsPath(input: string): PathValidation {
   return fail("RELATIVE", "Enter an absolute path such as D:\\Data or \\\\server\\share.");
 }
 
+/**
+ * `\\server\share` (lowercase) of a UNC path, else `null`. Mirrors
+ * `quarantine::share_of`, including the `\\?\UNC\server\share` long-path form.
+ */
+export function shareOf(path: string): string | null {
+  const m = /^(?:\\\\\?\\UNC\\|\\\\(?![?.]))([^\\]+)\\([^\\]+)/.exec(path);
+  return m ? `\\\\${m[1]}\\${m[2]}`.toLowerCase() : null;
+}
+
 /** Validate a single exclusion pattern (path prefix or glob). */
 export function validateExclusion(pattern: string): string | null {
   const trimmed = pattern.trim();

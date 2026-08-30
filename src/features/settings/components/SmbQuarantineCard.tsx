@@ -9,19 +9,25 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { usePickDestination } from "@/features/operations/hooks";
 import type { ShareQuarantine } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
+import { shareOf } from "@/lib/validation/paths";
 
 import { useAppSettings, useUpdateAppSettings } from "../hooks";
 
-/** Rows the user typed that are not (share, root)-equal to any saved row. */
+/** Blank rows are noise the user added and never filled in, not a failure. */
+function submittedRows(rows: ShareQuarantine[]): ShareQuarantine[] {
+  return rows.filter((r) => r.share.trim() !== "" || r.root.trim() !== "");
+}
+
+/**
+ * Rows the user typed that the backend did not keep verbatim — either the
+ * share/root didn't normalise to a valid same-share pair, or a later row with
+ * the same share (backend's `share_of`) collapsed this one (last root wins).
+ */
 function droppedCount(submitted: ShareQuarantine[], saved: ShareQuarantine[]): number {
-  return submitted.filter(
-    (row) =>
-      !saved.some(
-        (s) =>
-          s.share === row.share.trim().replace(/\\+$/, "").toLowerCase() &&
-          s.root === row.root.trim(),
-      ),
-  ).length;
+  return submitted.filter((row) => {
+    const share = shareOf(row.share.trim());
+    return !(share !== null && saved.some((s) => s.share === share && s.root === row.root.trim()));
+  }).length;
 }
 
 /**
@@ -42,17 +48,22 @@ export function SmbQuarantineCard() {
   const dirty =
     settings.data !== undefined &&
     rows !== null &&
-    JSON.stringify(rows) !== JSON.stringify(settings.data.smbQuarantine.shares);
+    JSON.stringify(submittedRows(rows)) !== JSON.stringify(settings.data.smbQuarantine.shares);
+
+  // Any further edit invalidates the last save's dropped-count report.
+  const applyEdits = (next: ShareQuarantine[]) => {
+    setEdits(next);
+    setDropped(0);
+  };
 
   const setRow = (index: number, patch: Partial<ShareQuarantine>) => {
     if (!rows) return;
-    setEdits(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+    applyEdits(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   };
 
   const save = () => {
     if (!settings.data || !rows) return;
-    // Blank rows are noise the user added and never filled in, not a failure.
-    const submitted = rows.filter((r) => r.share.trim() !== "" || r.root.trim() !== "");
+    const submitted = submittedRows(rows);
     update.mutate(
       { ...settings.data, smbQuarantine: { shares: submitted } },
       {
@@ -158,7 +169,7 @@ export function SmbQuarantineCard() {
                           variant="ghost"
                           size="icon"
                           aria-label={`Remove share ${index + 1}`}
-                          onClick={() => setEdits(rows.filter((_, i) => i !== index))}
+                          onClick={() => applyEdits(rows.filter((_, i) => i !== index))}
                         >
                           <X aria-hidden="true" />
                         </Button>
@@ -172,19 +183,19 @@ export function SmbQuarantineCard() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setEdits([...rows, { share: "", root: "" }])}
+                onClick={() => applyEdits([...rows, { share: "", root: "" }])}
               >
                 <Plus aria-hidden="true" /> Add share
               </Button>
             </div>
 
-            {dropped > 0 && (
-              <p role="status" className="text-warning-foreground dark:text-warning text-xs">
-                {dropped === 1
-                  ? "1 entry was not saved: folder is not on the share"
-                  : `${dropped} entries were not saved: folder is not on the share`}
-              </p>
-            )}
+            <p role="status" className="text-warning-foreground dark:text-warning text-xs">
+              {dropped === 0
+                ? ""
+                : dropped === 1
+                  ? "1 entry was not saved: folder not on the share, or a duplicate share"
+                  : `${dropped} entries were not saved: folder not on the share, or a duplicate share`}
+            </p>
             {pick.isError && <ErrorState compact error={toAppError(pick.error)} />}
             {update.isError && (
               <ErrorState compact error={toAppError(update.error)} onRetry={save} />

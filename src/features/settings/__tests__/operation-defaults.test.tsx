@@ -147,10 +147,65 @@ describe("Settings: SMB quarantine", () => {
     await user.type(screen.getByRole("textbox", { name: "Quarantine folder 3" }), "relative");
     await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
 
-    const status = await screen.findByText("2 entries were not saved: folder is not on the share");
+    const status = await screen.findByText(
+      "2 entries were not saved: folder not on the share, or a duplicate share",
+    );
     expect(status).toHaveAttribute("role", "status");
     expect(screen.getAllByRole("textbox", { name: /^Share \d$/ })).toHaveLength(1);
     expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
+  });
+
+  it("normalises a share value with extra UNC components the way the backend does", async () => {
+    const user = userEvent.setup();
+    const backend = setup(<SmbQuarantineCard />);
+    await user.click(await screen.findByRole("button", { name: "Add share" }));
+    await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\FS01\\Eng\\sub");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q",
+    );
+    await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/entry was not saved|entries were not saved/),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
+    expect((await backend.getAppSettings()).smbQuarantine.shares).toEqual([
+      { share: "\\\\fs01\\eng", root: "\\\\fs01\\eng\\q" },
+    ]);
+  });
+
+  it("reports a duplicate share as one dropped entry and keeps the last root", async () => {
+    const user = userEvent.setup();
+    const backend = setup(<SmbQuarantineCard />);
+    await screen.findByRole("button", { name: "Add share" });
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.click(screen.getByRole("button", { name: "Add share" }));
+    await user.type(screen.getByRole("textbox", { name: "Share 1" }), "\\\\fs01\\eng");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 1" }),
+      "\\\\fs01\\eng\\q1",
+    );
+    await user.type(screen.getByRole("textbox", { name: "Share 2" }), "\\\\fs01\\eng");
+    await user.type(
+      screen.getByRole("textbox", { name: "Quarantine folder 2" }),
+      "\\\\fs01\\eng\\q2",
+    );
+    await user.click(screen.getByRole("button", { name: "Save SMB quarantine" }));
+
+    expect(
+      await screen.findByText(
+        "1 entry was not saved: folder not on the share, or a duplicate share",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole("textbox", { name: /^Share \d$/ })).toHaveLength(1);
+    expect(screen.getByRole("textbox", { name: "Share 1" })).toHaveValue("\\\\fs01\\eng");
+    expect(screen.getByRole("textbox", { name: "Quarantine folder 1" })).toHaveValue(
+      "\\\\fs01\\eng\\q2",
+    );
+    expect((await backend.getAppSettings()).smbQuarantine.shares).toEqual([
+      { share: "\\\\fs01\\eng", root: "\\\\fs01\\eng\\q2" },
+    ]);
   });
 
   it("fills a folder from the picker", async () => {

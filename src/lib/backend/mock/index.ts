@@ -31,7 +31,7 @@ import {
   MAX_DENIED_PATHS,
   PERFORMANCE_LIMITS,
 } from "@/lib/tauri";
-import { parseWindowsPath, validateExclusion } from "@/lib/validation/paths";
+import { parseWindowsPath, shareOf, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
 import { MockAiEngine } from "./ai";
@@ -196,15 +196,6 @@ function isSettings(v: unknown): v is AppSettings {
 
 function isLocationList(v: unknown): v is SavedLocation[] {
   return Array.isArray(v) && v.every((l) => isRecord(l) && typeof l.locationId === "string");
-}
-
-/**
- * `\\server\share` (lowercase) of a UNC path, else `null`. Mirrors
- * `quarantine::share_of`, including the `\\?\UNC\server\share` long-path form.
- */
-function shareOf(path: string): string | null {
-  const m = /^(?:\\\\\?\\UNC\\|\\\\(?![?.]))([^\\]+)\\([^\\]+)/.exec(path);
-  return m ? `\\\\${m[1]}\\${m[2]}`.toLowerCase() : null;
 }
 
 /** UNC, drive-rooted or POSIX-absolute. Mirrors `settings::is_full_path`. */
