@@ -197,6 +197,43 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     expect(window.localStorage.getItem("omnispace.files.columns.v1")).toContain('"createdAt":true');
   });
 
+  it("keeps the selection bar visible and clearable after paging away from the selected rows", async () => {
+    installMatchMedia(1920);
+    const { backend } = seededBackend();
+    const user = userEvent.setup();
+    renderApp(backend, "#/scans/scan-completed-01/files");
+    const grid = await screen.findByRole("grid", { name: "Files" });
+    await waitFor(() =>
+      expect(grid.querySelectorAll('[role="row"][data-index]').length).toBeGreaterThan(3),
+    );
+
+    // Shrink the page so the seed's synthetic tree spans more than one page.
+    await user.selectOptions(screen.getByLabelText("Rows per page"), "100");
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled());
+
+    const firstRow = grid.querySelector<HTMLElement>('[role="row"][data-index="0"]')!;
+    firstRow.focus();
+    await user.keyboard(" ");
+    expect(firstRow).toHaveAttribute("aria-selected", "true");
+    const bar = await screen.findByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText(/^1 selected/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    // Proof the page actually changed, without depending on the exact page count.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled(),
+    );
+
+    // The selection is off screen now (none of its rows are on this page),
+    // but the bar must stay mounted and its Clear button must still work.
+    const barAfterPaging = screen.getByRole("region", { name: "Selection actions" });
+    expect(within(barAfterPaging).getByText("1 selected")).toBeInTheDocument();
+    await user.click(within(barAfterPaging).getByRole("button", { name: /clear/i }));
+    await waitFor(() =>
+      expect(screen.queryByRole("region", { name: "Selection actions" })).not.toBeInTheDocument(),
+    );
+  });
+
   it("tree roving tabIndex follows the last-focused node, not the workspace scope", async () => {
     installMatchMedia(1920);
     const { backend } = seededBackend();

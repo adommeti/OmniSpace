@@ -306,6 +306,10 @@ impl OperationManager {
                 "{unsupported} item(s) cannot take part in this operation"
             ));
         }
+        let every_copy = plan.fully_selected_groups();
+        if plan.kind.removes_originals() && every_copy > 0 {
+            warnings.push(every_copy_selected_warning(every_copy));
+        }
 
         OperationPreview {
             operation_id: operation_id.clone(),
@@ -485,7 +489,10 @@ impl OperationManager {
                     .with_details(err.to_string()),
             );
         }
-        self.get(&id)
+        // The `Running` snapshot journaled above, not a re-read: the worker
+        // is already running, and a subscriber acting on its terminal event
+        // may have deleted the row before a read here would reach it.
+        Ok(record)
     }
 
     /// Give back an admission slot reserved by [`Self::execute`] that never
@@ -905,6 +912,21 @@ fn preview_issue_message(issue: ItemIssue) -> String {
         ItemIssue::Unsupported => "This item cannot take part in this operation".into(),
         other => format!("{other:?}"),
     }
+}
+
+/// Spec §4 "all-copies warning": the selection covers every member of `groups`
+/// duplicate groups. A warning, never a refusal — deleting every copy is a
+/// legitimate choice, it just deserves to be said out loud (FR-903). TS twin:
+/// `everyCopySelectedWarning` in `src/lib/tauri/dto/operations.ts`.
+fn every_copy_selected_warning(groups: u64) -> String {
+    let noun = if groups == 1 {
+        "duplicate group"
+    } else {
+        "duplicate groups"
+    };
+    format!(
+        "Every copy in {groups} {noun} is selected. Nothing of those files would stay where it is."
+    )
 }
 
 fn missing_destination() -> Rejection {

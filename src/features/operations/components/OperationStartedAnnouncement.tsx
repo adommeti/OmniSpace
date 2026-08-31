@@ -11,13 +11,14 @@ import { useLastStartedOperation, useOperation } from "../hooks";
  * Names the operation a confirmed batch just started and says where to watch
  * it. Before this existed, confirming a batch from the scan workspace
  * (`SelectionOperations` in `FilesView`) gave no feedback at all: its
- * `onCompleted` just cleared the selection, and progress was visible only to
+ * `onStarted` just cleared the selection, and progress was visible only to
  * a user who happened to navigate to the Operations page — a dead end for
  * keyboard and screen-reader users (UX_SPEC §16).
  *
  * Mounted once at the app root (`AppProviders`), not inside the selection
- * toolbar that started the operation: that toolbar unmounts the instant the
- * batch is accepted (`onCompleted` clears the selection in the same render),
+ * toolbar that started the operation: that toolbar unmounts as soon as the
+ * last plan is accepted (`onStarted` clears the selection in that render —
+ * for a multi-share quarantine, after the final share),
  * so anything nested inside it would be created and destroyed in a single
  * commit and never reach the accessibility tree. Reading `useOperation` here
  * — off the Operations route — is also what proves the progress figure keeps

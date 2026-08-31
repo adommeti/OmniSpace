@@ -1006,7 +1006,7 @@ Same-size nonduplicates are rejected; exact duplicates form confirmed groups; ca
 
 ### AT-08 Import/export
 
-Export a completed scan, delete its local app copy, import exported package, and reproduce summary/filters/duplicate metadata.
+Export a completed scan, delete its local app copy, import the exported package, re-run duplicates, and reproduce summary, filters and duplicate results.
 
 ### AT-09 Malicious import
 

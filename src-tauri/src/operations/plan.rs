@@ -32,6 +32,18 @@ pub struct OperationItemRef {
     pub node_id: NodeId,
 }
 
+/// One duplicate group the selection touches (duplicates view only).
+///
+/// Carries the group's total member count and the selected refs that belong
+/// to it, so the preview can say "every copy in k group(s) is selected".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanGroup {
+    pub group_id: i64,
+    pub member_count: u64,
+    pub items: Vec<OperationItemRef>,
+}
+
 /// A complete, typed request. Everything the service needs to preview and then
 /// execute the same operation twice over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,9 +56,45 @@ pub struct OperationPlan {
     /// Which UI affordance started this, for the journal (PRD FR-906).
     #[serde(default)]
     pub initiated_by: String,
+    /// Duplicate groups the items came from; empty for every other view.
+    #[serde(default)]
+    pub groups: Vec<PlanGroup>,
 }
 
 impl OperationPlan {
+    /// How many distinct duplicate groups in `self.groups` have every member
+    /// inside `self.items`.
+    ///
+    /// A group's refs that are not in `self.items` are simply ignored, so a
+    /// stale selection cannot make a group look more complete than it is.
+    /// `member_count` itself is taken on trust — a client could send a wrong
+    /// one — which is acceptable because the result only ever produces a
+    /// warning, never a refusal. Two groups sharing the same `group_id` count
+    /// once. TS twin: `fullySelectedGroups` in
+    /// `src/lib/tauri/dto/operations.ts`.
+    pub fn fully_selected_groups(&self) -> u64 {
+        fn key(i: &OperationItemRef) -> (&str, i64) {
+            (i.scan_id.as_str(), i.node_id.0)
+        }
+        let selected: BTreeSet<(&str, i64)> = self.items.iter().map(key).collect();
+        self.groups
+            .iter()
+            .filter(|g| g.member_count > 0)
+            .filter(|g| {
+                let in_plan = g
+                    .items
+                    .iter()
+                    .map(key)
+                    .filter(|k| selected.contains(k))
+                    .collect::<BTreeSet<_>>()
+                    .len() as u64;
+                in_plan >= g.member_count
+            })
+            .map(|g| g.group_id)
+            .collect::<BTreeSet<i64>>()
+            .len() as u64
+    }
+
     pub fn validated(self) -> AppResult<Self> {
         if self.items.is_empty() {
             return Err(AppError::validation(
@@ -445,7 +493,79 @@ mod tests {
                 .collect(),
             collision_policy: CollisionPolicy::Skip,
             initiated_by: "test".into(),
+            groups: Vec::new(),
         }
+    }
+
+    fn refs(scan: &str, ids: &[i64]) -> Vec<OperationItemRef> {
+        ids.iter()
+            .map(|id| OperationItemRef {
+                scan_id: ScanId::new(scan),
+                node_id: NodeId(*id),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn counts_groups_whose_every_member_is_in_the_plan() {
+        let mut plan = plan(OperationKind::PermanentDelete, 4); // scan-1, nodes 1..=4
+        plan.groups = vec![
+            // every member selected
+            PlanGroup {
+                group_id: 10,
+                member_count: 2,
+                items: refs("scan-1", &[1, 2]),
+            },
+            // two of three selected
+            PlanGroup {
+                group_id: 11,
+                member_count: 3,
+                items: refs("scan-1", &[3, 4]),
+            },
+            // claims two selected, but node 9 is not in the plan: not fully selected
+            PlanGroup {
+                group_id: 12,
+                member_count: 2,
+                items: refs("scan-1", &[4, 9]),
+            },
+            // degenerate group is never "fully selected"
+            PlanGroup {
+                group_id: 13,
+                member_count: 0,
+                items: Vec::new(),
+            },
+            // same node ids, but a different scan: never matches this plan's items
+            PlanGroup {
+                group_id: 14,
+                member_count: 2,
+                items: refs("scan-2", &[1, 2]),
+            },
+            // the same ref listed twice does not inflate the count past 1
+            PlanGroup {
+                group_id: 15,
+                member_count: 2,
+                items: refs("scan-1", &[1, 1]),
+            },
+        ];
+        assert_eq!(plan.fully_selected_groups(), 1);
+
+        plan.groups.clear();
+        assert_eq!(plan.fully_selected_groups(), 0);
+
+        // Two entries under the same group_id, both fully selected: counted once.
+        plan.groups = vec![
+            PlanGroup {
+                group_id: 20,
+                member_count: 1,
+                items: refs("scan-1", &[1]),
+            },
+            PlanGroup {
+                group_id: 20,
+                member_count: 1,
+                items: refs("scan-1", &[2]),
+            },
+        ];
+        assert_eq!(plan.fully_selected_groups(), 1);
     }
 
     #[test]

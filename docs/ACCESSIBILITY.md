@@ -138,6 +138,30 @@ scrolling.
 | Ctrl/Cmd+A        | Select all rows on the page                      |
 | Escape            | Clear selection                                  |
 
+### Selection action bar (Files grid and Duplicates)
+
+`role="region"` labelled "Selection actions", mounted only while something is
+selected, so landmark navigation reaches it directly. Its first appearance is
+spoken through a polite `role="status"` region that starts empty and is filled
+in an effect ("Selection actions available.") — the same mount-empty rule as
+the route announcer. The summary text ("N selected across M groups · size") is
+plain text, not a live region, so ticking a fifth row is not read out as a
+whole sentence each time.
+
+### Duplicate group members
+
+Each member row carries one Radix checkbox named "Select <file name>". No
+control selects more than one row: there is no select-all at group or run
+level and nothing is checked on load (PRD FR-805).
+
+| Key   | Behaviour                                     |
+| ----- | --------------------------------------------- |
+| Tab   | Moves between member checkboxes and the pager |
+| Space | Toggles the focused member                    |
+
+The group header shows "k of n selected" as text; when every member is
+selected a `role="note"` under the header says so. Neither is a live region.
+
 ### Dialogs and batch operations
 
 Every modal is Radix-backed (`components/ui/dialog.tsx`, `sheet.tsx`), so focus

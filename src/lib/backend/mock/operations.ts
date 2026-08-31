@@ -16,7 +16,7 @@ import type {
   PreviewItem,
   Recoverability,
 } from "@/lib/tauri";
-import { removesOriginals } from "@/lib/tauri";
+import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";
 
 /** What the mock needs from the scan side to resolve a selection. */
 export interface MockOperationSource {
@@ -404,6 +404,10 @@ export class MockOperationEngine {
     }
     if (plan.kind.kind === "permanentDelete") {
       warnings.push("Permanently deleted items cannot be restored by OmniSpace or by Windows.");
+    }
+    const everyCopy = fullySelectedGroups(plan);
+    if (removesOriginals(plan.kind.kind) && everyCopy > 0) {
+      warnings.push(everyCopySelectedWarning(everyCopy));
     }
     const scanIds = [...new Set(items.map((i) => i.scanId))];
     return {

@@ -108,6 +108,7 @@ export type {
   OperationKind,
   OperationKindId,
   OperationPlan,
+  OperationPlanGroup,
   OperationPreview,
   OperationProgress,
   OperationRecord,
@@ -122,6 +123,8 @@ export {
   DEFAULT_COLLISION_POLICY,
   OPERATION_LABELS,
   OPERATION_TONE,
+  everyCopySelectedWarning,
+  fullySelectedGroups,
   isActiveOperation,
   removesOriginals,
 } from "./dto/operations";

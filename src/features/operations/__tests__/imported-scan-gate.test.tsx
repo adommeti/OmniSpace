@@ -34,7 +34,7 @@ describe("SelectionOperations gating", () => {
     );
 
     expect(screen.queryByRole("group", { name: "File operations" })).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent(/offline snapshot/i);
+    expect(screen.getByText(/offline snapshot/i)).toBeInTheDocument();
     backend.dispose();
   });
 

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import { ErrorState } from "@/components/states";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { IMPORTED_SCAN_DISABLED_REASON, SelectionOperations } from "@/features/operations";
 import { useScans } from "@/features/scans/hooks";
 import type { DuplicateRunConfig } from "@/lib/tauri";
 import { isActiveDuplicateRun, toAppError } from "@/lib/tauri";
@@ -19,10 +20,13 @@ import {
   useDuplicateRuns,
   useStartDuplicateRun,
 } from "./hooks";
+import { firstMember, summarize, toItems, toPlanGroups, useDuplicateSelection } from "./selection";
 
 /**
  * Duplicate workspace (UX_SPEC §10): choose scopes, run the staged analysis,
- * read the confirmed groups and what could be recovered.
+ * read the confirmed groups and what could be recovered. Members are picked
+ * by hand, one at a time; the bottom bar then acts on the selection with the
+ * explorer's own operations (copy, move, quarantine, delete, …).
  *
  * Two things this screen deliberately does not do: start on its own, and
  * nominate a copy for deletion.
@@ -43,6 +47,28 @@ export function DuplicatesPage() {
     pinnedRunId !== null && list.some((r) => r.runId === pinnedRunId)
       ? pinnedRunId
       : (list[0]?.runId ?? null);
+
+  const { selection, toggle, clear } = useDuplicateSelection(selectedRunId);
+  const summary = useMemo(() => summarize(selection), [selection]);
+  const items = useMemo(() => toItems(selection), [selection]);
+  const planGroups = useMemo(() => toPlanGroups(selection), [selection]);
+  // Imported scans are read-only for file operations (ADR-012); a duplicate
+  // run only reads, so the selection is offered but its actions are blocked.
+  const importedScanIds = useMemo(
+    () => new Set((scans.data ?? []).filter((s) => s.source === "imported").map((s) => s.scanId)),
+    [scans.data],
+  );
+  const touchesImported = items.some((item) => importedScanIds.has(item.scanId));
+  // Fail closed: if the scan list could not be loaded, there is no way to
+  // tell whether the selection touches an imported (read-only) snapshot, so
+  // file operations stay blocked rather than silently allowed.
+  const disabledReason = scans.isError
+    ? "the scan list could not be loaded, so the offline-snapshot check cannot be made — retry above"
+    : scans.data === undefined
+      ? "the scan list is still loading, so the offline-snapshot check cannot be made yet"
+      : touchesImported
+        ? IMPORTED_SCAN_DISABLED_REASON
+        : undefined;
 
   const run = useDuplicateRun(selectedRunId);
   const active = list.some(isActiveDuplicateRun);
@@ -117,9 +143,28 @@ export function DuplicatesPage() {
             onCancel={() => cancel.mutate(current.runId)}
             onDelete={() => remove.mutate(current.runId)}
           />
-          <GroupsView runId={current.runId} ready={ready} />
+          <GroupsView
+            runId={current.runId}
+            ready={ready}
+            selection={selection}
+            onToggleMember={toggle}
+          />
           <FailuresView runId={current.runId} ready={ready} />
         </>
+      )}
+
+      {summary.count > 0 && (
+        <SelectionOperations
+          items={items}
+          groups={planGroups}
+          initiatedBy="Duplicates selection"
+          contextPath={firstMember(selection)?.displayPath}
+          selectedBytes={summary.bytes}
+          groupCount={summary.groups}
+          onClear={clear}
+          onStarted={clear}
+          disabledReason={disabledReason}
+        />
       )}
     </div>
   );

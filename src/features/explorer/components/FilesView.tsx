@@ -1,5 +1,5 @@
 import type { ColumnVisibilityState, RowSelectionState } from "@tanstack/react-table";
-import { ChevronLeft, ChevronRight, Columns3, Rows3, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, Columns3, Rows3 } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { EmptyState, ErrorState } from "@/components/states";
@@ -13,7 +13,7 @@ import type { NodeEntry, PageRequest } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
-import { SelectionOperations } from "@/features/operations";
+import { IMPORTED_SCAN_DISABLED_REASON, SelectionOperations } from "@/features/operations";
 
 import {
   COLUMN_LABELS,
@@ -258,37 +258,6 @@ function FilesSection({
 
   return (
     <>
-      {selectedIds.length > 0 && (
-        <div
-          role="status"
-          className="bg-secondary text-secondary-foreground flex flex-wrap items-center gap-2 rounded-md px-3 py-1.5 text-xs"
-        >
-          <span className="font-medium">
-            {formatCount(selectedIds.length)} selected
-            {selectedRows.length > 0 && ` · ${formatBytes(selectedBytes)} logical`}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="ml-auto h-7"
-            onClick={() => setSelection({})}
-          >
-            <X aria-hidden="true" /> Clear
-          </Button>
-          <div className="basis-full" />
-          <SelectionOperations
-            items={selectedItems}
-            initiatedBy="Scan workspace selection"
-            contextPath={selectedRows[0]?.node.displayPath}
-            onCompleted={() => setSelection({})}
-            disabledReason={
-              scan.source === "imported"
-                ? "it's an offline snapshot — its paths must be revalidated against this machine's live filesystem before anything can be moved, copied or deleted. Rescan this location to do that."
-                : undefined
-            }
-          />
-        </div>
-      )}
       <FilesGrid
         rows={rows}
         sort={state.sort}
@@ -302,6 +271,18 @@ function FilesSection({
         loading={loading}
         className={cn(loading && "opacity-80")}
       />
+      {selectedIds.length > 0 && (
+        <SelectionOperations
+          items={selectedItems}
+          initiatedBy="Scan workspace selection"
+          contextPath={selectedRows[0]?.node.displayPath}
+          selectedBytes={selectedRows.length > 0 ? selectedBytes : undefined}
+          selectedCount={selectedIds.length}
+          onClear={() => setSelection({})}
+          onStarted={() => setSelection({})}
+          disabledReason={scan.source === "imported" ? IMPORTED_SCAN_DISABLED_REASON : undefined}
+        />
+      )}
     </>
   );
 }

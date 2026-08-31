@@ -1,0 +1,110 @@
+import { describe, expect, it } from "vitest";
+
+import { MOCK_NOW, createMockBackend } from "@/lib/backend";
+import { memoryStorage } from "@/lib/backend/mock/storage";
+import type { OperationItemRef, OperationPlan } from "@/lib/tauri";
+import { everyCopySelectedWarning, fullySelectedGroups } from "@/lib/tauri";
+
+function mock() {
+  return createMockBackend({
+    tickMs: null,
+    latencyMs: 0,
+    now: () => MOCK_NOW,
+    storage: memoryStorage(),
+  });
+}
+
+const ref = (nodeId: number): OperationItemRef => ({ scanId: "scan-completed-01", nodeId });
+
+describe("fullySelectedGroups", () => {
+  it("counts only groups whose every member is in the plan", () => {
+    const plan: Pick<OperationPlan, "items" | "groups"> = {
+      items: [ref(1), ref(2), ref(3)],
+      groups: [
+        { groupId: 10, memberCount: 2, items: [ref(1), ref(2)] },
+        { groupId: 11, memberCount: 3, items: [ref(3)] },
+        { groupId: 12, memberCount: 1, items: [ref(99)] },
+        { groupId: 13, memberCount: 0, items: [] },
+        {
+          groupId: 14,
+          memberCount: 2,
+          items: [
+            { scanId: "scan-other", nodeId: 1 },
+            { scanId: "scan-other", nodeId: 2 },
+          ],
+        },
+        { groupId: 15, memberCount: 2, items: [ref(1), ref(1)] },
+      ],
+    };
+    expect(fullySelectedGroups(plan)).toBe(1);
+    expect(fullySelectedGroups({ items: plan.items })).toBe(0);
+  });
+
+  it("counts two entries sharing the same groupId once", () => {
+    const plan: Pick<OperationPlan, "items" | "groups"> = {
+      items: [ref(1), ref(2)],
+      groups: [
+        { groupId: 20, memberCount: 1, items: [ref(1)] },
+        { groupId: 20, memberCount: 1, items: [ref(2)] },
+      ],
+    };
+    expect(fullySelectedGroups(plan)).toBe(1);
+  });
+
+  it("words the warning like the Rust service", () => {
+    expect(everyCopySelectedWarning(1)).toBe(
+      "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is.",
+    );
+    expect(everyCopySelectedWarning(2)).toBe(
+      "Every copy in 2 duplicate groups is selected. Nothing of those files would stay where it is.",
+    );
+  });
+});
+
+describe("mock preview", () => {
+  it("warns when every copy in a group is selected, and stays silent otherwise", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 2);
+    expect(files.length).toBe(2);
+    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+
+    const withGroups = await backend.previewOperation({
+      kind: { kind: "permanentDelete" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+      groups: [{ groupId: 1, memberCount: 2, items }],
+    });
+    expect(withGroups.warnings).toContain(everyCopySelectedWarning(1));
+
+    const without = await backend.previewOperation({
+      kind: { kind: "permanentDelete" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(without.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+    backend.dispose();
+  });
+
+  it("stays silent for a Copy, which never removes an original", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 2);
+    expect(files.length).toBe(2);
+    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+
+    const preview = await backend.previewOperation({
+      kind: { kind: "copy", destination: "C:\\out" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+      groups: [{ groupId: 1, memberCount: 2, items }],
+    });
+    expect(preview.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+    backend.dispose();
+  });
+});

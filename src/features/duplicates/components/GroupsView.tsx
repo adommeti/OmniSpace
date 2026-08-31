@@ -6,23 +6,26 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatBytes } from "@/lib/formatting/bytes";
 import { formatCount } from "@/lib/formatting/number";
-import type { DuplicateGroup, PageRequest } from "@/lib/tauri";
+import type { DuplicateFile, DuplicateGroup, PageRequest } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
 
 import { DUPLICATE_LIMITS, useDuplicateGroups } from "../hooks";
+import { isFullySelected, selectedInGroup, type Selection } from "../selection";
 import { GroupMembers } from "./GroupMembers";
 
 interface GroupsViewProps {
   runId: string;
   /** Results only settle once the analysis has finished. */
   ready: boolean;
+  selection: Selection;
+  onToggleMember: (file: DuplicateFile, memberCount: number) => void;
 }
 
 /**
  * Confirmed groups, largest recoverable first, one page at a time. Members are
  * fetched only for the group the user opens.
  */
-export function GroupsView({ runId, ready }: GroupsViewProps) {
+export function GroupsView({ runId, ready, selection, onToggleMember }: GroupsViewProps) {
   const [pageIndex, setPageIndex] = useState(0);
   const [openGroup, setOpenGroup] = useState<number | null>(null);
   const page: PageRequest = {
@@ -80,6 +83,10 @@ export function GroupsView({ runId, ready }: GroupsViewProps) {
             onToggle={() =>
               setOpenGroup((current) => (current === group.groupId ? null : group.groupId))
             }
+            selected={selectedInGroup(selection, group.groupId)}
+            allCopies={isFullySelected(selection, group.groupId)}
+            selection={selection}
+            onToggleMember={onToggleMember}
           />
         ))}
       </ul>
@@ -117,13 +124,22 @@ function GroupRow({
   group,
   open,
   onToggle,
+  selected,
+  allCopies,
+  selection,
+  onToggleMember,
 }: {
   runId: string;
   group: DuplicateGroup;
   open: boolean;
   onToggle: () => void;
+  selected: number;
+  allCopies: boolean;
+  selection: Selection;
+  onToggleMember: (file: DuplicateFile, memberCount: number) => void;
 }) {
   const panelId = `dup-group-${group.groupId}`;
+  const noteId = `dup-group-${group.groupId}-note`;
   return (
     <li>
       <button
@@ -131,6 +147,7 @@ function GroupRow({
         onClick={onToggle}
         aria-expanded={open}
         aria-controls={panelId}
+        aria-describedby={allCopies ? noteId : undefined}
         className="hover:bg-accent flex w-full items-center gap-2 px-3 py-2 text-left text-sm"
       >
         {open ? (
@@ -146,14 +163,35 @@ function GroupRow({
             {group.contentHash.slice(0, 16)}…{group.verified && " · byte-verified"}
           </span>
         </span>
+        {selected > 0 && (
+          <span className="bg-secondary text-secondary-foreground shrink-0 rounded-full px-2 py-0.5 text-xs tabular-nums">
+            {formatCount(selected)} of {formatCount(group.memberCount)} selected
+          </span>
+        )}
         <span className="shrink-0 text-right text-xs tabular-nums">
           <span className="block font-medium">{formatBytes(group.redundantBytes)}</span>
           <span className="text-muted-foreground block">recoverable</span>
         </span>
       </button>
+      {allCopies && (
+        <p
+          id={noteId}
+          role="note"
+          className="text-warning-foreground dark:text-warning px-3 pb-2 text-xs"
+        >
+          Every copy in this group is selected. If this operation removes files, nothing of this
+          file stays where it is.
+        </p>
+      )}
       {open && (
         <div id={panelId} className="border-t px-3 py-2">
-          <GroupMembers runId={runId} groupId={group.groupId} />
+          <GroupMembers
+            runId={runId}
+            groupId={group.groupId}
+            memberCount={group.memberCount}
+            selection={selection}
+            onToggle={onToggleMember}
+          />
         </div>
       )}
     </li>

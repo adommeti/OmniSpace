@@ -66,12 +66,55 @@ export interface OperationItemRef {
   nodeId: number;
 }
 
+/**
+ * One duplicate group the selection touches. Mirrors Rust `PlanGroup`: the
+ * group's total member count plus the selected refs that belong to it.
+ */
+export interface OperationPlanGroup {
+  groupId: number;
+  memberCount: number;
+  items: OperationItemRef[];
+}
+
 export interface OperationPlan {
   kind: OperationKind;
   items: OperationItemRef[];
   collisionPolicy: CollisionPolicy;
   /** Which UI affordance started this; recorded in the journal. */
   initiatedBy: string;
+  /** Duplicate groups the items came from; omitted by every other view. */
+  groups?: OperationPlanGroup[];
+}
+
+function refKey(ref: OperationItemRef): string {
+  return `${ref.scanId}:${ref.nodeId}`;
+}
+
+/**
+ * How many distinct duplicate groups in `plan.groups` have every member
+ * inside `plan.items`. Same rule as Rust `OperationPlan::fully_selected_groups`:
+ * a group's refs that are not in the plan's items are simply ignored, and an
+ * empty group never counts. `memberCount` is taken on trust, which is fine
+ * because the result only ever produces a warning. Two groups sharing the
+ * same `groupId` count once.
+ */
+export function fullySelectedGroups(plan: Pick<OperationPlan, "items" | "groups">): number {
+  const selected = new Set(plan.items.map(refKey));
+  const qualifying = (plan.groups ?? []).filter((group) => {
+    if (group.memberCount <= 0) return false;
+    const inPlan = new Set(group.items.filter((i) => selected.has(refKey(i))).map(refKey));
+    return inPlan.size >= group.memberCount;
+  });
+  return new Set(qualifying.map((group) => group.groupId)).size;
+}
+
+/**
+ * Wording of the Rust preview warning, kept in step for the mock and the UI.
+ * Rust twin: `every_copy_selected_warning` in `src-tauri/src/operations/service.rs`.
+ */
+export function everyCopySelectedWarning(groups: number): string {
+  const noun = groups === 1 ? "duplicate group" : "duplicate groups";
+  return `Every copy in ${groups} ${noun} is selected. Nothing of those files would stay where it is.`;
 }
 
 export interface PreviewItem {
