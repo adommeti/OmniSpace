@@ -48,6 +48,12 @@ const SIZE_CLASS_PAGE: usize = 256;
 /// Confirmed classes examined per stage-D page.
 const CONFIRMED_PAGE: usize = 256;
 
+/// A live run.
+///
+/// Its presence in `DuplicateManager::sessions` *is* the running state: while
+/// a session exists, `decorate` reports Running regardless of what the
+/// catalog row says, and `delete` refuses on the same map. With one source of
+/// truth, a run reads as finished only once nothing can refuse on its behalf.
 #[derive(Debug)]
 struct Session {
     cancel: CancellationToken,
@@ -261,6 +267,11 @@ impl DuplicateManager {
                 let snapshot = session.snapshot();
                 DuplicateRunSummary {
                     run: CatalogDuplicateRun {
+                        // A terminal catalog row may already exist while the
+                        // session is being retired; reporting it here would
+                        // let a caller see Completed and still be refused by
+                        // `delete` with DUPLICATE_RUN_ACTIVE (issue #65).
+                        state: DuplicateRunState::Running,
                         progress: snapshot.progress,
                         ..row
                     },
@@ -369,6 +380,11 @@ impl DuplicateManager {
                 let _ = catalog.upsert_duplicate_run(&row);
             }
         }
+        // The terminal row is in the catalog, but the run still reads as
+        // Running until this line: `decorate` overlays Running while the
+        // session exists, and `delete`/`cancel` key off the same map. So the
+        // first moment any observer, polling or reacting to the event below,
+        // can see a terminal state is also the first moment `delete` accepts.
         self.sessions().remove(&run_id);
         self.emit(DuplicateEventKind::State, &run_id);
     }
@@ -901,7 +917,7 @@ fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Strin
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::domain::ScanId;
@@ -939,5 +955,78 @@ mod tests {
             relative_db_file(&DuplicateRunId::new("dup-1")),
             "duplicates/dup-1.db"
         );
+    }
+
+    /// Issue #65: `run_to_completion` upserts the terminal catalog row before
+    /// retiring the session, and `delete` refuses while the session exists.
+    /// Observers must therefore keep reporting Running until retirement — a
+    /// caller who sees a terminal state must never be refused a delete.
+    #[test]
+    fn a_run_never_reads_terminal_while_delete_would_refuse() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
+        dirs.ensure().expect("app dirs");
+        let catalog = Arc::new(Mutex::new(
+            CatalogDb::open(dirs.catalog_db()).expect("catalog"),
+        ));
+        let manager = Arc::new(DuplicateManager::new(
+            DuplicateResourceConfig::default(),
+            dirs,
+            catalog,
+            Arc::new(crate::duplicates::api::NoopDuplicateEvents),
+        ));
+
+        let run_id = DuplicateRunId::new("dup-65");
+        manager
+            .catalog()
+            .upsert_duplicate_run(&CatalogDuplicateRun {
+                run_id: run_id.clone(),
+                state: DuplicateRunState::Completed,
+                started_at: 1,
+                completed_at: Some(2),
+                scope_summary: "root".into(),
+                scope_count: 1,
+                min_size_bytes: 1,
+                verify_bytes: false,
+                algorithm: HASH_ALGORITHM.to_string(),
+                progress: DuplicateProgress::default(),
+                db_file: relative_db_file(&run_id),
+                failure: None,
+            })
+            .expect("terminal row");
+
+        // The window inside run_to_completion: terminal row written, session
+        // not yet retired.
+        manager.sessions().insert(
+            run_id.clone(),
+            Arc::new(Session {
+                cancel: CancellationToken::new(),
+                phase: Mutex::new(DuplicatePhase::Hashing),
+                progress: Mutex::new(DuplicateProgress::default()),
+                workers: 1,
+            }),
+        );
+
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(
+            summary.run.state,
+            DuplicateRunState::Running,
+            "a run whose delete would be refused must still read as Running"
+        );
+        let listed = manager.list().expect("list");
+        assert_eq!(listed[0].run.state, DuplicateRunState::Running);
+        let err = manager
+            .delete(&run_id)
+            .expect_err("delete must refuse while the session exists");
+        assert_eq!(err.code, "DUPLICATE_RUN_ACTIVE");
+
+        // Session retired: the terminal state becomes visible and delete
+        // accepts it at once.
+        manager.sessions().remove(&run_id);
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Completed);
+        manager
+            .delete(&run_id)
+            .expect("a run seen as terminal must be deletable");
     }
 }
