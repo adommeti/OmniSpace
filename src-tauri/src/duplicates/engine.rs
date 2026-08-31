@@ -189,7 +189,6 @@ impl DuplicateManager {
                 manager.run_to_completion(thread_run_id, config, scopes, session, db_path);
             });
         if let Err(e) = spawned {
-            self.sessions().remove(&run_id);
             let failure = AppError::internal(
                 "DUPLICATE_THREAD_SPAWN_FAILED",
                 "Could not start the duplicate analysis",
@@ -218,6 +217,10 @@ impl DuplicateManager {
 
     pub fn summary(&self, run_id: &DuplicateRunId) -> AppResult<DuplicateRunSummary> {
         crate::db::paths::validate_duplicate_run_id(run_id)?;
+        // Bind the row so the catalog guard drops here: `decorate` takes the
+        // sessions lock, and `retire` holds sessions across the catalog. Fold
+        // these two statements into one expression and the guards nest the
+        // other way round, which deadlocks against a finishing run.
         let row = self
             .catalog()
             .get_duplicate_run(run_id)?
@@ -226,6 +229,7 @@ impl DuplicateManager {
     }
 
     pub fn list(&self) -> AppResult<Vec<DuplicateRunSummary>> {
+        // Bound separately for the lock-order reason in `summary`.
         let rows = self.catalog().list_duplicate_runs()?;
         Ok(rows.into_iter().map(|row| self.decorate(row)).collect())
     }
@@ -293,13 +297,43 @@ impl DuplicateManager {
     }
 
     fn mark_failed(&self, run_id: &DuplicateRunId, failure: AppError) {
-        let catalog = self.catalog();
-        if let Ok(Some(mut row)) = catalog.get_duplicate_run(run_id) {
+        self.retire(run_id, |row| {
             row.state = DuplicateRunState::Failed;
             row.completed_at = Some(now_ms());
             row.failure = Some(failure);
-            let _ = catalog.upsert_duplicate_run(&row);
+        });
+    }
+
+    /// Publish a run's terminal catalog row and retire its session, as one
+    /// step. The only place a session leaves the map.
+    ///
+    /// The two halves must not drift apart. `decorate` reports Running while a
+    /// session exists, so the terminal row has to land first or a caller could
+    /// see Completed and still be refused by `delete` (issue #65); do it the
+    /// other way round and a run is briefly ownerless with a Running row,
+    /// which `delete` accepts and `start` does not count against
+    /// MAX_ACTIVE_RUNS. Holding the sessions lock across both makes the
+    /// half-retired state unobservable in either direction, so the order of
+    /// the lines below cannot be got wrong by a later edit (issue #79).
+    ///
+    /// Nested sessions-then-catalog, the same order `start` takes. Nothing may
+    /// hold the catalog and then reach a duplicate session — note that the
+    /// scan orchestrator documents the opposite order for *its* session map,
+    /// so a recovery pass written by analogy with it would deadlock here.
+    /// `finish` runs under both guards: it must only touch the row it is
+    /// given, never call back into the manager.
+    fn retire(&self, run_id: &DuplicateRunId, finish: impl FnOnce(&mut CatalogDuplicateRun)) {
+        let mut sessions = self.sessions();
+        {
+            let catalog = self.catalog();
+            // Read-modify-write under one guard: a run deleted while it was
+            // finishing stays deleted rather than being resurrected here.
+            if let Ok(Some(mut row)) = catalog.get_duplicate_run(run_id) {
+                finish(&mut row);
+                let _ = catalog.upsert_duplicate_run(&row);
+            }
         }
+        sessions.remove(run_id);
     }
 
     /// Turn requested scopes into everything stage A needs, refusing anything
@@ -370,22 +404,17 @@ impl DuplicateManager {
         if let Ok(db) = DuplicateRunDb::open(&db_path) {
             let _ = db.finish(state, Some(completed_at));
         }
-        {
-            let catalog = self.catalog();
-            if let Ok(Some(mut row)) = catalog.get_duplicate_run(&run_id) {
-                row.state = state;
-                row.completed_at = Some(completed_at);
-                row.progress = progress;
-                row.failure = failure;
-                let _ = catalog.upsert_duplicate_run(&row);
-            }
-        }
-        // The terminal row is in the catalog, but the run still reads as
-        // Running until this line: `decorate` overlays Running while the
-        // session exists, and `delete`/`cancel` key off the same map. So the
-        // first moment any observer, polling or reacting to the event below,
-        // can see a terminal state is also the first moment `delete` accepts.
-        self.sessions().remove(&run_id);
+        // Until this returns the run still reads as Running, because
+        // `decorate` overlays Running while the session exists and
+        // `delete`/`cancel` key off the same map. So the first moment any
+        // observer, polling or reacting to the event below, can see a terminal
+        // state is also the first moment `delete` accepts.
+        self.retire(&run_id, |row| {
+            row.state = state;
+            row.completed_at = Some(completed_at);
+            row.progress = progress;
+            row.failure = failure;
+        });
         self.emit(DuplicateEventKind::State, &run_id);
     }
 
@@ -957,12 +986,8 @@ mod tests {
         );
     }
 
-    /// Issue #65: `run_to_completion` upserts the terminal catalog row before
-    /// retiring the session, and `delete` refuses while the session exists.
-    /// Observers must therefore keep reporting Running until retirement — a
-    /// caller who sees a terminal state must never be refused a delete.
-    #[test]
-    fn a_run_never_reads_terminal_while_delete_would_refuse() {
+    /// A manager over an empty temporary app directory.
+    fn manager() -> (tempfile::TempDir, Arc<DuplicateManager>) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
         dirs.ensure().expect("app dirs");
@@ -975,37 +1000,51 @@ mod tests {
             catalog,
             Arc::new(crate::duplicates::api::NoopDuplicateEvents),
         ));
+        (tmp, manager)
+    }
 
+    fn catalog_row(run_id: &DuplicateRunId, state: DuplicateRunState) -> CatalogDuplicateRun {
+        CatalogDuplicateRun {
+            run_id: run_id.clone(),
+            state,
+            started_at: 1,
+            completed_at: state.is_terminal().then_some(2),
+            scope_summary: "root".into(),
+            scope_count: 1,
+            min_size_bytes: 1,
+            verify_bytes: false,
+            algorithm: HASH_ALGORITHM.to_string(),
+            progress: DuplicateProgress::default(),
+            db_file: relative_db_file(run_id),
+            failure: None,
+        }
+    }
+
+    fn live_session() -> Arc<Session> {
+        Arc::new(Session {
+            cancel: CancellationToken::new(),
+            phase: Mutex::new(DuplicatePhase::Hashing),
+            progress: Mutex::new(DuplicateProgress::default()),
+            workers: 1,
+        })
+    }
+
+    /// Issue #65: `run_to_completion` upserts the terminal catalog row before
+    /// retiring the session, and `delete` refuses while the session exists.
+    /// Observers must therefore keep reporting Running until retirement — a
+    /// caller who sees a terminal state must never be refused a delete.
+    #[test]
+    fn a_run_never_reads_terminal_while_delete_would_refuse() {
+        let (_tmp, manager) = manager();
         let run_id = DuplicateRunId::new("dup-65");
         manager
             .catalog()
-            .upsert_duplicate_run(&CatalogDuplicateRun {
-                run_id: run_id.clone(),
-                state: DuplicateRunState::Completed,
-                started_at: 1,
-                completed_at: Some(2),
-                scope_summary: "root".into(),
-                scope_count: 1,
-                min_size_bytes: 1,
-                verify_bytes: false,
-                algorithm: HASH_ALGORITHM.to_string(),
-                progress: DuplicateProgress::default(),
-                db_file: relative_db_file(&run_id),
-                failure: None,
-            })
+            .upsert_duplicate_run(&catalog_row(&run_id, DuplicateRunState::Completed))
             .expect("terminal row");
 
         // The window inside run_to_completion: terminal row written, session
         // not yet retired.
-        manager.sessions().insert(
-            run_id.clone(),
-            Arc::new(Session {
-                cancel: CancellationToken::new(),
-                phase: Mutex::new(DuplicatePhase::Hashing),
-                progress: Mutex::new(DuplicateProgress::default()),
-                workers: 1,
-            }),
-        );
+        manager.sessions().insert(run_id.clone(), live_session());
 
         let summary = manager.summary(&run_id).expect("summary");
         assert_eq!(
@@ -1028,5 +1067,37 @@ mod tests {
         manager
             .delete(&run_id)
             .expect("a run seen as terminal must be deletable");
+    }
+
+    /// Issue #79: the terminal row and the session removal are one step, so no
+    /// caller can observe a run that has no session and a Running row — which
+    /// `delete` would accept and `start` would not count against
+    /// MAX_ACTIVE_RUNS. `mark_failed` retires the session itself rather than
+    /// leaving that to its caller.
+    #[test]
+    fn a_run_that_fails_to_start_is_never_left_running_without_a_session() {
+        let (_tmp, manager) = manager();
+        let run_id = DuplicateRunId::new("dup-79");
+        manager
+            .catalog()
+            .upsert_duplicate_run(&catalog_row(&run_id, DuplicateRunState::Running))
+            .expect("running row");
+        manager.sessions().insert(run_id.clone(), live_session());
+
+        manager.mark_failed(
+            &run_id,
+            AppError::internal("DUPLICATE_THREAD_SPAWN_FAILED", "could not start"),
+        );
+
+        assert!(
+            !manager.sessions().contains_key(&run_id),
+            "the session must be retired with the terminal row, not after it"
+        );
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Failed);
+        assert!(summary.run.failure.is_some(), "the failure is recorded");
+        manager
+            .delete(&run_id)
+            .expect("a failed run is deletable at once");
     }
 }
