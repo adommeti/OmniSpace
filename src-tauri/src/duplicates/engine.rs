@@ -274,8 +274,14 @@ impl DuplicateManager {
                         // A terminal catalog row may already exist while the
                         // session is being retired; reporting it here would
                         // let a caller see Completed and still be refused by
-                        // `delete` with DUPLICATE_RUN_ACTIVE (issue #65).
+                        // `delete` with DUPLICATE_RUN_ACTIVE (issue #65). Hide
+                        // the whole terminal triple, not just the state: a
+                        // completed_at or failure left over from that row
+                        // would otherwise leak alongside a Running state
+                        // (issue #80).
                         state: DuplicateRunState::Running,
+                        completed_at: None,
+                        failure: None,
                         progress: snapshot.progress,
                         ..row
                     },
@@ -305,7 +311,8 @@ impl DuplicateManager {
     }
 
     /// Publish a run's terminal catalog row and retire its session, as one
-    /// step. The only place a session leaves the map.
+    /// step. The only place a session leaves the map, and the only place a
+    /// terminal `duplicates://state` event is emitted.
     ///
     /// The two halves must not drift apart. `decorate` reports Running while a
     /// session exists, so the terminal row has to land first or a caller could
@@ -322,18 +329,38 @@ impl DuplicateManager {
     /// so a recovery pass written by analogy with it would deadlock here.
     /// `finish` runs under both guards: it must only touch the row it is
     /// given, never call back into the manager.
+    ///
+    /// The event is built from the row `finish` just wrote and sent only
+    /// after both guards drop — never by re-reading the catalog through
+    /// `summary`/`emit`, which could find the row already deleted by a
+    /// subscriber reacting to this very event (issue #81).
     fn retire(&self, run_id: &DuplicateRunId, finish: impl FnOnce(&mut CatalogDuplicateRun)) {
-        let mut sessions = self.sessions();
-        {
-            let catalog = self.catalog();
-            // Read-modify-write under one guard: a run deleted while it was
-            // finishing stays deleted rather than being resurrected here.
-            if let Ok(Some(mut row)) = catalog.get_duplicate_run(run_id) {
-                finish(&mut row);
-                let _ = catalog.upsert_duplicate_run(&row);
-            }
+        let retired = {
+            let mut sessions = self.sessions();
+            let retired = {
+                let catalog = self.catalog();
+                // Read-modify-write under one guard: a run deleted while it
+                // was finishing stays deleted rather than being resurrected
+                // here.
+                match catalog.get_duplicate_run(run_id) {
+                    Ok(Some(mut row)) => {
+                        finish(&mut row);
+                        let _ = catalog.upsert_duplicate_run(&row);
+                        Some(row)
+                    }
+                    _ => None,
+                }
+            };
+            sessions.remove(run_id);
+            retired
+        };
+        if let Some(row) = retired {
+            self.events.emit(DuplicateEvent {
+                kind: DuplicateEventKind::State,
+                run_id: run_id.clone(),
+                summary: DuplicateRunSummary::from_catalog(row),
+            });
         }
-        sessions.remove(run_id);
     }
 
     /// Turn requested scopes into everything stage A needs, refusing anything
@@ -407,15 +434,17 @@ impl DuplicateManager {
         // Until this returns the run still reads as Running, because
         // `decorate` overlays Running while the session exists and
         // `delete`/`cancel` key off the same map. So the first moment any
-        // observer, polling or reacting to the event below, can see a terminal
-        // state is also the first moment `delete` accepts.
+        // observer, polling or reacting to the event `retire` emits, can see
+        // a terminal state is also the first moment `delete` accepts.
+        // `retire` announces the terminal row on `duplicates://state` itself,
+        // from the row it wrote, so the event cannot be lost to a delete
+        // racing the announcement (issue #81).
         self.retire(&run_id, |row| {
             row.state = state;
             row.completed_at = Some(completed_at);
             row.progress = progress;
             row.failure = failure;
         });
-        self.emit(DuplicateEventKind::State, &run_id);
     }
 
     fn execute(
@@ -988,6 +1017,13 @@ mod tests {
 
     /// A manager over an empty temporary app directory.
     fn manager() -> (tempfile::TempDir, Arc<DuplicateManager>) {
+        manager_with(Arc::new(crate::duplicates::api::NoopDuplicateEvents))
+    }
+
+    /// Same, but with the caller's event sink wired in.
+    fn manager_with(
+        events: Arc<dyn DuplicateEventSink>,
+    ) -> (tempfile::TempDir, Arc<DuplicateManager>) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
         dirs.ensure().expect("app dirs");
@@ -998,7 +1034,7 @@ mod tests {
             DuplicateResourceConfig::default(),
             dirs,
             catalog,
-            Arc::new(crate::duplicates::api::NoopDuplicateEvents),
+            events,
         ));
         (tmp, manager)
     }
@@ -1099,5 +1135,113 @@ mod tests {
         manager
             .delete(&run_id)
             .expect("a failed run is deletable at once");
+    }
+
+    /// A sink that deletes a run the instant its terminal `State` event
+    /// arrives, the way a subscriber reacting to `duplicates://state` would.
+    #[derive(Default)]
+    struct DeleteOnTerminal {
+        manager: std::sync::OnceLock<std::sync::Weak<DuplicateManager>>,
+        seen: Mutex<Vec<(DuplicateEvent, Result<(), String>)>>,
+    }
+
+    impl DuplicateEventSink for DeleteOnTerminal {
+        fn emit(&self, event: DuplicateEvent) {
+            if event.kind != DuplicateEventKind::State || !event.summary.run.state.is_terminal() {
+                return;
+            }
+            let Some(manager) = self.manager.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            let result = manager.delete(&event.run_id).map_err(|e| e.code);
+            self.seen.lock().unwrap().push((event, result));
+        }
+    }
+
+    /// Issue #81: `retire` builds and emits the terminal `duplicates://state`
+    /// event itself, from the row it just wrote, instead of leaving
+    /// `run_to_completion` to re-read the catalog afterwards. A subscriber
+    /// that deletes the run the instant it sees the event (a realistic
+    /// reaction to a terminal state) must never race the event out of
+    /// existence.
+    #[test]
+    fn the_terminal_event_survives_a_delete_issued_from_inside_the_sink() {
+        let sink = Arc::new(DeleteOnTerminal::default());
+        let (_tmp, manager) = manager_with(Arc::clone(&sink) as Arc<dyn DuplicateEventSink>);
+        sink.manager
+            .set(Arc::downgrade(&manager))
+            .expect("set once");
+
+        let run_id = DuplicateRunId::new("dup-81");
+        manager
+            .catalog()
+            .upsert_duplicate_run(&catalog_row(&run_id, DuplicateRunState::Running))
+            .expect("running row");
+        manager.sessions().insert(run_id.clone(), live_session());
+
+        manager.retire(&run_id, |row| {
+            row.state = DuplicateRunState::Completed;
+            row.completed_at = Some(2);
+        });
+
+        let seen = sink.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "the terminal event must be emitted exactly once"
+        );
+        let (event, delete_result) = &seen[0];
+        assert_eq!(event.kind, DuplicateEventKind::State);
+        assert_eq!(event.run_id, run_id);
+        assert_eq!(event.summary.run.state, DuplicateRunState::Completed);
+        assert_eq!(event.summary.run.completed_at, Some(2));
+        assert!(event.summary.phase.is_none());
+        assert_eq!(
+            delete_result,
+            &Ok(()),
+            "a subscriber acting on the terminal event is never refused"
+        );
+        drop(seen);
+
+        let err = manager.summary(&run_id).expect_err("run was deleted");
+        assert_eq!(err.code, "DUPLICATE_RUN_NOT_FOUND");
+        assert!(!manager.sessions().contains_key(&run_id));
+    }
+
+    /// Issue #80: while a session exists, `decorate` must hide the terminal
+    /// row *entirely*, not just its state — a caller must never see Running
+    /// alongside a `completed_at` or a `failure` that belongs to a row the
+    /// session has not actually let go of yet. In production `retire` holds
+    /// the sessions guard across the terminal write and the removal, so this
+    /// exact row shape cannot arise from a real run; the test builds it by
+    /// hand (as the #65 test does) to pin `decorate`'s contract regardless.
+    #[test]
+    fn a_live_session_hides_the_terminal_row_entirely() {
+        let (_tmp, manager) = manager();
+        let run_id = DuplicateRunId::new("dup-80");
+        let mut row = catalog_row(&run_id, DuplicateRunState::Failed);
+        row.failure = Some(AppError::internal("DUPLICATE_IO", "boom"));
+        manager
+            .catalog()
+            .upsert_duplicate_run(&row)
+            .expect("terminal row");
+        manager.sessions().insert(run_id.clone(), live_session());
+
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Running);
+        assert!(summary.run.completed_at.is_none());
+        assert!(summary.run.failure.is_none());
+        assert_eq!(summary.phase, Some(DuplicatePhase::Hashing));
+
+        let listed = manager.list().expect("list");
+        assert_eq!(listed[0].run.state, DuplicateRunState::Running);
+        assert!(listed[0].run.completed_at.is_none());
+        assert!(listed[0].run.failure.is_none());
+
+        manager.sessions().remove(&run_id);
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Failed);
+        assert_eq!(summary.run.completed_at, Some(2));
+        assert!(summary.run.failure.is_some());
     }
 }
