@@ -114,7 +114,12 @@ interface SelectionOperationsProps {
   items: readonly OperationItemRef[];
   /** Where the selection came from; recorded in the journal (PRD FR-906). */
   initiatedBy: string;
-  /** A path from the selection, used for the Recycle Bin capability check. */
+  /**
+   * First selected path; only used to name a single-item archive (see
+   * `archiveFileName`). Recycle availability is platform-wide
+   * (`useOperationCapabilities`) and, for network shares, checked per item
+   * at preview time.
+   */
   contextPath?: string;
   /**
    * Called once every operation for this selection has started (for a
@@ -133,6 +138,11 @@ interface SelectionOperationsProps {
   groups?: readonly OperationPlanGroup[];
   /** Logical bytes of the selection, for the summary line. */
   selectedBytes?: number;
+  /**
+   * Qualifier shown after the size (e.g. "logical" where logical vs on-disk
+   * matters). Ignored when there is no `selectedBytes`.
+   */
+  sizeLabel?: string;
   /** Duplicate groups the selection spans, for the summary line. */
   groupCount?: number;
   /** Renders a Clear button when provided. */
@@ -160,8 +170,9 @@ function shareLabel(entry: QuarantineRootEntry): string {
  *
  * Nothing here mutates anything: each button previews a plan, and the preview
  * dialog is what the user confirms. Recycle is offered only where a Recycle
- * Bin exists, and permanent delete is always a separate button — never a
- * fallback for a refused recycle.
+ * Bin exists (a platform check); network-share items are marked unsupported
+ * by the preview instead, and permanent delete is always a separate button —
+ * never a fallback for a refused recycle.
  *
  * A quarantine that spans shares becomes one plan per share, previewed and
  * confirmed in turn (`queue`); `OperationKind::Quarantine` keeps its single
@@ -175,11 +186,12 @@ export function SelectionOperations({
   disabledReason,
   groups,
   selectedBytes,
+  sizeLabel,
   groupCount,
   onClear,
   selectedCount,
 }: SelectionOperationsProps) {
-  const capabilities = useOperationCapabilities(contextPath ?? null);
+  const capabilities = useOperationCapabilities();
   const settings = useAppSettings();
   const preview = usePreviewOperation();
   const execute = useExecuteOperation();
@@ -364,7 +376,9 @@ export function SelectionOperations({
       : ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`;
   const summary = [
     `${formatCount(count)} selected${scope}`,
-    ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
+    ...(selectedBytes !== undefined
+      ? [[formatBytes(selectedBytes), sizeLabel].filter(Boolean).join(" ")]
+      : []),
   ].join(" · ");
 
   return (

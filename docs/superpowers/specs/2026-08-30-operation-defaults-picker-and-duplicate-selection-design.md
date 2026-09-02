@@ -163,9 +163,11 @@ and remains the gate for typed paths. Settings cards use the same command.
 ## 5. AT-08 and imported scans (#13)
 
 Imported scans are read-only for file operations (ADR-012) but a duplicate
-run only reads. The duplicates page's "New run" scope picker accepts
-imported scans (today it lists only locally scanned ones), and the
-explorer's disabled-operations explanation for imported scans
+run only reads. The duplicates page's "New run" scope picker already lists
+imported scans alongside local ones — it never filtered — but the two are
+undifferentiated; it gains a badge and an aria-label suffix so a source's
+provenance is visible, plus a help sentence, and the explorer's
+disabled-operations explanation for imported scans
 (`FilesView.tsx`, the "offline snapshot" `disabledReason`) adds one
 sentence: "You can still find duplicates in it." `PRD.md` AT-08 is amended
 to: "Export a

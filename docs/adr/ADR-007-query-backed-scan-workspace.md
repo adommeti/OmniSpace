@@ -111,7 +111,18 @@ component may load "all files" or "the whole tree" into React memory.
   - The treemap nests one extra level only for the largest tiles; deeper
     zoom is via drill (scope), not more requests.
   - The grid's batch command bar shows counts only; file operations are a
-    later phase and never reachable from here today.
+    later phase and never reachable from here today. **Superseded 2026-09-01**
+    — see the revision below.
 - Windows validation: none of this is platform-specific, but the workspace
   should be exercised on Windows against a real Admin-profile scan (owner
   names, allocated sizes, reparse rows) before the phase is called complete.
+
+## Revision — batch command bar gained file operations (2026-09-01)
+
+The "grid's batch command bar shows counts only" follow-up above is stale.
+`src/features/operations/components/SelectionOperations.tsx`, wired into
+the files grid via `src/features/explorer/components/FilesView.tsx`, now
+renders the selection's total size alongside the count, a Clear action, and
+the file operations (copy, move, archive, quarantine, rename, delete)
+themselves — the "later phase" arrived. No decision here changes: this
+entry only corrects the record to match what shipped.

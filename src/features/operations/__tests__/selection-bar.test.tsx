@@ -126,6 +126,65 @@ describe("selection action bar", () => {
     backend.dispose();
   });
 
+  it("probes the platform capability once, not per first selected path", async () => {
+    const backend = mock();
+    const spy = vi.spyOn(backend, "getOperationCapabilities");
+    const { rerender } = renderBar(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+        contextPath="C:\\a.txt"
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    await within(bar).findByRole("button", { name: /recycle bin/i });
+
+    rerender(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+        contextPath="\\\\fs02.corp.example\\home$\\b.txt"
+      />,
+    );
+    await within(bar).findByRole("button", { name: /recycle bin/i });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(undefined);
+    backend.dispose();
+  });
+
+  it("qualifies the size with sizeLabel when the caller gives one", () => {
+    const backend = mock();
+    renderWithProviders(
+      <SelectionOperations
+        items={[
+          { scanId: "scan-completed-01", nodeId: 1 },
+          { scanId: "scan-completed-01", nodeId: 2 },
+          { scanId: "scan-completed-01", nodeId: 3 },
+        ]}
+        initiatedBy="test"
+        selectedBytes={3 * 1024 * 1024}
+        sizeLabel="logical"
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText("3 selected · 3.0 MiB logical")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("never shows the sizeLabel without a size", () => {
+    const backend = mock();
+    renderWithProviders(
+      <SelectionOperations items={[]} initiatedBy="test" selectedCount={3} sizeLabel="logical" />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    expect(within(bar).getByText("3 selected")).toBeVisible();
+    backend.dispose();
+  });
+
   it("keeps the summary but swaps the actions for the explanation when blocked", async () => {
     const backend = mock();
     renderWithProviders(

@@ -8,12 +8,7 @@ import { toAppError } from "@/lib/tauri";
 import { useState } from "react";
 
 import { DUPLICATE_LIMITS, useDuplicateGroupFiles } from "../hooks";
-import { fileName, isSelected, type Selection } from "../selection";
-
-/** An id built from a scan id and node id, with anything invalid in an HTML id replaced. */
-function memberDomId(file: DuplicateFile): string {
-  return `dup-member-${file.scanId}-${file.nodeId}`.replace(/[^A-Za-z0-9_-]/g, "-");
-}
+import { fileName, isSelected, parentDir, type Selection } from "../selection";
 
 interface GroupMembersProps {
   runId: string;
@@ -85,22 +80,23 @@ export function GroupMembers({
           </thead>
           <tbody>
             {items.map((file) => {
-              // Members can share a basename ("Select report.pdf" x4 is
-              // ambiguous), so the checkbox's accessible description points
-              // at this row's full path.
-              const pathId = memberDomId(file);
+              // Members share a basename ("Select report.pdf" x4 is
+              // ambiguous), and some screen-reader verbosity settings drop
+              // aria-describedby, so the directory is part of the name
+              // itself (#71).
+              const dir = parentDir(file.displayPath);
+              const name = fileName(file.displayPath);
               return (
                 <tr key={`${file.scanId}-${file.nodeId}`} className="border-t">
                   <td className="py-1 pr-2 align-middle">
                     <Checkbox
                       checked={isSelected(selection, file)}
                       onCheckedChange={() => onToggle(file, memberCount)}
-                      aria-label={`Select ${fileName(file.displayPath)}`}
-                      aria-describedby={pathId}
+                      aria-label={dir ? `Select ${name} in ${dir}` : `Select ${name}`}
                     />
                   </td>
                   <td className="max-w-0 py-1 pr-3">
-                    <span id={pathId} className="block truncate font-mono" title={file.displayPath}>
+                    <span className="block truncate font-mono" title={file.displayPath}>
                       {file.displayPath}
                     </span>
                   </td>

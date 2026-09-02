@@ -277,6 +277,7 @@ function FilesSection({
           initiatedBy="Scan workspace selection"
           contextPath={selectedRows[0]?.node.displayPath}
           selectedBytes={selectedRows.length > 0 ? selectedBytes : undefined}
+          sizeLabel="logical"
           selectedCount={selectedIds.length}
           onClear={() => setSelection({})}
           onStarted={() => setSelection({})}

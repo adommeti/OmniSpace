@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MOCK_NOW, createMockBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
+import { formatCount } from "@/lib/formatting/number";
 import { installMatchMedia } from "@/test/match-media";
 
 import { recordingBackend, renderApp, stubGridViewport } from "./helpers";
@@ -186,6 +187,7 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     await user.keyboard(" ");
     expect(firstRow).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(/1 selected/)).toBeInTheDocument();
+    expect(await screen.findByText(/^1 selected · .+ logical$/)).toBeInTheDocument();
     await user.keyboard("{Shift>}{ArrowDown}{ArrowDown}{/Shift}");
     await waitFor(() => expect(screen.getByText(/3 selected/)).toBeInTheDocument());
     await user.keyboard("{Escape}");
@@ -195,6 +197,29 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     await user.click(screen.getByRole("checkbox", { name: "Show column Created" }));
     expect(within(grid).getByRole("columnheader", { name: /Created/ })).toBeInTheDocument();
     expect(window.localStorage.getItem("omnispace.files.columns.v1")).toContain('"createdAt":true');
+  });
+
+  it("announces select-all through a polite status region, and empties it again on Escape", async () => {
+    installMatchMedia(1920);
+    const { backend } = seededBackend();
+    const user = userEvent.setup();
+    renderApp(backend, "#/scans/scan-completed-01/files");
+    const grid = await screen.findByRole("grid", { name: "Files" });
+    await waitFor(() =>
+      expect(grid.querySelectorAll('[role="row"][data-index]').length).toBeGreaterThan(3),
+    );
+    const announcer = screen.getByRole("status", { name: "Files selection" });
+    expect(announcer).toHaveTextContent(""); // mount-empty rule
+    grid.querySelector<HTMLElement>('[role="row"][data-index="0"]')!.focus();
+    await user.keyboard("{Control>}a{/Control}");
+    const total = Number(grid.getAttribute("aria-rowcount"));
+    expect(total).toBeGreaterThan(1);
+    await waitFor(() =>
+      expect(announcer).toHaveTextContent(`All ${formatCount(total)} rows on this page selected.`),
+    );
+    expect(grid.getAttribute("data-selected-count")).toBe(String(total));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(announcer).toHaveTextContent(""));
   });
 
   it("keeps the selection bar visible and clearable after paging away from the selected rows", async () => {

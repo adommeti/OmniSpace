@@ -278,23 +278,23 @@ impl ScanControl {
     /// Park while a pause is in force. Returns `false` if the scan was
     /// cancelled while parked (the caller must stop).
     pub fn wait_while_paused(&self) -> bool {
-        if !self.lock().parked {
-            return !self.is_cancelled();
-        }
+        let mut state = self.lock();
         loop {
+            // Both flags are read under the lock: `cancel` is stored before
+            // `release_pause` clears `parked`, so a thread that sees the pause
+            // lifted has already seen the cancellation and never resumes.
             if self.is_cancelled() {
                 return false;
             }
-            let state = self.lock();
             if !state.parked {
                 return true;
             }
-            let (guard, _timeout) = self
+            state = self
                 .pause
                 .1
                 .wait_timeout(state, PAUSE_SLICE)
-                .unwrap_or_else(PoisonError::into_inner);
-            drop(guard);
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 }
@@ -363,5 +363,31 @@ mod tests {
             !parked.join().unwrap(),
             "cancellation releases parked threads"
         );
+    }
+
+    /// Regression for #70: the pipeline cancels a paused scan by calling
+    /// `cancel()` and then `release_pause()`. A parked thread must report the
+    /// cancellation, never a resume, whichever order its slice timeout and the
+    /// pipeline's tick happen to fire in.
+    #[test]
+    fn cancel_before_release_is_never_observed_as_a_resume() {
+        for _ in 0..100 {
+            let control = ScanControl::new();
+            control.request_pause();
+            let parked: Vec<_> = (0..16)
+                .map(|_| {
+                    let control = control.clone();
+                    std::thread::spawn(move || control.wait_while_paused())
+                })
+                .collect();
+            // Line the release up with the slice expiry, like the pipeline's
+            // 25 ms tick does.
+            std::thread::sleep(PAUSE_SLICE);
+            control.cancel();
+            control.release_pause();
+            for thread in parked {
+                assert!(!thread.join().unwrap(), "cancel wins over release");
+            }
+        }
     }
 }
