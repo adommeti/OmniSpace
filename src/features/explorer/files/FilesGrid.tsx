@@ -8,6 +8,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, ArrowUp, ChevronsUpDown } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 
+import { formatCount } from "@/lib/formatting/number";
 import type { NodeEntry, SortSpec } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
@@ -246,6 +247,17 @@ export function FilesGrid({
   const virtualItems = virtualizer.getVirtualItems();
   const selectedCount = Object.keys(selection).length;
 
+  // Voiced select-all (#74). Derived, not set in the Ctrl+A branch: it must
+  // go back to "" when the selection empties so the next select-all is a
+  // fresh mutation the screen reader reads; the selection bar's own status
+  // fires only on mount and its summary is plain text.
+  const allSelected = tableRows.length > 0 && tableRows.every((row) => row.getIsSelected());
+  const selectAllMessage = !allSelected
+    ? ""
+    : tableRows.length === 1
+      ? "The only row on this page selected."
+      : `All ${formatCount(tableRows.length)} rows on this page selected.`;
+
   return (
     <div
       className={cn(
@@ -380,6 +392,9 @@ export function FilesGrid({
             );
           })}
         </div>
+      </div>
+      <div role="status" aria-live="polite" aria-label="Files selection" className="sr-only">
+        {selectAllMessage}
       </div>
     </div>
   );
