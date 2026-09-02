@@ -90,6 +90,10 @@ struct Prepared {
 /// the entry was still in the map let `get` report Completed to a caller whom
 /// `delete` then refused with OPERATION_RUNNING. With one source of truth,
 /// an operation reads as finished only once nothing can refuse on its behalf.
+/// While the entry is in the map, `get`/`list` hide the whole terminal
+/// triple of the catalog row (state, completed_at, failure), not only the
+/// state, so a caller can never see Running next to a completion time or a
+/// failure that belongs to a row not yet actually retired (issue #80).
 struct Session {
     cancel: CancellationToken,
     progress: Mutex<OperationProgress>,
@@ -806,8 +810,15 @@ impl OperationManager {
             .unwrap_or_else(PoisonError::into_inner)
             .get(operation_id)
         {
+            // Hide the whole terminal triple, not just the state: `run`
+            // writes the terminal row and removes the session as two
+            // separate locked sections, so a read landing between them must
+            // not leak a completed_at or failure onto a record it reports as
+            // Running (issue #80).
             record.progress = session.progress();
             record.state = OperationState::Running;
+            record.completed_at = None;
+            record.failure = None;
         }
         Ok(record)
     }
@@ -819,6 +830,8 @@ impl OperationManager {
             if let Some(session) = sessions.get(&row.operation_id) {
                 row.progress = session.progress();
                 row.state = OperationState::Running;
+                row.completed_at = None;
+                row.failure = None;
             }
         }
         Ok(rows)
@@ -1089,4 +1102,83 @@ fn assign_destinations(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::operations::api::NoopOperationEvents;
+    use crate::operations::tests_support::sample_record;
+
+    /// A manager over an empty temporary app directory.
+    fn manager() -> (tempfile::TempDir, Arc<OperationManager>) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
+        dirs.ensure().expect("app dirs");
+        let catalog = Arc::new(Mutex::new(
+            CatalogDb::open(dirs.catalog_db()).expect("catalog"),
+        ));
+        (
+            tmp,
+            Arc::new(OperationManager::new(
+                dirs,
+                catalog,
+                Arc::new(NoopOperationEvents),
+            )),
+        )
+    }
+
+    /// Issue #80: `get`/`list` overlay Running while a session exists, but
+    /// only touched `state` and `progress`, leaving `completed_at` and
+    /// `failure` from a terminal row visible on a record the caller is told
+    /// is still running. Unlike duplicates, this window is reachable here:
+    /// `run` writes the terminal row and removes the session as two separate
+    /// locked sections (service.rs `run`), so a `get`/`list` landing between
+    /// them saw exactly this half-terminal record.
+    #[test]
+    fn a_live_session_hides_the_terminal_row_entirely() {
+        let (_tmp, manager) = manager();
+        let mut record = sample_record();
+        record.state = OperationState::Failed;
+        record.completed_at = Some(2);
+        record.failure = Some(AppError::internal("OPERATION_IO", "boom"));
+        let id = record.operation_id.clone();
+        manager.catalog().insert_operation(&record).expect("row");
+        manager.sessions.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Session {
+                cancel: CancellationToken::new(),
+                progress: Mutex::new(OperationProgress {
+                    processed_items: 3,
+                    ..OperationProgress::default()
+                }),
+            }),
+        );
+
+        let got = manager.get(&id).expect("get");
+        assert_eq!(got.state, OperationState::Running);
+        assert!(got.completed_at.is_none());
+        assert!(got.failure.is_none());
+        assert_eq!(got.progress.processed_items, 3);
+
+        let listed = manager.list(10).expect("list");
+        assert_eq!(listed[0].state, OperationState::Running);
+        assert!(listed[0].completed_at.is_none());
+        assert!(listed[0].failure.is_none());
+
+        let err = manager
+            .delete(&id)
+            .expect_err("delete must refuse while the session exists");
+        assert_eq!(err.code, "OPERATION_RUNNING");
+
+        manager.sessions.lock().unwrap().remove(&id);
+        let got = manager.get(&id).expect("get");
+        assert_eq!(got.state, OperationState::Failed);
+        assert_eq!(got.completed_at, Some(2));
+        assert!(got.failure.is_some());
+        manager
+            .delete(&id)
+            .expect("a run seen as terminal must be deletable");
+    }
 }

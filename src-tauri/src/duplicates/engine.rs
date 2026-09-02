@@ -274,8 +274,14 @@ impl DuplicateManager {
                         // A terminal catalog row may already exist while the
                         // session is being retired; reporting it here would
                         // let a caller see Completed and still be refused by
-                        // `delete` with DUPLICATE_RUN_ACTIVE (issue #65).
+                        // `delete` with DUPLICATE_RUN_ACTIVE (issue #65). Hide
+                        // the whole terminal triple, not just the state: a
+                        // completed_at or failure left over from that row
+                        // would otherwise leak alongside a Running state
+                        // (issue #80).
                         state: DuplicateRunState::Running,
+                        completed_at: None,
+                        failure: None,
                         progress: snapshot.progress,
                         ..row
                     },
@@ -1200,5 +1206,42 @@ mod tests {
         let err = manager.summary(&run_id).expect_err("run was deleted");
         assert_eq!(err.code, "DUPLICATE_RUN_NOT_FOUND");
         assert!(!manager.sessions().contains_key(&run_id));
+    }
+
+    /// Issue #80: while a session exists, `decorate` must hide the terminal
+    /// row *entirely*, not just its state — a caller must never see Running
+    /// alongside a `completed_at` or a `failure` that belongs to a row the
+    /// session has not actually let go of yet. In production `retire` holds
+    /// the sessions guard across the terminal write and the removal, so this
+    /// exact row shape cannot arise from a real run; the test builds it by
+    /// hand (as the #65 test does) to pin `decorate`'s contract regardless.
+    #[test]
+    fn a_live_session_hides_the_terminal_row_entirely() {
+        let (_tmp, manager) = manager();
+        let run_id = DuplicateRunId::new("dup-80");
+        let mut row = catalog_row(&run_id, DuplicateRunState::Failed);
+        row.failure = Some(AppError::internal("DUPLICATE_IO", "boom"));
+        manager
+            .catalog()
+            .upsert_duplicate_run(&row)
+            .expect("terminal row");
+        manager.sessions().insert(run_id.clone(), live_session());
+
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Running);
+        assert!(summary.run.completed_at.is_none());
+        assert!(summary.run.failure.is_none());
+        assert_eq!(summary.phase, Some(DuplicatePhase::Hashing));
+
+        let listed = manager.list().expect("list");
+        assert_eq!(listed[0].run.state, DuplicateRunState::Running);
+        assert!(listed[0].run.completed_at.is_none());
+        assert!(listed[0].run.failure.is_none());
+
+        manager.sessions().remove(&run_id);
+        let summary = manager.summary(&run_id).expect("summary");
+        assert_eq!(summary.run.state, DuplicateRunState::Failed);
+        assert_eq!(summary.run.completed_at, Some(2));
+        assert!(summary.run.failure.is_some());
     }
 }
