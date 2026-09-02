@@ -1086,6 +1086,15 @@ fn assign_destinations(
             item.destination = Some(destination);
         }
 
+        // A network share has no Recycle Bin (windows.rs refuses these at run
+        // time); say so at preview so the confirmation counts them out.
+        if item.issue.is_none()
+            && matches!(plan.kind, OperationKind::Recycle)
+            && quarantine::share_of(&item.display_path).is_some()
+        {
+            item.issue = Some(ItemIssue::Unsupported);
+        }
+
         // Noticed at preview time so the confirmation can say so; still
         // re-checked before the mutation.
         if item.issue.is_none() && !item.source.exists() {
@@ -1108,6 +1117,7 @@ fn assign_destinations(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::domain::NodeId;
     use crate::operations::api::NoopOperationEvents;
     use crate::operations::tests_support::sample_record;
 
@@ -1195,5 +1205,69 @@ mod tests {
         manager
             .delete(&id)
             .expect("a run seen as terminal must be deletable");
+    }
+
+    fn resolved_item(node: i64, path: &str) -> ResolvedItem {
+        ResolvedItem {
+            scan_id: ScanId::new("scan-a"),
+            node_id: NodeId(node),
+            name: path.rsplit('\\').next().unwrap_or(path).to_string(),
+            display_path: path.to_string(),
+            source: PathBuf::from(path),
+            object_type: ObjectType::File,
+            size: 1,
+            modified_at: None,
+            identity: None,
+            destination: None,
+            destination_display: None,
+            relative: path.to_string(),
+            issue: None,
+        }
+    }
+
+    fn recycle_plan() -> OperationPlan {
+        OperationPlan {
+            kind: OperationKind::Recycle,
+            items: Vec::new(),
+            collision_policy: CollisionPolicy::Skip,
+            initiated_by: "test".into(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn permanent_delete_plan() -> OperationPlan {
+        OperationPlan {
+            kind: OperationKind::PermanentDelete,
+            items: Vec::new(),
+            collision_policy: CollisionPolicy::Skip,
+            initiated_by: "test".into(),
+            groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recycle_marks_network_items_unsupported_at_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("a.txt");
+        std::fs::write(&local, b"x").unwrap();
+
+        let mut items = vec![
+            resolved_item(1, "\\\\fs01\\eng\\a.txt"),
+            resolved_item(2, local.to_str().unwrap()),
+        ];
+
+        assign_destinations(&recycle_plan(), &mut items, now_ms()).unwrap();
+
+        assert_eq!(items[0].issue, Some(ItemIssue::Unsupported));
+        assert_eq!(items[1].issue, None);
+    }
+
+    #[test]
+    fn permanent_delete_does_not_mark_network_items_unsupported() {
+        let mut items = vec![resolved_item(1, "\\\\fs01\\eng\\a.txt")];
+
+        assign_destinations(&permanent_delete_plan(), &mut items, now_ms()).unwrap();
+
+        assert_ne!(items[0].issue, Some(ItemIssue::Unsupported));
     }
 }

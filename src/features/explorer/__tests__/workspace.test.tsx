@@ -187,6 +187,7 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     await user.keyboard(" ");
     expect(firstRow).toHaveAttribute("aria-selected", "true");
     expect(await screen.findByText(/1 selected/)).toBeInTheDocument();
+    expect(await screen.findByText(/^1 selected · .+ logical$/)).toBeInTheDocument();
     await user.keyboard("{Shift>}{ArrowDown}{ArrowDown}{/Shift}");
     await waitFor(() => expect(screen.getByText(/3 selected/)).toBeInTheDocument());
     await user.keyboard("{Escape}");
