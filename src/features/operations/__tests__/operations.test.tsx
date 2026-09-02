@@ -850,3 +850,51 @@ describe("destination picker in the prompt", () => {
     backend.dispose();
   });
 });
+
+describe("recycle across shares", () => {
+  it("lists network-share items as unsupported and cannot be confirmed when nothing would act", async () => {
+    const backend = mock();
+    const items = await selectionFrom(backend, "scan-errors-01", 2);
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(await within(bar).findByRole("button", { name: /^recycle bin$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    expect(
+      within(preview).getByText(
+        "Network locations have no Recycle Bin; those items will be refused rather than deleted.",
+      ),
+    ).toBeVisible();
+    expect(within(preview).getByText("2 item(s) cannot take part in this operation")).toBeVisible();
+    expect(within(preview).getAllByText("unsupported")).toHaveLength(2);
+    expect(within(preview).getByRole("button", { name: /^recycle bin$/i })).toBeDisabled();
+    backend.dispose();
+  });
+
+  it("keeps a mixed selection confirmable for the local items", async () => {
+    const backend = mock();
+    const items = [
+      ...(await selectionFrom(backend, "scan-completed-01", 1)),
+      ...(await selectionFrom(backend, "scan-errors-01", 1)),
+    ];
+    const user = userEvent.setup();
+    renderWithProviders(
+      <SelectionOperations items={items} initiatedBy="test selection" />,
+      backend,
+    );
+
+    const bar = await screen.findByRole("group", { name: "File operations" });
+    await user.click(await within(bar).findByRole("button", { name: /^recycle bin$/i }));
+
+    const preview = await screen.findByRole("dialog");
+    expect(within(preview).getAllByText("unsupported")).toHaveLength(1);
+    expect(within(preview).getByText("1 item(s) cannot take part in this operation")).toBeVisible();
+    expect(within(preview).getByRole("button", { name: /^recycle bin$/i })).toBeEnabled();
+    backend.dispose();
+  });
+});

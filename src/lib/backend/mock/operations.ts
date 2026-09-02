@@ -17,6 +17,7 @@ import type {
   Recoverability,
 } from "@/lib/tauri";
 import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";
+import { shareOf } from "@/lib/validation/paths";
 
 /** What the mock needs from the scan side to resolve a selection. */
 export interface MockOperationSource {
@@ -148,8 +149,13 @@ export class MockOperationEngine {
         const destinationPath = this.destinationFor(plan.kind, node, now);
         const seed = pathSeed(node.displayPath);
         let issue: ItemIssue | null = null;
-        if (destinationPath !== null && this.written.has(destinationPath)) issue = "collision";
-        else if (seed % 23 === 0) issue = null; // surfaces at execution, as a real change would
+        if (plan.kind.kind === "recycle" && shareOf(node.displayPath) !== null) {
+          // A network share has no Recycle Bin; say so at preview so the
+          // confirmation counts these items out (mirrors quarantine::share_of).
+          issue = "unsupported";
+        } else if (destinationPath !== null && this.written.has(destinationPath)) {
+          issue = "collision";
+        } else if (seed % 23 === 0) issue = null; // surfaces at execution, as a real change would
         items.push({
           scanId,
           nodeId: node.nodeId,
@@ -334,6 +340,13 @@ export class MockOperationEngine {
     run: RunState,
     item: ResolvedItem,
   ): { outcome: ItemOutcome; issue?: ItemIssue; message?: string } {
+    if (item.issue === "unsupported") {
+      return {
+        outcome: "failed",
+        issue: "unsupported",
+        message: "This item cannot take part in this operation",
+      };
+    }
     if (item.issue === "collision" && run.record.collisionPolicy === "skip") {
       return {
         outcome: "skipped",
@@ -394,6 +407,8 @@ export class MockOperationEngine {
     items: ResolvedItem[],
   ): OperationPreview {
     const collisions = items.filter((i) => i.issue === "collision").length;
+    const unsupported = items.filter((i) => i.issue === "unsupported").length;
+    const network = items.some((i) => i.displayPath.startsWith("\\\\"));
     const warnings: string[] = [];
     if (collisions > 0) {
       warnings.push(
@@ -402,8 +417,16 @@ export class MockOperationEngine {
           : `${collisions} item(s) will be written under a new name`,
       );
     }
+    if (plan.kind.kind === "recycle" && network) {
+      warnings.push(
+        "Network locations have no Recycle Bin; those items will be refused rather than deleted.",
+      );
+    }
     if (plan.kind.kind === "permanentDelete") {
       warnings.push("Permanently deleted items cannot be restored by OmniSpace or by Windows.");
+    }
+    if (unsupported > 0) {
+      warnings.push(`${unsupported} item(s) cannot take part in this operation`);
     }
     const everyCopy = fullySelectedGroups(plan);
     if (removesOriginals(plan.kind.kind) && everyCopy > 0) {
@@ -421,9 +444,9 @@ export class MockOperationEngine {
       destination: destinationOf(plan.kind),
       collisions,
       missing: 0,
-      unsupported: 0,
+      unsupported,
       recoverability: recoverabilityOf(plan.kind.kind),
-      network: items.some((i) => i.displayPath.startsWith("\\\\")),
+      network,
       warnings,
       items: items.slice(0, 200).map((i): PreviewItem => ({
         scanId: i.scanId,

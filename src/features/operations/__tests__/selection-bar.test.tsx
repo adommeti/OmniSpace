@@ -126,6 +126,34 @@ describe("selection action bar", () => {
     backend.dispose();
   });
 
+  it("probes the platform capability once, not per first selected path", async () => {
+    const backend = mock();
+    const spy = vi.spyOn(backend, "getOperationCapabilities");
+    const { rerender } = renderBar(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+        contextPath="C:\\a.txt"
+      />,
+      backend,
+    );
+    const bar = screen.getByRole("region", { name: "Selection actions" });
+    await within(bar).findByRole("button", { name: /recycle bin/i });
+
+    rerender(
+      <SelectionOperations
+        items={[{ scanId: "scan-completed-01", nodeId: 1 }]}
+        initiatedBy="test"
+        contextPath="\\\\fs02.corp.example\\home$\\b.txt"
+      />,
+    );
+    await within(bar).findByRole("button", { name: /recycle bin/i });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(undefined);
+    backend.dispose();
+  });
+
   it("keeps the summary but swaps the actions for the explanation when blocked", async () => {
     const backend = mock();
     renderWithProviders(

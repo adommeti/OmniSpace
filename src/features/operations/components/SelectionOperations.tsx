@@ -114,7 +114,12 @@ interface SelectionOperationsProps {
   items: readonly OperationItemRef[];
   /** Where the selection came from; recorded in the journal (PRD FR-906). */
   initiatedBy: string;
-  /** A path from the selection, used for the Recycle Bin capability check. */
+  /**
+   * First selected path; only used to name a single-item archive (see
+   * `archiveFileName`). Recycle availability is platform-wide
+   * (`useOperationCapabilities`) and, for network shares, checked per item
+   * at preview time.
+   */
   contextPath?: string;
   /**
    * Called once every operation for this selection has started (for a
@@ -160,8 +165,9 @@ function shareLabel(entry: QuarantineRootEntry): string {
  *
  * Nothing here mutates anything: each button previews a plan, and the preview
  * dialog is what the user confirms. Recycle is offered only where a Recycle
- * Bin exists, and permanent delete is always a separate button — never a
- * fallback for a refused recycle.
+ * Bin exists (a platform check); network-share items are marked unsupported
+ * by the preview instead, and permanent delete is always a separate button —
+ * never a fallback for a refused recycle.
  *
  * A quarantine that spans shares becomes one plan per share, previewed and
  * confirmed in turn (`queue`); `OperationKind::Quarantine` keeps its single
@@ -179,7 +185,7 @@ export function SelectionOperations({
   onClear,
   selectedCount,
 }: SelectionOperationsProps) {
-  const capabilities = useOperationCapabilities(contextPath ?? null);
+  const capabilities = useOperationCapabilities();
   const settings = useAppSettings();
   const preview = usePreviewOperation();
   const execute = useExecuteOperation();
