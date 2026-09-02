@@ -19,6 +19,12 @@ use crate::error::{AppError, AppResult};
 /// Upper bound on one batch. Large enough for any realistic manual selection,
 /// small enough that the journal rows and the preview stay bounded.
 pub const MAX_ITEMS_PER_OPERATION: usize = 10_000;
+/// Upper bound on the duplicate-group context a plan may carry: the number of
+/// groups and the total refs across them. Each selected item belongs to at
+/// most one group, so a plan within `MAX_ITEMS_PER_OPERATION` never needs
+/// more; anything past it is a hostile or buggy client, and the plan is held
+/// in `prepared` for the TTL (issue #68).
+pub const MAX_GROUP_REFS_PER_OPERATION: usize = MAX_ITEMS_PER_OPERATION;
 /// How many items the preview carries back to the UI. The rest are counted,
 /// never shipped: the grid must not have to hold a whole batch to draw a
 /// summary.
@@ -106,6 +112,17 @@ impl OperationPlan {
             return Err(AppError::validation(
                 "TOO_MANY_OPERATION_ITEMS",
                 format!("At most {MAX_ITEMS_PER_OPERATION} items in one operation"),
+            ));
+        }
+        let group_refs: usize = self.groups.iter().map(|g| g.items.len()).sum();
+        if self.groups.len() > MAX_GROUP_REFS_PER_OPERATION
+            || group_refs > MAX_GROUP_REFS_PER_OPERATION
+        {
+            return Err(AppError::validation(
+                "TOO_MANY_OPERATION_GROUPS",
+                format!(
+                    "At most {MAX_GROUP_REFS_PER_OPERATION} duplicate group members in one operation"
+                ),
             ));
         }
         let mut seen = BTreeSet::new();
@@ -566,6 +583,45 @@ mod tests {
             },
         ];
         assert_eq!(plan.fully_selected_groups(), 1);
+    }
+
+    #[test]
+    fn an_oversized_group_payload_is_refused() {
+        let mut too_many_groups = plan(OperationKind::Recycle, 1);
+        too_many_groups.groups = (0..=MAX_GROUP_REFS_PER_OPERATION as i64)
+            .map(|i| PlanGroup {
+                group_id: i,
+                member_count: 1,
+                items: Vec::new(),
+            })
+            .collect();
+        assert_eq!(
+            too_many_groups.validated().unwrap_err().code,
+            "TOO_MANY_OPERATION_GROUPS"
+        );
+
+        let ids: Vec<i64> = (1..=MAX_GROUP_REFS_PER_OPERATION as i64 + 1).collect();
+        let mut too_many_refs = plan(OperationKind::Recycle, 1);
+        too_many_refs.groups = vec![PlanGroup {
+            group_id: 1,
+            member_count: ids.len() as u64,
+            items: refs("scan-1", &ids),
+        }];
+        let err = too_many_refs.validated().unwrap_err();
+        assert_eq!(err.code, "TOO_MANY_OPERATION_GROUPS");
+        assert_eq!(
+            err.message,
+            "At most 10000 duplicate group members in one operation"
+        );
+
+        let ok_ids: Vec<i64> = (1..=MAX_GROUP_REFS_PER_OPERATION as i64).collect();
+        let mut within_cap = plan(OperationKind::Recycle, 1);
+        within_cap.groups = vec![PlanGroup {
+            group_id: 1,
+            member_count: ok_ids.len() as u64,
+            items: refs("scan-1", &ok_ids),
+        }];
+        assert!(within_cap.validated().is_ok());
     }
 
     #[test]
