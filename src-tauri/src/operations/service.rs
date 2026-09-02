@@ -1090,3 +1090,24 @@ fn assign_destinations(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// The literal is also asserted by `operations-groups.test.ts` ("words the
+    /// warning like the Rust service"); the two tests are what keep the mock
+    /// and the backend byte-identical (issue #72).
+    #[test]
+    fn every_copy_warning_matches_the_mock_word_for_word() {
+        assert_eq!(
+            every_copy_selected_warning(1),
+            "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is."
+        );
+        assert_eq!(
+            every_copy_selected_warning(2),
+            "Every copy in 2 duplicate groups is selected. Nothing of those files would stay where it is."
+        );
+    }
+}

@@ -51,6 +51,8 @@ describe("fullySelectedGroups", () => {
     expect(fullySelectedGroups(plan)).toBe(1);
   });
 
+  // Rust twin: every_copy_warning_matches_the_mock_word_for_word in
+  // src-tauri/src/operations/service.rs.
   it("words the warning like the Rust service", () => {
     expect(everyCopySelectedWarning(1)).toBe(
       "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is.",
