@@ -9,6 +9,7 @@ import {
   firstMember,
   isFullySelected,
   isSelected,
+  parentDir,
   selectedInGroup,
   summarize,
   toItems,
@@ -96,6 +97,12 @@ describe("selection functions", () => {
     expect(fileName("C:\\data\\a\\report.pdf")).toBe("report.pdf");
     expect(fileName("/srv/share/report.pdf")).toBe("report.pdf");
     expect(fileName("report.pdf")).toBe("report.pdf");
+  });
+
+  it("parentDir is everything before the last separator", () => {
+    expect(parentDir("C:\\data\\a\\report.pdf")).toBe("C:\\data\\a");
+    expect(parentDir("/srv/share/report.pdf")).toBe("/srv/share");
+    expect(parentDir("report.pdf")).toBe("");
   });
 });
 

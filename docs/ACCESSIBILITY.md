@@ -150,9 +150,12 @@ whole sentence each time.
 
 ### Duplicate group members
 
-Each member row carries one Radix checkbox named "Select <file name>". No
-control selects more than one row: there is no select-all at group or run
-level and nothing is checked on load (PRD FR-805).
+Each member row carries one Radix checkbox named "Select <file name> in
+<directory>" — copies in a group share a basename, and some screen-reader
+verbosity levels suppress `aria-describedby`, so the directory is part of the
+name rather than a description (#71). No control selects more than one row:
+there is no select-all at group or run level and nothing is checked on load
+(PRD FR-805).
 
 | Key   | Behaviour                                     |
 | ----- | --------------------------------------------- |
