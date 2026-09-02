@@ -187,11 +187,15 @@ describe("duplicates workspace", () => {
     const table = within(groups).getByRole("table");
     const boxes = within(table).getAllByRole("checkbox");
 
-    // Members can share a basename ("Select report.pdf" x4 is ambiguous), so
-    // the checkbox's accessible description is the row's full path.
-    const firstPath = boxes[0]!.closest("tr")!.querySelector("span[title]")!.getAttribute("title");
-    expect(firstPath).toBeTruthy();
-    expect(boxes[0]).toHaveAccessibleDescription(firstPath!);
+    // Members share a basename ("Select report.pdf" x4 is ambiguous), so the
+    // directory is folded into the accessible name instead of a description.
+    for (const box of boxes) {
+      const path = box.closest("tr")!.querySelector("span[title]")!.getAttribute("title")!;
+      const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+      expect(box).toHaveAccessibleName(`Select ${path.slice(cut + 1)} in ${path.slice(0, cut)}`);
+    }
+    expect(new Set(boxes.map((box) => box.getAttribute("aria-label"))).size).toBe(boxes.length);
+    expect(boxes[0]).not.toHaveAttribute("aria-describedby");
 
     await user.click(boxes[0]!);
     expect(within(groups).getByText(`1 of ${memberCount} selected`)).toBeVisible();

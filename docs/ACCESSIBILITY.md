@@ -135,8 +135,20 @@ scrolling.
 | Home / End        | First / last row on the page                     |
 | Space             | Toggle selection on the focused row              |
 | Enter             | Activate (drill into a directory)                |
-| Ctrl/Cmd+A        | Select all rows on the page                      |
+| Ctrl/Cmd+A        | Select all rows on the page; voiced (see below)  |
 | Escape            | Clear selection                                  |
+
+Select-all is voiced (#74). The old selection strip was a `role="status"` that
+read "N selected" on every change; the bottom bar's summary is deliberately
+plain text (below), so Ctrl/Cmd+A would otherwise be silent. `FilesGrid`
+therefore carries a visually-hidden polite status region labelled "Files
+selection" whose text is derived from the table: "All N rows on this page
+selected." while every row on the page is selected, empty otherwise. Deriving
+it (rather than setting it on the keystroke) is what makes a second
+select-all after Escape audible — the region really changes from empty to
+filled again — and keeps it empty on mount like the route announcer. It fires
+for any gesture that selects every row, Shift+End from the first row
+included, which is accurate.
 
 ### Selection action bar (Files grid and Duplicates)
 
@@ -146,13 +158,17 @@ spoken through a polite `role="status"` region that starts empty and is filled
 in an effect ("Selection actions available.") — the same mount-empty rule as
 the route announcer. The summary text ("N selected across M groups · size") is
 plain text, not a live region, so ticking a fifth row is not read out as a
-whole sentence each time.
+whole sentence each time; the one selection change that is announced is
+select-all, from the grid itself (above).
 
 ### Duplicate group members
 
-Each member row carries one Radix checkbox named "Select <file name>". No
-control selects more than one row: there is no select-all at group or run
-level and nothing is checked on load (PRD FR-805).
+Each member row carries one Radix checkbox named "Select <file name> in
+<directory>" — copies in a group share a basename, and some screen-reader
+verbosity levels suppress `aria-describedby`, so the directory is part of the
+name rather than a description (#71). No control selects more than one row:
+there is no select-all at group or run level and nothing is checked on load
+(PRD FR-805).
 
 | Key   | Behaviour                                     |
 | ----- | --------------------------------------------- |

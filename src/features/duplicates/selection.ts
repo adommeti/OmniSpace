@@ -46,6 +46,12 @@ export function fileName(displayPath: string): string {
   return cut === -1 ? displayPath : displayPath.slice(cut + 1);
 }
 
+/** Everything before the last path separator, whichever separator the scan recorded — "" when there is none. */
+export function parentDir(displayPath: string): string {
+  const cut = Math.max(displayPath.lastIndexOf("\\"), displayPath.lastIndexOf("/"));
+  return cut === -1 ? "" : displayPath.slice(0, cut);
+}
+
 export function isSelected(selection: Selection, file: DuplicateFile): boolean {
   return selection.get(file.groupId)?.members.has(memberKey(file)) ?? false;
 }
