@@ -64,6 +64,8 @@ interface RunState {
 /** Items processed per simulated tick. */
 const ITEMS_PER_TICK = 25;
 const MAX_PREPARED = 8;
+/** Rust twin: MAX_GROUP_REFS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
+const MAX_GROUP_REFS = 10_000;
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -129,6 +131,13 @@ export class MockOperationEngine {
 
   preview(plan: OperationPlan): OperationPreview {
     if (plan.items.length === 0) throw new Error("NO_OPERATION_ITEMS");
+    const groups = plan.groups ?? [];
+    if (
+      groups.length > MAX_GROUP_REFS ||
+      groups.reduce((n, g) => n + g.items.length, 0) > MAX_GROUP_REFS
+    ) {
+      throw new Error("TOO_MANY_OPERATION_GROUPS");
+    }
     if (plan.kind.kind === "rename" && plan.items.length !== 1) {
       throw new Error("RENAME_NEEDS_ONE_ITEM");
     }

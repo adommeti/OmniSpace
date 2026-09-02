@@ -119,6 +119,7 @@ function operationError(error: unknown): AppError {
     OPERATION_NOT_RUNNING: "That operation is not running.",
     OPERATION_RUNNING: "Cancel the operation before removing its journal entry.",
     NO_OPERATION_ITEMS: "Select at least one item.",
+    TOO_MANY_OPERATION_GROUPS: "At most 10000 duplicate group members in one operation",
     RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item.",
     NO_DESTINATION: "Choose a destination.",
     NODE_NOT_FOUND: "Those items are not in this scan any more.",

@@ -51,6 +51,8 @@ describe("fullySelectedGroups", () => {
     expect(fullySelectedGroups(plan)).toBe(1);
   });
 
+  // Rust twin: every_copy_warning_matches_the_mock_word_for_word in
+  // src-tauri/src/operations/service.rs.
   it("words the warning like the Rust service", () => {
     expect(everyCopySelectedWarning(1)).toBe(
       "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is.",
@@ -105,6 +107,43 @@ describe("mock preview", () => {
       groups: [{ groupId: 1, memberCount: 2, items }],
     });
     expect(preview.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+    backend.dispose();
+  });
+
+  it("refuses a group payload past the cap, like the Rust service", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 1);
+    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+
+    const tooManyGroups = Array.from({ length: 10_001 }, (_, i) => ({
+      groupId: i,
+      memberCount: 1,
+      items: [],
+    }));
+    await expect(
+      backend.previewOperation({
+        kind: { kind: "permanentDelete" },
+        items,
+        collisionPolicy: "skip",
+        initiatedBy: "test",
+        groups: tooManyGroups,
+      }),
+    ).rejects.toMatchObject({ error: { code: "TOO_MANY_OPERATION_GROUPS" } });
+
+    const tooManyRefs = [
+      { groupId: 1, memberCount: 10_001, items: Array.from({ length: 10_001 }, (_, i) => ref(i)) },
+    ];
+    await expect(
+      backend.previewOperation({
+        kind: { kind: "permanentDelete" },
+        items,
+        collisionPolicy: "skip",
+        initiatedBy: "test",
+        groups: tooManyRefs,
+      }),
+    ).rejects.toMatchObject({ error: { code: "TOO_MANY_OPERATION_GROUPS" } });
     backend.dispose();
   });
 });
