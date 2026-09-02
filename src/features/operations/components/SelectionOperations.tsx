@@ -138,6 +138,11 @@ interface SelectionOperationsProps {
   groups?: readonly OperationPlanGroup[];
   /** Logical bytes of the selection, for the summary line. */
   selectedBytes?: number;
+  /**
+   * Qualifier shown after the size (e.g. "logical" where logical vs on-disk
+   * matters). Ignored when there is no `selectedBytes`.
+   */
+  sizeLabel?: string;
   /** Duplicate groups the selection spans, for the summary line. */
   groupCount?: number;
   /** Renders a Clear button when provided. */
@@ -181,6 +186,7 @@ export function SelectionOperations({
   disabledReason,
   groups,
   selectedBytes,
+  sizeLabel,
   groupCount,
   onClear,
   selectedCount,
@@ -370,7 +376,9 @@ export function SelectionOperations({
       : ` across ${formatCount(groupCount)} group${groupCount === 1 ? "" : "s"}`;
   const summary = [
     `${formatCount(count)} selected${scope}`,
-    ...(selectedBytes !== undefined ? [formatBytes(selectedBytes)] : []),
+    ...(selectedBytes !== undefined
+      ? [[formatBytes(selectedBytes), sizeLabel].filter(Boolean).join(" ")]
+      : []),
   ].join(" · ");
 
   return (
