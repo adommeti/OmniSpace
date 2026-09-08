@@ -58,10 +58,7 @@ export function OperationsCard() {
 
   const save = () => {
     if (!settings.data || !draft) return;
-    update.mutate(
-      { ...settings.data, operations: fromDraft(draft) },
-      { onSuccess: () => setEdits(null) },
-    );
+    update.mutate({ operations: fromDraft(draft) }, { onSuccess: () => setEdits(null) });
   };
 
   const choose = (field: "archiveFolder" | "copyMoveDestination") => {

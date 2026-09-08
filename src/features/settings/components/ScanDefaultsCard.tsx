@@ -44,7 +44,7 @@ export function ScanDefaultsCard() {
   const save = () => {
     if (!settings.data || !draft || exclusions.errors.length > 0) return;
     update.mutate(
-      { ...settings.data, scanDefaults: { ...draft, exclusions: exclusions.values } },
+      { scanDefaults: { ...draft, exclusions: exclusions.values } },
       {
         onSuccess: () => {
           setEdits(null);
