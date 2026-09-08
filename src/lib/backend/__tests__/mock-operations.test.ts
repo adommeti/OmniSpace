@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { createMockBackend } from "@/lib/backend";
+import { MockOperationEngine } from "@/lib/backend/mock/operations";
+import type { MockOperationSource } from "@/lib/backend/mock/operations";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import type { OperationItemRef, OperationPlan, ScanOptions } from "@/lib/tauri";
 
@@ -103,6 +105,46 @@ describe("mock operations engine", () => {
     // say so rather than claim the platform's best case (issue #10).
     expect(preview.revalidation).toBe("sizeAndTime");
     backend.dispose();
+  });
+
+  it("excludes reparse points from the file-identity check, like Rust's ObjectType::File filter (issue #10)", () => {
+    // A junction has no recorded identity in the mock (query.ts always seeds
+    // one with `fileIdentity: null`), but it is not `ObjectType::File`:
+    // Rust's `preview_revalidation` never looks at it, so it must not drag
+    // the preview down to `sizeAndTime` either.
+    const nodes = [
+      {
+        nodeId: 1,
+        displayPath: "C:\\a\\file.bin",
+        name: "file.bin",
+        size: 10,
+        isDirectory: false,
+        objectType: "file" as const,
+        relative: "file.bin",
+        hasIdentity: true,
+      },
+      {
+        nodeId: 2,
+        displayPath: "C:\\a\\junction",
+        name: "junction",
+        size: 0,
+        isDirectory: false,
+        objectType: "reparsePoint" as const,
+        relative: "junction",
+        hasIdentity: false,
+      },
+    ];
+    const source: MockOperationSource = {
+      nodesByIds: () => nodes,
+      markScansStale: () => {},
+      driveKind: () => "fixed",
+      groupMemberCount: () => 0,
+    };
+    const engine = new MockOperationEngine(source, () => NOW);
+    const preview = engine.preview(
+      plan(nodes.map((n) => ({ scanId: "scan-1", nodeId: n.nodeId }))),
+    );
+    expect(preview.revalidation).toBe("fileIdentity");
   });
 
   it("refuses to run a plan that was never previewed, and refuses a second run", async () => {

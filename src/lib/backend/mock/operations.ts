@@ -2,6 +2,7 @@ import type {
   CollisionPolicy,
   ItemIssue,
   ItemOutcome,
+  ObjectType,
   OperationCapabilities,
   OperationEvent,
   OperationItemRecord,
@@ -38,6 +39,7 @@ export interface MockOperationSource {
     name: string;
     size: number;
     isDirectory: boolean;
+    objectType: ObjectType;
     relative: string;
     hasIdentity: boolean;
   }[];
@@ -55,6 +57,7 @@ interface ResolvedItem {
   name: string;
   size: number;
   isDirectory: boolean;
+  objectType: ObjectType;
   relative: string;
   hasIdentity: boolean;
   destinationPath: string | null;
@@ -98,11 +101,18 @@ const PLATFORM_REVALIDATION: Revalidation = "fileIdentity";
  * What this specific preview can promise, not just what the platform is
  * capable of: a Quick-profile scan (or Custom with the identity toggle off)
  * leaves a file node without `fileIdentity`, and the real revalidation
- * compares identity only when the scan row also recorded one. Rust twin:
- * `preview_revalidation` in src-tauri/src/operations/identity.rs.
+ * compares identity only when the scan row also recorded one. Filtered on
+ * `objectType === "file"`, not `!isDirectory`: a reparse point (junction)
+ * always carries `hasIdentity: false` in the mock seed, and counting it here
+ * would downgrade the preview even though `revalidate` never checks its
+ * identity. Rust twin: `preview_revalidation` in
+ * src-tauri/src/operations/identity.rs, which filters on
+ * `ObjectType::File`.
  */
 function previewRevalidation(items: ResolvedItem[]): Revalidation {
-  const everyFileHasIdentity = items.filter((i) => !i.isDirectory).every((i) => i.hasIdentity);
+  const everyFileHasIdentity = items
+    .filter((i) => i.objectType === "file")
+    .every((i) => i.hasIdentity);
   return PLATFORM_REVALIDATION === "fileIdentity" && everyFileHasIdentity
     ? "fileIdentity"
     : "sizeAndTime";
@@ -298,6 +308,7 @@ export class MockOperationEngine {
           name: node.name,
           size: node.size,
           isDirectory: node.isDirectory,
+          objectType: node.objectType,
           relative: node.relative,
           hasIdentity: node.hasIdentity,
           destinationPath,
