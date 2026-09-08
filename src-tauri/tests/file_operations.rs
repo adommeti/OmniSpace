@@ -482,6 +482,52 @@ fn archiving_writes_a_zip_and_never_removes_an_original() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_failed_archive_item_has_no_member_in_the_zip() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let zip_path = fx.out.join("bundle.zip");
+    let preview = fx
+        .state
+        .operations
+        .preview(fx.plan(
+            OperationKind::ArchiveZip {
+                destination: zip_path.to_string_lossy().into_owned(),
+            },
+            &["alpha.txt", "beta.txt", "gamma.txt"],
+        ))
+        .expect("preview");
+    // Metadata still matches the scan, so revalidation passes; only the
+    // open fails.
+    let beta = fx.root.join("beta.txt");
+    fs::set_permissions(&beta, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let id = preview.operation_id.clone();
+    fx.state.operations.execute(&id).expect("execute");
+    fx.wait(&id);
+    fs::set_permissions(&beta, fs::Permissions::from_mode(0o644)).expect("chmod back");
+
+    let record = fx.state.operations.get(&id).expect("record");
+    assert_eq!(record.state, OperationState::CompletedWithErrors);
+    assert_eq!(record.progress.succeeded, 2);
+    assert_eq!(record.progress.failed, 1);
+
+    let row = fx.item(&id, "beta.txt");
+    assert_eq!(row.outcome, ItemOutcome::Failed);
+    assert_eq!(row.issue, Some(ItemIssue::Inaccessible));
+
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+    let mut names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        vec!["alpha.txt", "gamma.txt"],
+        "a Failed item has no member"
+    );
+}
+
 #[test]
 fn quarantine_preserves_the_relative_path_and_journals_the_original() {
     let fx = fixture();

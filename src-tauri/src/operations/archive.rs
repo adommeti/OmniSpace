@@ -7,6 +7,14 @@
 //!
 //! A cancelled or failed archive leaves no half-written file claiming to be
 //! one: the partial ZIP is removed.
+//!
+//! A file item whose source fails to open or read after its header was
+//! already written is aborted, so a Failed journal row never has a member in
+//! the ZIP. A folder item that fails partway keeps the children that were
+//! already complete -- they are valid, CRC-checked members and the zip crate
+//! can only abort the *last* one written -- aborts the in-flight child, and
+//! the Failed row's message names the failing child and how many siblings
+//! were already added.
 
 use std::collections::HashSet;
 use std::fs;
@@ -77,6 +85,31 @@ impl ArchiveBuilder {
         base: &str,
         cancel: &CancellationToken,
     ) -> Result<u64, Rejection> {
+        let mut added = 0usize;
+        match self.walk_tree(root, base, cancel, &mut added) {
+            Ok(read) => Ok(read),
+            Err(rejection) if rejection.issue == ItemIssue::Cancelled => Err(rejection),
+            // Children written before the failure are complete members and
+            // stay; the journal row says so rather than implying the folder
+            // is entirely absent from the archive.
+            Err(rejection) => Err(Rejection {
+                issue: rejection.issue,
+                os_code: rejection.os_code,
+                message: format!(
+                    "{}; {added} file(s) from this folder were already added to the archive",
+                    rejection.message
+                ),
+            }),
+        }
+    }
+
+    fn walk_tree(
+        &mut self,
+        root: &Path,
+        base: &str,
+        cancel: &CancellationToken,
+        added: &mut usize,
+    ) -> Result<u64, Rejection> {
         let mut read = 0u64;
         let mut stack = vec![(root.to_path_buf(), base.to_string())];
         while let Some((dir, prefix)) = stack.pop() {
@@ -92,7 +125,19 @@ impl ArchiveBuilder {
                 if file_type.is_dir() {
                     stack.push((entry.path(), child));
                 } else if file_type.is_file() {
-                    read += self.add_file(&entry.path(), &child, cancel)?;
+                    let path = entry.path();
+                    read += self.add_file(&path, &child, cancel).map_err(|rejection| {
+                        if rejection.issue == ItemIssue::Cancelled {
+                            rejection
+                        } else {
+                            Rejection {
+                                issue: rejection.issue,
+                                os_code: rejection.os_code,
+                                message: format!("{}: {}", path.display(), rejection.message),
+                            }
+                        }
+                    })?;
+                    *added += 1;
                 }
                 // Links are not followed: an archive must not silently pull in
                 // whatever a junction points at.
@@ -129,10 +174,27 @@ impl ArchiveBuilder {
         self.writer
             .as_mut()
             .ok_or_else(closed)?
-            .start_file(entry_name, options)
+            .start_file(entry_name.as_str(), options)
             .map_err(zip_failure)?;
         self.entries += 1;
 
+        match self.copy_into_entry(source, cancel) {
+            Ok(read) => Ok(read),
+            Err(rejection) => {
+                self.abort_entry(&entry_name);
+                Err(rejection)
+            }
+        }
+    }
+
+    /// Stream one source file's bytes into the entry `add_file` already
+    /// opened with `start_file`. Split out so `add_file` can abort the entry
+    /// on any error path here.
+    fn copy_into_entry(
+        &mut self,
+        source: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<u64, Rejection> {
         let mut input = fs::File::open(source).map_err(|e| Rejection::io(&e))?;
         let mut buf = vec![0u8; READ_BUFFER];
         let mut read = 0u64;
@@ -154,6 +216,28 @@ impl ArchiveBuilder {
             read += n as u64;
         }
         Ok(read)
+    }
+
+    /// Drop the member whose source failed after its header was written.
+    /// Without this the next `start_file`/`finish` seals the bytes written so
+    /// far as a valid, truncated member under the source's name. The zip
+    /// crate keeps any already-written bytes as dead space inside the (still
+    /// valid) archive; it does not expose the inner writer, so that space is
+    /// not reclaimed here.
+    fn abort_entry(&mut self, entry_name: &str) {
+        self.entries = self.entries.saturating_sub(1);
+        self.names.remove(entry_name);
+        let aborted = match self.writer.as_mut() {
+            Some(writer) => writer.abort_file().is_ok(),
+            None => true,
+        };
+        if !aborted {
+            // The archive can no longer be trusted: close it so every later
+            // add and `finish` report it as closed, and remove the partial
+            // file now.
+            self.writer = None;
+            let _ = fs::remove_file(&self.destination);
+        }
     }
 
     /// Two selected items can share a leaf name. Suffix rather than overwrite,
@@ -386,6 +470,112 @@ mod tests {
         assert_eq!(rejection.issue, ItemIssue::Cancelled);
         builder.abandon();
         assert!(!zip_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_member_whose_source_cannot_be_opened_is_not_left_in_the_archive() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = tmp.path().join("ok.txt");
+        let locked = tmp.path().join("locked.txt");
+        let after = tmp.path().join("after.txt");
+        fs::write(&ok, b"ok").unwrap();
+        fs::write(&locked, b"secret").unwrap();
+        fs::write(&after, b"after").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let zip_path = tmp.path().join("out.zip");
+        let mut builder = ArchiveBuilder::create(&zip_path).unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            builder
+                .add(&item(&ok, "ok.txt", ObjectType::File), &cancel)
+                .unwrap(),
+            2
+        );
+        let rejection = builder
+            .add(&item(&locked, "locked.txt", ObjectType::File), &cancel)
+            .unwrap_err();
+        assert_eq!(rejection.issue, ItemIssue::Inaccessible);
+        assert_eq!(
+            builder
+                .add(&item(&after, "after.txt", ObjectType::File), &cancel)
+                .unwrap(),
+            5
+        );
+        builder.finish().unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut names = entry_names(&zip_path);
+        names.sort();
+        assert_eq!(names, vec!["after.txt", "ok.txt"]);
+
+        let file = fs::File::open(&zip_path).unwrap();
+        let mut archive = zip::ZipArchive::new(file).unwrap();
+        let mut contents = Vec::new();
+        archive
+            .by_name("after.txt")
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, b"after");
+    }
+
+    #[test]
+    fn a_member_whose_read_fails_midway_is_not_left_in_the_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notafile = tmp.path().join("notafile");
+        fs::create_dir(&notafile).unwrap();
+        let ok = tmp.path().join("ok.txt");
+        fs::write(&ok, b"ok").unwrap();
+
+        let zip_path = tmp.path().join("out.zip");
+        let mut builder = ArchiveBuilder::create(&zip_path).unwrap();
+        let cancel = CancellationToken::new();
+        let rejection = builder
+            .add(&item(&notafile, "notafile", ObjectType::File), &cancel)
+            .unwrap_err();
+        assert!(matches!(
+            rejection.issue,
+            ItemIssue::FailedIo | ItemIssue::Inaccessible
+        ));
+        builder
+            .add(&item(&ok, "ok.txt", ObjectType::File), &cancel)
+            .unwrap();
+        assert_eq!(builder.entry_count(), 1);
+        builder.finish().unwrap();
+
+        let names = entry_names(&zip_path);
+        assert_eq!(names, vec!["ok.txt"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_fails_partway_keeps_its_complete_children_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = tmp.path().join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("a.txt"), b"a").unwrap();
+        let locked = tree.join("locked.txt");
+        fs::write(&locked, b"secret").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let zip_path = tmp.path().join("out.zip");
+        let mut builder = ArchiveBuilder::create(&zip_path).unwrap();
+        let cancel = CancellationToken::new();
+        let rejection = builder
+            .add(&item(&tree, "tree", ObjectType::Directory), &cancel)
+            .unwrap_err();
+        assert_eq!(rejection.issue, ItemIssue::Inaccessible);
+        assert!(rejection.message.contains("locked.txt"));
+        assert!(rejection.message.contains("already added to the archive"));
+        builder.finish().unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let names = entry_names(&zip_path);
+        assert!(!names.iter().any(|n| n == "tree/locked.txt"));
     }
 
     #[test]
