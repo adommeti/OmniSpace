@@ -17,7 +17,12 @@ import type {
   Recoverability,
   VolumeKind,
 } from "@/lib/tauri";
-import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";
+import {
+  AppErrorException,
+  everyCopySelectedWarning,
+  fullySelectedGroups,
+  removesOriginals,
+} from "@/lib/tauri";
 import { isSameOrInside, recycleBinFor, shareOf } from "@/lib/validation/paths";
 
 /** What the mock needs from the scan side to resolve a selection. */
@@ -70,6 +75,8 @@ const ITEMS_PER_TICK = 25;
 const MAX_PREPARED = 8;
 /** Rust twin: MAX_GROUP_REFS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
 const MAX_GROUP_REFS = 10_000;
+/** Rust twin: MAX_ITEMS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
+const MAX_ITEMS = 10_000;
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -93,6 +100,45 @@ function joinPath(dir: string, name: string): string {
 
 function utcDate(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** A plan refusal carrying the Rust code *and* wording, so `operationError` can hand both through. */
+function refuse(code: string, message: string): never {
+  throw new AppErrorException({ code, category: "validation", message, retryable: false });
+}
+
+/** Rust twin: validate_file_name in src-tauri/src/operations/plan.rs. */
+function validateFileName(name: string): void {
+  const trimmed = name.trim();
+  if (trimmed === "") refuse("INVALID_NAME", "Enter a name");
+  if (trimmed === "." || trimmed === "..") refuse("INVALID_NAME", "Enter a real name");
+  if (/[\\/:*?"<>|]/.test(trimmed)) {
+    refuse("INVALID_NAME", 'A name cannot contain \\ / : * ? " < > |');
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    if (trimmed.charCodeAt(i) < 0x20) {
+      refuse("INVALID_NAME", "A name cannot contain control characters");
+    }
+  }
+}
+
+/**
+ * Rust twin: validate_destination in src-tauri/src/operations/plan.rs. "Full
+ * path" is decided by shape — drive-rooted (`D:\`, `D:/`) or `\\` UNC — the
+ * way the Windows build's `Path::is_absolute` answers, so the mock and the
+ * shipped backend agree (same reasoning as commit f1f44e2).
+ */
+function validateDestination(destination: string): void {
+  if (destination.trim() === "") refuse("NO_DESTINATION", "Choose a destination");
+  if (destination.includes("\0")) {
+    refuse("INVALID_DESTINATION", "The destination path is not a valid path");
+  }
+  if (!/^[A-Za-z]:[\\/]/.test(destination) && !destination.startsWith("\\\\")) {
+    refuse("INVALID_DESTINATION", "The destination must be a full path");
+  }
+  if (destination.split(/[\\/]/).includes("..")) {
+    refuse("INVALID_DESTINATION", "The destination must not contain ..");
+  }
 }
 
 /**
@@ -134,19 +180,47 @@ export class MockOperationEngine {
   }
 
   preview(plan: OperationPlan): OperationPreview {
-    if (plan.items.length === 0) throw new Error("NO_OPERATION_ITEMS");
+    if (plan.items.length === 0) refuse("NO_OPERATION_ITEMS", "Select at least one item");
+    if (plan.items.length > MAX_ITEMS) {
+      refuse("TOO_MANY_OPERATION_ITEMS", `At most ${MAX_ITEMS} items in one operation`);
+    }
     const groups = plan.groups ?? [];
     if (
       groups.length > MAX_GROUP_REFS ||
       groups.reduce((n, g) => n + g.items.length, 0) > MAX_GROUP_REFS
     ) {
-      throw new Error("TOO_MANY_OPERATION_GROUPS");
+      refuse(
+        "TOO_MANY_OPERATION_GROUPS",
+        `At most ${MAX_GROUP_REFS} duplicate group members in one operation`,
+      );
     }
-    if (plan.kind.kind === "rename" && plan.items.length !== 1) {
-      throw new Error("RENAME_NEEDS_ONE_ITEM");
+    const seen = new Set<string>();
+    for (const item of plan.items) {
+      const key = `${item.scanId}:${item.nodeId}`;
+      if (seen.has(key)) {
+        refuse("OPERATION_ITEM_REPEATED", "The same item appears twice in one operation");
+      }
+      seen.add(key);
     }
-    const destination = destinationOf(plan.kind);
-    if (destination !== null && destination.trim() === "") throw new Error("NO_DESTINATION");
+    switch (plan.kind.kind) {
+      case "rename":
+        if (plan.items.length !== 1) {
+          refuse("RENAME_NEEDS_ONE_ITEM", "Rename applies to a single item");
+        }
+        validateFileName(plan.kind.newName);
+        break;
+      case "copy":
+      case "move":
+      case "archiveZip":
+        validateDestination(plan.kind.destination);
+        break;
+      case "quarantine":
+        validateDestination(plan.kind.quarantineRoot);
+        break;
+      case "recycle":
+      case "permanentDelete":
+        break;
+    }
 
     const byScan = new Map<string, number[]>();
     for (const item of plan.items) {

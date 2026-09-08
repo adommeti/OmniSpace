@@ -119,8 +119,12 @@ function duplicateError(error: unknown): AppError {
   };
 }
 
-/** Operation refusals carry the same codes as the Rust service. */
+/**
+ * Operation refusals carry the same codes as the Rust service; a plan
+ * refusal arrives with its Rust wording already attached.
+ */
 function operationError(error: unknown): AppError {
+  if (error instanceof AppErrorException) return error.error;
   const code = error instanceof Error ? error.message : "OPERATION_NOT_FOUND";
   const messages: Record<string, string> = {
     OPERATION_NOT_FOUND: "That operation is not in the journal.",
@@ -128,10 +132,14 @@ function operationError(error: unknown): AppError {
     OPERATION_ALREADY_RUNNING: "Wait for the running file operation to finish.",
     OPERATION_NOT_RUNNING: "That operation is not running.",
     OPERATION_RUNNING: "Cancel the operation before removing its journal entry.",
-    NO_OPERATION_ITEMS: "Select at least one item.",
+    NO_OPERATION_ITEMS: "Select at least one item",
+    TOO_MANY_OPERATION_ITEMS: "At most 10000 items in one operation",
     TOO_MANY_OPERATION_GROUPS: "At most 10000 duplicate group members in one operation",
-    RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item.",
-    NO_DESTINATION: "Choose a destination.",
+    OPERATION_ITEM_REPEATED: "The same item appears twice in one operation",
+    RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item",
+    INVALID_NAME: "Enter a name",
+    NO_DESTINATION: "Choose a destination",
+    INVALID_DESTINATION: "The destination must be a full path",
     NODE_NOT_FOUND: "Those items are not in this scan any more.",
   };
   return {
