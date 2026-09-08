@@ -5,6 +5,7 @@ export {
   useExportCsv,
   useExportScan,
   useExportXlsx,
+  useFileDrop,
   useImportExportProgress,
   useImportScan,
 } from "./hooks";

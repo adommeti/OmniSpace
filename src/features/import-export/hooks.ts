@@ -6,6 +6,7 @@ import { useBackend } from "@/lib/backend";
 import type {
   ExportReportRequest,
   ExportScanRequest,
+  FileDropEvent,
   ImportExportProgress,
   JobKind,
 } from "@/lib/tauri";
@@ -86,4 +87,31 @@ export function useImportExportProgress(kind: JobKind, active: boolean) {
   }, [backend, kind, active]);
 
   return active ? progress : null;
+}
+
+/**
+ * Subscribes to native file drops while `active`; returns whether a drag is
+ * currently over the window. `onDrop` is a real effect dependency (not a
+ * latest-ref), so callers pass a stable (`useCallback`) function.
+ */
+export function useFileDrop(active: boolean, onDrop: (paths: string[]) => void): boolean {
+  const backend = useBackend();
+  const [dragActive, setDragActive] = useState(false);
+
+  useEffect(() => {
+    if (!active) return undefined;
+    const unsubscribe = backend.onFileDrop((event: FileDropEvent) => {
+      if (event.type === "enter") setDragActive(true);
+      else if (event.type === "leave") setDragActive(false);
+      else if (event.type === "drop") {
+        setDragActive(false);
+        onDrop(event.paths);
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [backend, active, onDrop]);
+
+  return active && dragActive;
 }

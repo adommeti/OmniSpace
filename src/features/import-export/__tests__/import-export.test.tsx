@@ -1,5 +1,6 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders } from "@/features/explorer/__tests__/helpers";
@@ -85,6 +86,88 @@ describe("ImportScanDialog", () => {
 
     await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/checksum verification/i);
+    backend.dispose();
+  });
+
+  it("imports the first dropped .omniscan path and shows the outcome", async () => {
+    const backend = mock();
+    backend.importScan = vi.fn().mockResolvedValue(OUTCOME);
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\Users\\me\\notes.txt", "C:\\Users\\me\\finance.OMNISCAN"]);
+    });
+
+    expect(await screen.findByText("Imported: Finance Q2")).toBeVisible();
+    expect(backend.importScan).toHaveBeenCalledTimes(1);
+    expect(backend.importScan).toHaveBeenCalledWith("C:\\Users\\me\\finance.OMNISCAN");
+    backend.dispose();
+  });
+
+  it("rejects a drop with no .omniscan file in the dialog's alert and never calls the backend", async () => {
+    const backend = mock();
+    backend.importScan = vi.fn();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\x\\archive.zip"]);
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "OmniSpace only imports .omniscan files",
+    );
+    expect(backend.importScan).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /choose a \.omniscan file/i })).toBeVisible();
+    backend.dispose();
+  });
+
+  it("ignores drops while a package is already validating", async () => {
+    const backend = mock();
+    let resolve!: (value: ImportOutcome | null) => void;
+    backend.importScan = vi.fn(
+      () =>
+        new Promise<ImportOutcome | null>((r) => {
+          resolve = r;
+        }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
+    expect(await screen.findByText(/validating package/i)).toBeVisible();
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\x\\b.omniscan"]);
+    });
+
+    expect(backend.importScan).toHaveBeenCalledTimes(1);
+    resolve(OUTCOME);
+    expect(await screen.findByText("Imported: Finance Q2")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("stops listening for drops when the dialog is closed", async () => {
+    const backend = mock();
+    const unsubscribe = vi.fn();
+    backend.onFileDrop = vi.fn(() => unsubscribe);
+
+    function Wrapper() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(false)}>
+            close
+          </button>
+          <ImportScanDialog open={open} onOpenChange={setOpen} />
+        </>
+      );
+    }
+
+    renderWithProviders(<Wrapper />, backend);
+    expect(backend.onFileDrop).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "close", hidden: true }));
+    expect(unsubscribe).toHaveBeenCalled();
     backend.dispose();
   });
 });

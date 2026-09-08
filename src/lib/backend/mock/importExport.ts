@@ -70,7 +70,9 @@ export class MockImportExportEngine {
     // Mirrors `resolve_import_source` in
     // src-tauri/src/commands/import_export.rs: existence first, extension
     // second, then the package validators.
-    if (lower.includes("missing")) throw new Error("IMPORT_SOURCE_NOT_FOUND");
+    if (basename(sourcePath).toLowerCase().includes("missing")) {
+      throw new Error("IMPORT_SOURCE_NOT_FOUND");
+    }
     if (!lower.endsWith(".omniscan")) throw new Error("IMPORT_SOURCE_WRONG_EXTENSION");
     const jobId = this.job("importPackage");
     this.progress(jobId, "importPackage", "preparing", 0, 0);

@@ -358,3 +358,39 @@ describe("mock backend: scans", () => {
     expect(later.find((s) => s.scanId === "scan-running-01")?.state).toBe("completedWithErrors");
   });
 });
+
+describe("mock backend: import drop", () => {
+  it("fans simulated drops out to onFileDrop listeners until unsubscribed", () => {
+    const b = backend();
+    const seen: unknown[] = [];
+    const unsubscribe = b.onFileDrop((event) => seen.push(event));
+
+    b.simulateFileDrop(["C:\\a.omniscan"]);
+    unsubscribe();
+    b.simulateFileDrop(["C:\\b.omniscan"]);
+
+    expect(seen).toEqual([{ type: "drop", paths: ["C:\\a.omniscan"] }]);
+  });
+
+  it("rejects a non-.omniscan path with IMPORT_SOURCE_WRONG_EXTENSION", async () => {
+    const b = backend();
+    const err = await b.importScan("C:\\x\\a.zip").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppErrorException);
+    expect((err as AppErrorException).error).toMatchObject({
+      code: "IMPORT_SOURCE_WRONG_EXTENSION",
+      category: "import",
+      message: "OmniSpace only imports .omniscan files",
+    });
+  });
+
+  it("rejects a missing package with IMPORT_SOURCE_NOT_FOUND", async () => {
+    const b = backend();
+    const err = await b.importScan("C:\\x\\missing.omniscan").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppErrorException);
+    expect((err as AppErrorException).error).toMatchObject({
+      code: "IMPORT_SOURCE_NOT_FOUND",
+      category: "import",
+      message: "That file could not be found",
+    });
+  });
+});
