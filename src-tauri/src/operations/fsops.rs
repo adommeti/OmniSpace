@@ -39,6 +39,14 @@ pub trait FileMutator: Send + Sync {
     /// Permanent, unrecoverable removal.
     fn delete(&self, src: &Path, cancel: &CancellationToken) -> Result<(), Rejection>;
 
+    /// Remove whatever already sits at `dst` so an Overwrite can write over
+    /// it. The one step of a collision policy that destroys something, so
+    /// the service calls it only after the source's final revalidation.
+    /// Defaulted to the portable removal; a test can stand in here.
+    fn remove_for_overwrite(&self, dst: &Path) -> Result<(), Rejection> {
+        remove_object(dst)
+    }
+
     /// Whether [`FileMutator::recycle`] can work on this platform at all. The
     /// UI uses it to hide an option rather than offer one that always fails.
     fn supports_recycle(&self) -> bool;
