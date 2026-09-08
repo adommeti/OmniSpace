@@ -94,6 +94,7 @@ export {
   ACTIVE_DUPLICATE_STATES,
   DEFAULT_DUPLICATE_CONFIG,
   isActiveDuplicateRun,
+  MAX_DUPLICATE_SCOPES,
 } from "./dto/duplicates";
 export type {
   CollisionPolicy,

@@ -5,10 +5,18 @@ import type {
   DuplicateGroup,
   DuplicateRun,
   DuplicateRunConfig,
+  DuplicateScope,
   Page,
   PageRequest,
 } from "@/lib/tauri";
-import { MAX_PAGE_SIZE } from "@/lib/tauri";
+import { MAX_DUPLICATE_SCOPES, MAX_PAGE_SIZE } from "@/lib/tauri";
+
+/** Mirrors `is_opaque_id` in src-tauri/src/db/paths.rs. */
+const OPAQUE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isOpaqueId(id: string): boolean {
+  return OPAQUE_ID.test(id);
+}
 
 /**
  * Simulated duplicate engine for browser preview, macOS/Linux development and
@@ -102,14 +110,22 @@ export class MockDuplicateEngine {
   }
 
   start(config: DuplicateRunConfig): DuplicateRun {
+    // Refusals here follow the same order as Rust `DuplicateRunConfig::validated`
+    // and `DuplicateManager::resolve_scopes`, so the two engines never disagree
+    // on which problem a bad config gets reported for (issues #90, #91).
     if (config.scopes.length === 0) throw new Error("NO_DUPLICATE_SCOPES");
+    if (config.scopes.length > MAX_DUPLICATE_SCOPES) throw new Error("TOO_MANY_DUPLICATE_SCOPES");
 
-    // A folder cannot be analysed together with the whole scan or an
-    // ancestor folder that already contains it (issue #90; mirrors Rust
-    // `DuplicateRunConfig::validated` and `DuplicateManager::resolve_scopes`).
-    const seen: { scanId: string; nodeId: number | null }[] = [];
+    const seen: DuplicateScope[] = [];
     for (const scope of config.scopes) {
       const nodeId = scope.nodeId ?? null;
+      if (!isOpaqueId(scope.scanId)) throw new Error("INVALID_SCAN_ID");
+      if (seen.some((s) => s.scanId === scope.scanId && s.nodeId === nodeId)) {
+        throw new Error("DUPLICATE_SCOPE_REPEATED");
+      }
+      // A folder cannot be analysed together with the whole scan that
+      // contains it. Folder-vs-ancestor-folder overlap needs the mock's
+      // node tree and is checked below, once every scan id is known valid.
       if (seen.some((s) => s.scanId === scope.scanId && (s.nodeId === null || nodeId === null))) {
         throw new Error("OVERLAPPING_DUPLICATE_SCOPES");
       }
