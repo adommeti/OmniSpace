@@ -15,9 +15,10 @@ import type {
   PageRequest,
   PreviewItem,
   Recoverability,
+  VolumeKind,
 } from "@/lib/tauri";
 import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";
-import { isSameOrInside, shareOf } from "@/lib/validation/paths";
+import { isSameOrInside, recycleBinFor, shareOf } from "@/lib/validation/paths";
 
 /** What the mock needs from the scan side to resolve a selection. */
 export interface MockOperationSource {
@@ -33,6 +34,8 @@ export interface MockOperationSource {
     relative: string;
   }[];
   markScansStale(scanIds: string[], at: number): void;
+  /** Drive-type answer for one letter, mirroring `recycle::platform_drive_kind`. */
+  driveKind(letter: string): VolumeKind;
 }
 
 interface ResolvedItem {
@@ -158,9 +161,13 @@ export class MockOperationEngine {
         const destinationPath = this.destinationFor(plan.kind, node, now);
         const seed = pathSeed(node.displayPath);
         let issue: ItemIssue | null = null;
-        if (plan.kind.kind === "recycle" && shareOf(node.displayPath) !== null) {
-          // A network share has no Recycle Bin; say so at preview so the
-          // confirmation counts these items out (mirrors quarantine::share_of).
+        if (
+          plan.kind.kind === "recycle" &&
+          recycleBinFor(node.displayPath, (l) => this.source.driveKind(l)) === "absent"
+        ) {
+          // No Recycle Bin on a share, a mapped drive or a device path; say
+          // so at preview so the confirmation counts these items out
+          // (mirrors recycle::recycle_bin_for, issue #86).
           issue = "unsupported";
         } else if (
           plan.kind.kind === "quarantine" &&
@@ -424,7 +431,12 @@ export class MockOperationEngine {
   ): OperationPreview {
     const collisions = items.filter((i) => i.issue === "collision").length;
     const unsupported = items.filter((i) => i.issue === "unsupported").length;
-    const network = items.some((i) => i.displayPath.startsWith("\\\\"));
+    const destination = destinationOf(plan.kind);
+    // Mirrors `describe()` in service.rs: a UNC share on either side, not
+    // "no Recycle Bin" (mapped drives surface through `unsupported` instead).
+    const network =
+      items.some((i) => shareOf(i.displayPath) !== null) ||
+      (destination !== null && shareOf(destination) !== null);
     const warnings: string[] = [];
     if (collisions > 0) {
       warnings.push(
@@ -457,7 +469,7 @@ export class MockOperationEngine {
       directoryCount: items.filter((i) => i.isDirectory).length,
       totalBytes: items.reduce((a, i) => a + i.size, 0),
       sourceSummary: summarise(items),
-      destination: destinationOf(plan.kind),
+      destination,
       collisions,
       missing: 0,
       unsupported,

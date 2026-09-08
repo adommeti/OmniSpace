@@ -334,6 +334,19 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         engine.markStale(scanIds, at);
         for (const scanId of scanIds) query.invalidate(scanId);
       },
+      // Mirrors `recycle::platform_drive_kind` via a mapped drive's scan, the
+      // only drive kind this mock's seed data distinguishes; everything else
+      // reads as fixed (issue #86).
+      driveKind: (letter) =>
+        engine
+          .list()
+          .some(
+            (s) =>
+              s.targetKind === "mappedDrive" &&
+              s.displayPath.toUpperCase().startsWith(`${letter}:`),
+          )
+          ? "mapped"
+          : "fixed",
     },
     now,
   );

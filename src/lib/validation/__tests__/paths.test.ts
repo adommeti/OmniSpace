@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { isSameOrInside, parseExclusions, parseWindowsPath } from "../paths";
+import type { VolumeKind } from "@/lib/tauri";
+
+import { isSameOrInside, parseExclusions, parseWindowsPath, recycleBinFor } from "../paths";
 
 function ok(input: string) {
   const result = parseWindowsPath(input);
@@ -74,5 +76,39 @@ describe("isSameOrInside", () => {
         "\\\\FS01\\ENG\\.omnispace-quarantine\\2026-01-01\\x",
       ),
     ).toBe(true);
+  });
+});
+
+describe("recycleBinFor", () => {
+  const kind = (letter: string): VolumeKind => {
+    const table: Record<string, VolumeKind> = {
+      C: "fixed",
+      E: "removable",
+      Z: "mapped",
+      F: "optical",
+    };
+    return table[letter] ?? "unknown";
+  };
+
+  it("is present on a local fixed or removable volume, mirroring recycle::recycle_bin_for", () => {
+    expect(recycleBinFor("C:\\Users\\a.txt", kind)).toBe("present");
+    expect(recycleBinFor("\\\\?\\C:\\Users\\a.txt", kind)).toBe("present");
+    expect(recycleBinFor("E:\\a.txt", kind)).toBe("present");
+    expect(recycleBinFor("c:\\lower.txt", kind)).toBe("present");
+  });
+
+  it("is absent on a share, a mapped drive or a device path", () => {
+    expect(recycleBinFor("\\\\fs01\\eng\\a.txt", kind)).toBe("absent");
+    expect(recycleBinFor("\\\\?\\UNC\\fs01\\eng\\a.txt", kind)).toBe("absent");
+    expect(recycleBinFor("Z:\\archive\\a.txt", kind)).toBe("absent");
+    expect(recycleBinFor("F:\\iso\\a.txt", kind)).toBe("absent");
+    expect(recycleBinFor("G:\\a.txt", kind)).toBe("absent");
+    expect(recycleBinFor("\\\\.\\PhysicalDrive0", kind)).toBe("absent");
+    expect(recycleBinFor("\\\\?\\Volume{0000}\\a.txt", kind)).toBe("absent");
+  });
+
+  it("says nothing about a path with no Windows shape", () => {
+    expect(recycleBinFor("relative\\a.txt", kind)).toBe("unknown");
+    expect(recycleBinFor("/tmp/a.txt", kind)).toBe("unknown");
   });
 });

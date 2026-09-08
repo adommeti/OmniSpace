@@ -1,4 +1,4 @@
-import type { TargetKind } from "@/lib/tauri";
+import type { TargetKind, VolumeKind } from "@/lib/tauri";
 
 /**
  * Immediate, client-side syntax validation for Windows paths (UX_SPEC §5:
@@ -173,6 +173,23 @@ export function isSameOrInside(ancestor: string, descendant: string): boolean {
   const a = norm(ancestor);
   const d = norm(descendant);
   return d === a || d.startsWith(`${a}\\`);
+}
+
+export type RecycleBin = "present" | "absent" | "unknown";
+
+/**
+ * Where a Recycle Bin can exist, decided from the path shape plus one
+ * drive-type answer. Mirrors `recycle::recycle_bin_for`
+ * (src-tauri/src/operations/recycle.rs).
+ */
+export function recycleBinFor(path: string, driveKind: (letter: string) => VolumeKind): RecycleBin {
+  const extended = path.startsWith("\\\\?\\");
+  const stripped = extended ? path.slice(4) : path;
+  if (stripped.startsWith("\\\\") || stripped.startsWith("UNC\\")) return "absent";
+  const letter = /^([A-Za-z]):/.exec(stripped)?.[1];
+  if (letter === undefined) return extended ? "absent" : "unknown";
+  const kind = driveKind(letter.toUpperCase());
+  return kind === "fixed" || kind === "removable" ? "present" : "absent";
 }
 
 /** Validate a single exclusion pattern (path prefix or glob). */

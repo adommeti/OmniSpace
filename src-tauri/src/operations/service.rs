@@ -29,6 +29,7 @@ use crate::domain::{
     OperationKind, OperationProgress, OperationState, ScanId,
 };
 use crate::error::{AppError, AppResult};
+use crate::locations::VolumeKind;
 use crate::query::{Page, PageRequest};
 use crate::scan::time::now_ms;
 
@@ -42,6 +43,7 @@ use super::plan::{
     MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
 };
 use super::quarantine;
+use super::recycle::{self, RecycleBin};
 use super::validate::{self, Rejection};
 
 /// Destructive batches are serialised. See the module note.
@@ -182,7 +184,7 @@ impl OperationManager {
         };
         let operation_id =
             super::plan::new_operation_id(self.counter.fetch_add(1, Ordering::SeqCst), now);
-        assign_destinations(&plan, &mut items, now)?;
+        assign_destinations(&plan, &mut items, now, &recycle::platform_drive_kind)?;
         let preview = self.describe(&operation_id, &plan, &items);
 
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1078,6 +1080,7 @@ fn assign_destinations(
     plan: &OperationPlan,
     items: &mut [ResolvedItem],
     now: i64,
+    drive_kind: &dyn Fn(char) -> VolumeKind,
 ) -> AppResult<()> {
     if let Some(destination) = plan.kind.destination() {
         let destination = Path::new(destination);
@@ -1139,11 +1142,13 @@ fn assign_destinations(
             item.destination = Some(destination);
         }
 
-        // A network share has no Recycle Bin (windows.rs refuses these at run
-        // time); say so at preview so the confirmation counts them out.
+        // No Recycle Bin on a share, a mapped drive or a device path
+        // (windows.rs refuses these at run time through the same predicate);
+        // say so at preview so the confirmation counts them out (issues #77,
+        // #86).
         if item.issue.is_none()
             && matches!(plan.kind, OperationKind::Recycle)
-            && quarantine::share_of(&item.display_path).is_some()
+            && recycle::recycle_bin_for(&item.display_path, drive_kind) == RecycleBin::Absent
         {
             item.issue = Some(ItemIssue::Unsupported);
         }
@@ -1311,7 +1316,10 @@ mod tests {
             resolved_item(2, local.to_str().unwrap()),
         ];
 
-        assign_destinations(&recycle_plan(), &mut items, now_ms()).unwrap();
+        assign_destinations(&recycle_plan(), &mut items, now_ms(), &|_| {
+            VolumeKind::Fixed
+        })
+        .unwrap();
 
         assert_eq!(items[0].issue, Some(ItemIssue::Unsupported));
         assert_eq!(items[1].issue, None);
@@ -1321,9 +1329,56 @@ mod tests {
     fn permanent_delete_does_not_mark_network_items_unsupported() {
         let mut items = vec![resolved_item(1, "\\\\fs01\\eng\\a.txt")];
 
-        assign_destinations(&permanent_delete_plan(), &mut items, now_ms()).unwrap();
+        assign_destinations(&permanent_delete_plan(), &mut items, now_ms(), &|_| {
+            VolumeKind::Fixed
+        })
+        .unwrap();
 
         assert_ne!(items[0].issue, Some(ItemIssue::Unsupported));
+    }
+
+    /// Issue #86: preview used to notice only UNC shares. `windows.rs`
+    /// additionally refuses `\\.\`/`\\?\` non-drive paths and any drive
+    /// letter that is not fixed or removable (mapped, optical, unknown),
+    /// so those used to pass preview and only fail at execution.
+    #[test]
+    fn recycle_refuses_mapped_drives_and_device_paths_at_preview() {
+        let kind = |letter: char| match letter.to_ascii_uppercase() {
+            'C' | 'E' => VolumeKind::Fixed,
+            'Z' => VolumeKind::Mapped,
+            'F' => VolumeKind::Optical,
+            _ => VolumeKind::Unknown,
+        };
+        let mut items = vec![
+            resolved_item(1, "Z:\\archive\\a.txt"),
+            resolved_item(2, "\\\\.\\PhysicalDrive0"),
+            resolved_item(3, "\\\\?\\Volume{0000}\\a.txt"),
+            resolved_item(4, "F:\\iso\\a.txt"),
+            resolved_item(5, "\\\\?\\C:\\data\\a.txt"),
+            resolved_item(6, "E:\\a.txt"),
+        ];
+
+        assign_destinations(&recycle_plan(), &mut items, now_ms(), &kind).unwrap();
+
+        for item in &items[..4] {
+            assert_eq!(
+                item.issue,
+                Some(ItemIssue::Unsupported),
+                "{:?}",
+                item.display_path
+            );
+        }
+        // These would-be-Present items land on a drive that does not exist on
+        // this test machine, so preview instead notices `Missing` -- the
+        // point here is only that neither is `Unsupported`.
+        for item in &items[4..] {
+            assert_ne!(
+                item.issue,
+                Some(ItemIssue::Unsupported),
+                "{:?}",
+                item.display_path
+            );
+        }
     }
 
     /// A sink that, on seeing a terminal `operations://state` event, calls
