@@ -158,7 +158,9 @@ pub async fn cancel_elevated_task(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
     use crate::db::CatalogScan;
+    #[cfg(not(windows))]
     use crate::domain::{ScanPhase, ScanProfile, ScanSource, ScanState, TargetKind};
     use crate::elevation::ElevationTaskState;
 
@@ -169,7 +171,10 @@ mod tests {
     }
 
     /// Mirrors the fixture in `db::catalog::tests::scan` — a minimal, fully
-    /// populated catalogued scan row.
+    /// populated catalogued scan row. Only the off-Windows refusal test seeds
+    /// a scan, so the fixture is gated with it to keep the Windows test build
+    /// free of dead code.
+    #[cfg(not(windows))]
     fn catalogued_scan(id: &str) -> CatalogScan {
         CatalogScan {
             scan_id: ScanId::new(id),
@@ -195,6 +200,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn seed_scan(state: &AppState, id: &str) {
         state
             .catalog
