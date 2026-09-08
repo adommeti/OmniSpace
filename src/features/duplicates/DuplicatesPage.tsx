@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { ErrorState } from "@/components/states";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { IMPORTED_SCAN_DISABLED_REASON, SelectionOperations } from "@/features/operations";
+import { SelectionOperations } from "@/features/operations";
 import { useScans } from "@/features/scans/hooks";
 import type { DuplicateRunConfig } from "@/lib/tauri";
 import { isActiveDuplicateRun, toAppError } from "@/lib/tauri";
@@ -55,24 +55,6 @@ export function DuplicatesPage() {
     () => (selectedRunId === null ? [] : toPlanGroups(selection, selectedRunId)),
     [selection, selectedRunId],
   );
-  // Imported scans are read-only for file operations (ADR-012); a duplicate
-  // run only reads, so the selection is offered but its actions are blocked.
-  const importedScanIds = useMemo(
-    () => new Set((scans.data ?? []).filter((s) => s.source === "imported").map((s) => s.scanId)),
-    [scans.data],
-  );
-  const touchesImported = items.some((item) => importedScanIds.has(item.scanId));
-  // Fail closed: if the scan list could not be loaded, there is no way to
-  // tell whether the selection touches an imported (read-only) snapshot, so
-  // file operations stay blocked rather than silently allowed.
-  const disabledReason = scans.isError
-    ? "the scan list could not be loaded, so the offline-snapshot check cannot be made — retry above"
-    : scans.data === undefined
-      ? "the scan list is still loading, so the offline-snapshot check cannot be made yet"
-      : touchesImported
-        ? IMPORTED_SCAN_DISABLED_REASON
-        : undefined;
-
   const run = useDuplicateRun(selectedRunId);
   const active = list.some(isActiveDuplicateRun);
   const current = run.data;
@@ -173,7 +155,6 @@ export function DuplicatesPage() {
           groupCount={summary.groups}
           onClear={clear}
           onStarted={clear}
-          disabledReason={disabledReason}
         />
       )}
     </div>

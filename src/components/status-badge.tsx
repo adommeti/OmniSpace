@@ -30,6 +30,7 @@ interface StatusBadgeProps {
   icon?: LucideIcon;
   spinning?: boolean;
   className?: string;
+  title?: string;
   children: React.ReactNode;
 }
 
@@ -38,10 +39,15 @@ export function StatusBadge({
   icon: Icon,
   spinning = false,
   className,
+  title,
   children,
 }: StatusBadgeProps) {
   return (
-    <span data-slot="status-badge" className={cn(statusBadgeVariants({ tone }), className)}>
+    <span
+      data-slot="status-badge"
+      className={cn(statusBadgeVariants({ tone }), className)}
+      title={title}
+    >
       {Icon && <Icon aria-hidden="true" className={cn(spinning && "animate-spin")} />}
       {children}
     </span>
@@ -60,7 +66,11 @@ export function ScanStateBadge({ state, className }: { state: ScanState; classNa
 export function ScanSourceBadge({ source }: { source: ScanSource }) {
   if (source !== "imported") return null;
   return (
-    <StatusBadge tone="neutral" icon={Download}>
+    <StatusBadge
+      tone="neutral"
+      icon={Download}
+      title="A snapshot of another machine's filesystem. Every item is re-checked against this machine immediately before an operation touches it; anything not found there is reported and skipped."
+    >
       Imported snapshot
     </StatusBadge>
   );

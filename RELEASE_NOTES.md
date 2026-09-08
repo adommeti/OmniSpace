@@ -112,48 +112,44 @@ Carried forward from the V1 audit, and true as shipped.
     `C:\Windows` or `Program Files`. The preview and the typed confirmation for
     permanent deletion are the only safeguards.
 17. **Operations are limited to 10,000 items per batch**, one batch at a time.
-18. **File operations are disabled for imported scans**, which are offline
-    snapshots of another machine.
 
 **Import and export**
 
-19. **CSV export of Files or Errors stops being correct past 1,000,000 rows.**
+18. **CSV export of Files or Errors stops being correct past 1,000,000 rows.**
     The page cursor advances beyond a clamped offset and repeats the same page.
     Keep CSV exports of those two datasets under a million rows.
-20. **Extension and Owner exports are top-500, not exhaustive.**
-21. **Extension, Age and Owner exports honour only the scope**, not the full
+19. **Extension and Owner exports are top-500, not exhaustive.**
+20. **Extension, Age and Owner exports honour only the scope**, not the full
     set of grid filters. Only Files and Errors exports reflect the current view
     exactly.
-22. **XLSX sheets truncate at 1,048,575 rows**, a format limit. The export's
+21. **XLSX sheets truncate at 1,048,575 rows**, a format limit. The export's
     info sheet says so and directs you to CSV.
-23. **Imported scans are permanently read-only.** There is no reconciliation
-    flow back to a live filesystem.
-24. **Drag-and-drop import is not wired.** Use the file picker.
+22. **Drag-and-drop import is not wired.** Use the file picker.
 
 **AI analyst**
 
-25. **The analyst is read-only and cannot be talked into being otherwise.** The
+23. **The analyst is read-only and cannot be talked into being otherwise.** The
     boundary is enforced by the type system rather than by prompt instructions:
     the tool context carries only read interfaces, so no mutation tool exists
     to call. Eleven tools are registered, all of them queries against the scan
     index.
-26. **File contents never leave the machine.** Nothing is ever opened or read.
+24. **File contents never leave the machine.** Nothing is ever opened or read.
     **Full file and folder paths, filenames, sizes, dates, owner names and SIDs
     do leave the machine** and are sent to the configured provider when the AI
     is enabled. The in-application disclosure states this before first use.
-27. **An API key and an external provider are required.** The AI is off until
+25. **An API key and an external provider are required.** The AI is off until
     configured, and the rest of the application is fully functional without it.
 
 **Verification**
 
-28. **Windows performance is unmeasured.** Every published benchmark figure
+26. **Windows performance is unmeasured.** Every published benchmark figure
     comes from macOS running an in-process synthetic generator. No number in
     this project describes NTFS, Win32 enumeration, SMB or a cold cache.
-29. **One Windows environment has been tested.** There is no coverage of
+27. **One Windows environment has been tested.** There is no coverage of
     Windows 10 versus 11 versus Server, of a domain-joined host, of a real SMB
     share, or of a volume without a Recycle Bin. Those code paths are written
     and reviewed; they are not exercised anywhere.
-30. **Accessibility has not been verified with real assistive technology.**
+28. **Accessibility has not been verified with real assistive technology.**
     Keyboard and contrast verification was performed on macOS Chromium. No
     NVDA, JAWS or Narrator testing has been done, and Windows high-contrast
     mode and OS text scaling are unverified.

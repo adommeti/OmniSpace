@@ -595,7 +595,7 @@ Security:
 - validate SQLite header/schema;
 - validate checksums;
 - atomically install into imports directory;
-- imported scans are offline snapshots.
+- imported scans are snapshots; their paths are revalidated per item (FR-904) before any operation.
 
 ## 19. AI architecture
 
