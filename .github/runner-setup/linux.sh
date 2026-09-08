@@ -127,6 +127,29 @@ else
   printf '\n\033[33mnote: no runner directory found under %s -- add %s/.cargo/bin to the runner PATH by hand if you want interactive debugging to match CI\033[0m\n' "$HOME" "$HOME"
 fi
 
+# ---------------------------------------------------------------------------
+# Service recovery.
+#
+# The stock actions/runner systemd unit has no `Restart=` directive: a crash,
+# or a runner that loses contact with GitHub and gets killed, just stays dead
+# until someone notices. A drop-in adds `Restart=always` without touching the
+# generated unit file, so re-running `./svc.sh` (an upgrade, say) never clobbers
+# it. Run this while the runner is idle -- the restart below kills a job in
+# flight.
+# ---------------------------------------------------------------------------
+if [ -n "$runner_dir" ]; then
+  unit=$(cat "$runner_dir/.service" 2>/dev/null || true)
+  if [ -z "$unit" ]; then
+    printf '\n\033[33mnote: no .service file in %s -- install the service with ./svc.sh install first, then re-run this script\033[0m\n' "$runner_dir"
+  else
+    say "Service recovery ($unit)"
+    sudo mkdir -p "/etc/systemd/system/$unit.d"
+    printf '[Service]\nRestart=always\nRestartSec=30\n' | sudo tee "/etc/systemd/system/$unit.d/restart.conf" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl restart "$unit"
+  fi
+fi
+
 say "Done. Versions now on this box:"
 node --version
 pnpm --version
@@ -137,3 +160,6 @@ pkg-config --modversion webkit2gtk-4.1
 # -VERSION, not a bare invocation: makensis with no arguments prints usage and
 # exits non-zero, which `set -e` would take as a failed provision.
 makensis -VERSION
+if [ -n "${unit:-}" ]; then
+  systemctl show "$unit" -p Restart -p RestartUSec
+fi

@@ -1,0 +1,95 @@
+# A self-hosted runner that loses network contact mid-job does not fail the
+# job with a code error -- GitHub marks it failed with an annotation reading
+# "lost communication with the server". That is not a code problem and does
+# not deserve a red PR; this workflow notices the specific annotation and
+# reruns just that run's failed jobs, once, then tells the PR what happened.
+name: Rerun lost runner
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  rerun:
+    # run_attempt is read again from the REST API inside the step: the
+    # workflow_run payload carries the field too, but only the REST read is
+    # verified against a real response, so it is the authoritative guard. A
+    # rerun attempt completing fires another workflow_run "completed" event
+    # with run_attempt 2 -- without both guards a permanently dead runner
+    # would rerun the same run forever.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 2
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-run jobs that died because the runner lost contact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          PR_NUMBERS: ${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          attempt=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq '.run_attempt')
+          if [ "$attempt" -ge 2 ]; then
+            echo "run attempt is $attempt; only the first attempt is rerun automatically"
+            exit 0
+          fi
+
+          lost=()
+          real=()
+          while IFS=$'\t' read -r id runner name; do
+            [ -n "$id" ] || continue
+            is_lost=$(gh api "repos/$GH_REPO/check-runs/$id/annotations" \
+              --jq '[.[].message] | any(test("lost communication with the server"; "i"))')
+            if [ "$is_lost" = "true" ]; then
+              lost+=("$name on $runner")
+            else
+              real+=("$name on $runner")
+            fi
+          done < <(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs" \
+            --jq '.jobs[] | select(.conclusion == "failure") | [.id, .runner_name // "unknown", .name] | @tsv')
+
+          if [ "${#lost[@]}" -eq 0 ]; then
+            echo "failed jobs are real failures, not rerunning"
+            exit 0
+          fi
+
+          gh api -X POST "repos/$GH_REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+
+          prs="${PR_NUMBERS:-}"
+          if [ -z "$prs" ]; then
+            # The workflow_run payload's pull_requests array can be empty even
+            # for a pull_request-triggered run, so fall back to a lookup by
+            # head branch.
+            prs=$(gh pr list --repo "$GH_REPO" --head "$HEAD_BRANCH" --state open --json number --jq '.[].number' | tr '\n' ' ')
+          fi
+
+          lost_list=$(printf -- '- %s\n' "${lost[@]}")
+          if [ "${#real[@]}" -gt 0 ]; then
+            real_list=$(printf -- '- %s\n' "${real[@]}")
+          else
+            real_list="none"
+          fi
+
+          run_url="${GITHUB_SERVER_URL:-https://github.com}/$GH_REPO/actions/runs/$RUN_ID"
+          body=$(printf 'CI run %s attempt %s died because a runner lost communication with GitHub, not a code failure:\n\n%s\nThe failed jobs were re-queued automatically; they start when the runner is back. Other failed jobs in the same run: %s' \
+            "$run_url" "$attempt" "$lost_list" "$real_list")
+
+          echo "::notice::rerunning attempt $attempt of run $RUN_ID after a lost-runner failure (${lost[*]})"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf '%s\n' "$body" >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+          for pr in $prs; do
+            gh pr comment "$pr" --repo "$GH_REPO" --body "$body"
+          done

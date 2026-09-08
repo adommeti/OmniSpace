@@ -82,7 +82,37 @@ else
   printf '\n\033[33mnote: no runner directory found under %s -- add %s/.cargo/bin to the runner PATH by hand if you want interactive debugging to match CI\033[0m\n' "$HOME" "$HOME"
 fi
 
+# ---------------------------------------------------------------------------
+# Service recovery. The stock actions/runner launchd plist has no KeepAlive
+# key, so a crashed runner process just stays dead. Run this while the runner
+# is idle -- the reload below kills a job in flight.
+#
+# KeepAlive only restarts the process; it does nothing for a sleeping Mac.
+# `sudo pmset -a sleep 0 disksleep 0` is the fix for that and is documented in
+# README.md rather than scripted here, since it is a machine-wide setting the
+# owner should decide on.
+# ---------------------------------------------------------------------------
+if [ -n "$runner_dir" ]; then
+  plist=$(cat "$runner_dir/.service" 2>/dev/null || true)
+  if [ -z "$plist" ]; then
+    printf '\n\033[33mnote: no .service file in %s -- install the service with ./svc.sh install first, then re-run this script\033[0m\n' "$runner_dir"
+  else
+    say "Service recovery ($plist)"
+    if ! /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist" >/dev/null 2>&1; then
+      /usr/libexec/PlistBuddy -c 'Add :KeepAlive bool true' "$plist"
+    else
+      /usr/libexec/PlistBuddy -c 'Set :KeepAlive true' "$plist"
+    fi
+    launchctl unload "$plist" || true
+    launchctl load -w "$plist"
+  fi
+fi
+
 say "Done. Versions now on this box:"
 rustc --version
 cargo clippy --version
 cargo audit --version
+if [ -n "${plist:-}" ]; then
+  /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist"
+  launchctl list | grep actions.runner || true
+fi

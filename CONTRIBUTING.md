@@ -137,6 +137,12 @@ pull request, so a syntax error in it fails the PR rather than a tagged
 release. `docs/windows-release.md` covers what the release workflow produces
 and how to build the same thing by hand.
 
+Two more workflows, `.github/workflows/rerun-lost-runner.yml` and
+`.github/workflows/runner-watchdog.yml`, are operational rather than a gate —
+they never run tests, they watch the self-hosted runners themselves and
+retry or report on them. See
+`.github/runner-setup/README.md#recovery`.
+
 ## Windows-specific code
 
 The Windows-only surface is roughly 1,099 lines, concentrated in:

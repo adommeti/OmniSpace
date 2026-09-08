@@ -1,0 +1,142 @@
+# The self-hosted runners have no dashboard: a machine going offline is
+# silent until someone notices a job stuck in the queue. This workflow polls
+# every 30 minutes, matches queued jobs to runner labels the same way
+# `runs-on` does, and files (or updates, or closes) an issue per offline
+# runner that has work waiting for it.
+#
+# Listing self-hosted runners needs the Administration:read permission, which
+# is not grantable to the default GITHUB_TOKEN. RUNNER_ADMIN_TOKEN (a
+# fine-grained PAT) is used for that ONE call only; everything else here --
+# runs, jobs, issues, labels -- uses the workflow's own token.
+name: Runner watchdog
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  issues: write
+
+concurrency:
+  group: runner-watchdog
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: File an issue for each runner that is offline with work queued for it
+        env:
+          RUNNER_ADMIN_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${RUNNER_ADMIN_TOKEN:-}" ]; then
+            echo "::notice::RUNNER_ADMIN_TOKEN is not set; the watchdog cannot list runners. See .github/runner-setup/README.md#recovery"
+            exit 0
+          fi
+
+          runners=$(GH_TOKEN="$RUNNER_ADMIN_TOKEN" gh api --paginate "repos/$GH_REPO/actions/runners" \
+            --jq '.runners[] | {name, status, labels: [.labels[].name]}' | jq -s .)
+
+          # Every workflow's queued/in-progress jobs, not just CI's: a queued
+          # Windows Release job stuck behind a dead ghwindows01 is exactly as
+          # stuck as a queued CI job.
+          queued_raw=""
+          for status in queued in_progress; do
+            run_ids=$(gh api --paginate "repos/$GH_REPO/actions/runs?status=$status&per_page=100" --jq '.workflow_runs[].id')
+            for id in $run_ids; do
+              jobs_for_run=$(gh api --paginate "repos/$GH_REPO/actions/runs/$id/jobs?filter=latest" \
+                --jq '.jobs[] | select(.status == "queued") | {run_id: '"$id"', name, labels, created_at, html_url}')
+              if [ -n "$jobs_for_run" ]; then
+                queued_raw="$queued_raw
+          $jobs_for_run"
+              fi
+            done
+          done
+          queued=$(printf '%s' "$queued_raw" | jq -s '.')
+
+          # `contains` on arrays is subset containment, which is exactly the
+          # `runs-on` label-matching rule: a runner must carry every label the
+          # job asks for, in any order.
+          decision=$(jq -n --argjson runners "$runners" --argjson queued "$queued" '
+            [ $queued[] as $j
+              | ($runners | map(select(.labels | contains($j.labels)))) as $m
+              | if ($m | length) == 0 then {kind: "unmatched", job: $j}
+                elif ($m | all(.status != "online")) then ($m[] | {kind: "offline", runner: .name, job: $j})
+                else empty end
+            ]')
+
+          gh label create runner-offline --repo "$GH_REPO" --color d73a4a \
+            --description "A self-hosted runner is offline with jobs queued for it" --force
+
+          offline_runners=$(printf '%s' "$decision" | jq -r '[.[] | select(.kind == "offline") | .runner] | unique | .[]')
+
+          for name in $offline_runners; do
+            jobs_json=$(printf '%s' "$decision" | jq -c --arg n "$name" '[.[] | select(.kind == "offline" and .runner == $n) | .job]')
+            job_names=$(printf '%s' "$jobs_json" | jq -r '[.[].name] | unique | sort | join(", ")')
+            marker="<!-- runner-watchdog jobs=$job_names -->"
+
+            existing=$(gh issue list --repo "$GH_REPO" --label runner-offline --state open \
+              --search "\"Runner offline: $name\" in:title" --json number,title,body \
+              --jq '[.[] | select(.title == "Runner offline: '"$name"'")]')
+            existing_count=$(printf '%s' "$existing" | jq 'length')
+
+            if [ "$existing_count" -eq 0 ]; then
+              job_list=$(printf '%s' "$jobs_json" | jq -r '.[] | "- [" + .name + "](" + .html_url + ") in run " + (.run_id | tostring) + ", queued since " + .created_at')
+              body="$marker
+          Runner \`$name\` is offline and these jobs are queued for it:
+
+          $job_list
+
+          Recovery: see .github/runner-setup/README.md#recovery (the service should
+          restart itself; if it did not, the machine is off, asleep or off the
+          network).
+
+          This issue is closed automatically when the runner is online again."
+              gh issue create --repo "$GH_REPO" --title "Runner offline: $name" --label runner-offline --body "$body"
+            else
+              num=$(printf '%s' "$existing" | jq -r 'sort_by(.number) | .[0].number')
+              body0=$(printf '%s' "$existing" | jq -r 'sort_by(.number) | .[0].body // ""')
+              last_comment=$(gh issue view "$num" --repo "$GH_REPO" --json comments --jq '.comments[-1].body // ""')
+              if [[ "$body0" == *"$marker"* || "$last_comment" == *"$marker"* ]]; then
+                echo "runner $name already tracked in #$num, unchanged"
+              else
+                gh issue comment "$num" --repo "$GH_REPO" --body "$marker
+          Still offline; queued now: $job_names"
+              fi
+              if [ "$existing_count" -gt 1 ]; then
+                echo "::warning::multiple open issues found for $name; commented on the lowest number only"
+              fi
+            fi
+          done
+
+          open_issues=$(gh issue list --repo "$GH_REPO" --label runner-offline --state open --json number,title)
+          while IFS= read -r row; do
+            [ -n "$row" ] || continue
+            num=$(printf '%s' "$row" | jq -r '.number')
+            title=$(printf '%s' "$row" | jq -r '.title')
+            rname="${title#Runner offline: }"
+            rstatus=$(printf '%s' "$runners" | jq -r --arg n "$rname" '[.[] | select(.name == $n)] | if length == 0 then "unregistered" else .[0].status end')
+            if [ "$rstatus" = "online" ]; then
+              gh issue close "$num" --repo "$GH_REPO" --comment "$rname is online again as of $(date -u +%FT%TZ); queued jobs will drain on their own."
+            elif [ "$rstatus" = "unregistered" ]; then
+              echo "::warning::issue #$num references runner $rname which is no longer registered; leaving open"
+            fi
+          done < <(printf '%s' "$open_issues" | jq -c '.[]')
+
+          printf '%s' "$decision" | jq -r '.[] | select(.kind == "unmatched") | "::warning::job " + .job.name + " wants labels " + (.job.labels | @json) + " and no registered runner carries them"'
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Runner watchdog"
+              printf '%s' "$decision" | jq -r 'group_by(.runner) | .[] | select(.[0].kind == "offline") | "- offline: " + .[0].runner + " (" + ([.[].job.name] | join(", ")) + ")"'
+            } >>"$GITHUB_STEP_SUMMARY"
+          fi
