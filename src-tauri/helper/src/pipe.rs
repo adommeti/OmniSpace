@@ -153,7 +153,7 @@ fn exit(code: ErrorCode) -> ExitCode {
 // ---------------------------------------------------------------------------
 
 /// A kernel handle closed exactly once.
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -706,7 +706,7 @@ fn own_user_token() -> Result<Vec<u64>, windows::core::Error> {
     token_user(OwnedHandle(token).0)
 }
 
-fn own_user_sid() -> Result<String, windows::core::Error> {
+pub(crate) fn own_user_sid() -> Result<String, windows::core::Error> {
     let buffer = own_user_token()?;
     let mut raw = std::ptr::null_mut::<u16>();
     // SAFETY: the SID points into `buffer`, which is alive for the call;

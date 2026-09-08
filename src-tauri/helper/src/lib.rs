@@ -20,6 +20,8 @@
 //! * `state`    — the session state machine (all platforms);
 //! * `fs`       — the `PrivilegedFs` seam and an in-memory fake;
 //! * `exec`     — the dispatcher: allowlisting, containment, every refusal;
+//! * `fixture`  — what kind of account this process runs as (pure
+//!   classification everywhere; the token/registry probe is Windows);
 //! * `pipe`     — named-pipe server, security descriptor, peer auth (Windows);
 //! * `winfs`    — handle-based path resolution (Windows).
 //!
@@ -30,6 +32,7 @@
 
 pub mod args;
 pub mod exec;
+pub mod fixture;
 pub mod fs;
 pub mod policy;
 pub mod protocol;

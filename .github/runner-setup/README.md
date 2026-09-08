@@ -111,6 +111,40 @@ and needs administrator rights. That is the accepted trade: a runner that
 executes pull-request code should not be an administrator, and payload-level
 verification runs either way.
 
+### The UAC fixture assertion is off by default
+
+`helper/tests/uac_fixture.rs` (issue #29, ADR-015 "Windows validation
+required") asserts that the process running the split-token/UAC peer-check
+tests is actually the fixture those tests assume: a split-token administrator
+— Administrators member, `EnableLUA` = 1 — holding the filtered
+medium-integrity half of its token, not the elevated (full) half. Without that
+shape the medium mandatory label on the pipe's security descriptor never does
+anything, and a plain administrator with UAC off (or the built-in
+`Administrator` account) passes every peer-check test while proving nothing.
+
+The repository variable `OMNISPACE_SPLIT_TOKEN_RUNNER` (Settings > Secrets and
+variables > Actions > Variables) set to `1` turns the test's SKIP into a hard
+failure naming the actual fixture unless it is met. Leave it unset on
+`ghwindows01` as provisioned:
+
+- `NT AUTHORITY\NETWORK SERVICE` (today's default, before this runner is
+  reconfigured) fails it outright — it is a service account.
+- The `ghrunner` account from `windows-runner-account.ps1` above **also**
+  fails it: it lives in `Users` only, by design, and must not be added to
+  `Administrators` (see "Why run as the runner's own account" above).
+- A service-hosted runner under an administrator account would not pass
+  either. A service logon receives the unfiltered (full) token, so
+  `runner_admin_fixture` would report "plain administrator (no linked
+  token)" there, not "split-token administrator" — the first real run
+  against such an account would confirm this.
+
+The fixture this variable is for is an _interactive_ session of a split-token
+administrator — for example a runner started with `run.cmd` inside a
+logged-in session, or a dedicated validation runner set up for this purpose —
+which is the same fixture `docs/manual-tests/uac-elevation.md` requires. A
+green Windows job with the variable set on any other runner shape is
+impossible by construction; that is the point.
+
 ## Why these runners are safe here, and when they would not be
 
 This repository is **private**. Self-hosted runners and public repositories are

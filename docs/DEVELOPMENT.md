@@ -251,6 +251,7 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for the module map)
   src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
   src/commands/      thin Tauri commands (57 across 11 families)
   helper/            the privileged helper crate (separate workspace member)
+  helper/tests/      uac_fixture.rs — Windows-only, env-gated runner fixture assertion
   examples/          query_bench (2M-row fixture + timings + query plans)
   tests/             integration tests; windows_scanner.rs is Windows-only
   windows/           the application manifest embedded into the Windows binary

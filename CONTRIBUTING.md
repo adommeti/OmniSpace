@@ -98,7 +98,10 @@ CI runs four jobs, defined in `.github/workflows/ci.yml`:
   `cargo test --workspace`, a clippy and test pass over the helper with
   `--features elevated-writes` (the only place that configuration is ever
   compiled — it is never shipped, ADR-015 decision 5), the Windows scanner
-  integration suite, and a full Tauri build without a bundle.
+  integration suite, the UAC split-token fixture assertion (env-gated on the
+  `OMNISPACE_SPLIT_TOKEN_RUNNER` repository variable, SKIP by default — see
+  `.github/runner-setup/README.md` and issue #29), and a full Tauri build
+  without a bundle.
 
 Neither the Frontend job nor either Rust matrix run compiles Windows-only
 code (the NSIS hook parse above reads a script, not Rust), so a fully green
