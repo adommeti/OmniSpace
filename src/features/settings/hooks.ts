@@ -16,11 +16,24 @@ export function useAppSettings() {
   return useQuery({ queryKey: settingsKeys.app(), queryFn: () => backend.getAppSettings() });
 }
 
+/**
+ * Saves one or more sections. The full document the backend expects is
+ * assembled when the save actually runs, from whatever the cache holds then,
+ * and saves share one mutation scope so overlapping card saves run in order:
+ * the second sees the first's result instead of the snapshot both were
+ * clicked against (the backend is a full replace, and `version` is not a
+ * revision counter).
+ */
 export function useUpdateAppSettings() {
   const backend = useBackend();
   const client = useQueryClient();
   return useMutation({
-    mutationFn: (settings: AppSettings) => backend.updateAppSettings(settings),
+    scope: { id: "app-settings" },
+    mutationFn: async (patch: Partial<AppSettings>) => {
+      const current =
+        client.getQueryData<AppSettings>(settingsKeys.app()) ?? (await backend.getAppSettings());
+      return backend.updateAppSettings({ ...current, ...patch });
+    },
     onSuccess: (saved) => client.setQueryData(settingsKeys.app(), saved),
   });
 }

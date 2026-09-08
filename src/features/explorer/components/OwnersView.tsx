@@ -109,6 +109,7 @@ export function OwnersView({ compact = false }: { compact?: boolean }) {
           <label className="flex items-center gap-1.5">
             <span className="text-muted-foreground">Stale after</span>
             <StaleInput
+              key={state.staleAfterDays}
               value={state.staleAfterDays}
               onApply={(days) => update({ staleAfterDays: days })}
             />

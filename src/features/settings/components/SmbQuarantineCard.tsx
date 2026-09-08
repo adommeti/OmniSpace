@@ -65,7 +65,7 @@ export function SmbQuarantineCard() {
     if (!settings.data || !rows) return;
     const submitted = submittedRows(rows);
     update.mutate(
-      { ...settings.data, smbQuarantine: { shares: submitted } },
+      { smbQuarantine: { shares: submitted } },
       {
         onSuccess: (saved) => {
           setEdits(null);

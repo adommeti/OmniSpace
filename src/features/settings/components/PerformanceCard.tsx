@@ -48,7 +48,7 @@ export function PerformanceCard() {
 
   const save = () => {
     if (!settings.data || !draft || errors.length > 0) return;
-    update.mutate({ ...settings.data, performance: draft }, { onSuccess: () => setEdits(null) });
+    update.mutate({ performance: draft }, { onSuccess: () => setEdits(null) });
   };
 
   return (
