@@ -155,7 +155,9 @@ struct Shared<L> {
     /// the whole scan on purpose: it is a correctness guard, not a cache. A
     /// second link to a target whose subtree already finished must still be
     /// refused, otherwise that subtree is emitted twice; so nothing may be
-    /// evicted from it before `scan()` returns.
+    /// evicted from it before `scan()` returns. A link is also refused when
+    /// its target lies inside, or contains, a target already recorded here
+    /// (issue #87).
     followed: Mutex<HashSet<String>>,
     root_key: String,
     /// Which handle-based fields the profile asked for (`none` ⇒ no per-file
@@ -507,12 +509,20 @@ impl<L: DirectoryLister> Worker<'_, L> {
             ));
             return self.send_error(Some(id), &display, PHASE_REPARSE, &err);
         }
-        let first_visit = shared
-            .followed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone());
-        if !first_visit {
+        let overlaps = {
+            let mut followed = shared
+                .followed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let overlaps = followed
+                .iter()
+                .any(|seen| is_same_or_ancestor(seen, &key) || is_same_or_ancestor(&key, seen));
+            if !overlaps {
+                followed.insert(key.clone());
+            }
+            overlaps
+        };
+        if overlaps {
             let err = OsError::other(format!(
                 "{} target already enumerated through another link; not followed",
                 kind.label()
@@ -1332,6 +1342,115 @@ mod tests {
             .records
             .iter()
             .any(|r| r.display_path == "D:\\Data\\sym\\o.bin"));
+    }
+
+    #[test]
+    fn overlapping_link_targets_are_followed_once() {
+        // Case A: the descendant link ("mount3" -> D:\Elsewhere\Sub) is
+        // declared *after* the link that already covers it ("mount" ->
+        // D:\Elsewhere). It must be refused, not double-counted.
+        let fs = fixture()
+            .dir("D:\\Elsewhere")
+            .file("D:\\Elsewhere\\ext.bin", 50)
+            .dir("D:\\Elsewhere\\Sub")
+            .file("D:\\Elsewhere\\Sub\\s.bin", 9)
+            .link(
+                &format!("{ROOT}\\mount"),
+                IO_REPARSE_TAG_MOUNT_POINT,
+                "D:\\Elsewhere",
+            )
+            .link(
+                &format!("{ROOT}\\mount3"),
+                IO_REPARSE_TAG_MOUNT_POINT,
+                "D:\\Elsewhere\\Sub",
+            )
+            // Alias so the fake can list the linked subdirectory: FakeFs::link()
+            // snapshots the target's entries at call time, so `mount` already
+            // carries a "Sub" entry; this just registers dirs["...\mount\Sub"].
+            .file(&format!("{ROOT}\\mount\\Sub\\s.bin"), 9);
+        let opts = ScanOptions {
+            reparse_policy: ReparsePolicy::MountPointsOnly,
+            ..options(3)
+        };
+        let (result, sink) = run(&fs, ROOT, &opts, EnumeratorConfig::default());
+        let outcome = result.unwrap();
+        assert_eq!(
+            sink.errors
+                .iter()
+                .filter(|e| e.phase == PHASE_ENUMERATE)
+                .count(),
+            0,
+            "no enumerate-phase errors: {:?}",
+            sink.errors
+        );
+        let s_bin: Vec<_> = sorted_paths(&sink)
+            .into_iter()
+            .filter(|p| p.ends_with("s.bin"))
+            .collect();
+        assert_eq!(s_bin, vec!["D:\\Data\\mount\\Sub\\s.bin".to_string()]);
+        assert!(sink
+            .records
+            .iter()
+            .any(|r| r.name == "ext.bin" && r.display_path == "D:\\Data\\mount\\ext.bin"));
+        assert_eq!(outcome.files_seen, 207);
+        let reparse_errors: Vec<_> = sink
+            .errors
+            .iter()
+            .filter(|e| e.phase == PHASE_REPARSE)
+            .collect();
+        assert_eq!(reparse_errors.len(), 1, "{reparse_errors:?}");
+        assert!(reparse_errors
+            .iter()
+            .any(|e| e.path.ends_with("\\mount3") && e.message.contains("already")));
+        assert_eq!(outcome.errors, 1);
+
+        // Case B: the same two links, declared in the opposite order. The
+        // narrower link ("mount3") is scheduled first and wins; the wider
+        // link ("mount") overlaps it and is refused entirely, including its
+        // non-overlapping sibling (ext.bin) — the accepted trade-off.
+        let fs = fixture()
+            .dir("D:\\Elsewhere")
+            .file("D:\\Elsewhere\\ext.bin", 50)
+            .dir("D:\\Elsewhere\\Sub")
+            .file("D:\\Elsewhere\\Sub\\s.bin", 9)
+            .link(
+                &format!("{ROOT}\\mount3"),
+                IO_REPARSE_TAG_MOUNT_POINT,
+                "D:\\Elsewhere\\Sub",
+            )
+            .link(
+                &format!("{ROOT}\\mount"),
+                IO_REPARSE_TAG_MOUNT_POINT,
+                "D:\\Elsewhere",
+            );
+        let (result, sink) = run(&fs, ROOT, &opts, EnumeratorConfig::default());
+        let outcome = result.unwrap();
+        assert_eq!(
+            sink.errors
+                .iter()
+                .filter(|e| e.phase == PHASE_ENUMERATE)
+                .count(),
+            0,
+            "no enumerate-phase errors: {:?}",
+            sink.errors
+        );
+        let s_bin: Vec<_> = sorted_paths(&sink)
+            .into_iter()
+            .filter(|p| p.ends_with("s.bin"))
+            .collect();
+        assert_eq!(s_bin, vec!["D:\\Data\\mount3\\s.bin".to_string()]);
+        assert!(!sink.records.iter().any(|r| r.name == "ext.bin"));
+        assert_eq!(outcome.files_seen, 206);
+        let reparse_errors: Vec<_> = sink
+            .errors
+            .iter()
+            .filter(|e| e.phase == PHASE_REPARSE)
+            .collect();
+        assert_eq!(reparse_errors.len(), 1, "{reparse_errors:?}");
+        assert!(reparse_errors
+            .iter()
+            .any(|e| e.path.ends_with("\\mount") && e.message.contains("already")));
+        assert_eq!(outcome.errors, 1);
     }
 
     #[test]
