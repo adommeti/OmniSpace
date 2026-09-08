@@ -116,6 +116,10 @@ fn move_across_volumes(
 ) -> Result<u64, Rejection> {
     let bytes = copy_object(src, dst, cancel)?;
     if cancel.is_cancelled() {
+        // The original is still in place, so the copy that just landed is
+        // the only thing a cancel could leave behind; remove it so Cancelled
+        // means nothing moved.
+        let _ = remove_object(dst);
         return Err(Rejection {
             issue: ItemIssue::Cancelled,
             os_code: None,
@@ -200,8 +204,32 @@ fn copy_file(src: &Path, dst: &Path, cancel: &CancellationToken) -> Result<u64, 
     Ok(written)
 }
 
+/// Copy a directory tree. The root is created with `create_dir`, not
+/// `create_dir_all`: the caller has already decided nothing is there (see
+/// `copy_file`'s comment on `create_new`), and owning the root is what makes
+/// the cancel cleanup below safe -- it only removes a tree this call created.
 fn copy_tree(src: &Path, dst: &Path, cancel: &CancellationToken) -> Result<u64, Rejection> {
-    fs::create_dir_all(dst).map_err(|e| Rejection::io(&e))?;
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    fs::create_dir(dst).map_err(|e| Rejection::io(&e))?;
+    match copy_tree_children(src, dst, cancel) {
+        Err(rejection) if rejection.issue == ItemIssue::Cancelled => {
+            // Like `copy_file`: a cancelled copy leaves no half tree behind
+            // pretending to be one. Only `Cancelled` cleans up -- a Failed
+            // item keeps what landed so the user can see it.
+            let _ = fs::remove_dir_all(dst);
+            Err(rejection)
+        }
+        other => other,
+    }
+}
+
+fn copy_tree_children(
+    src: &Path,
+    dst: &Path,
+    cancel: &CancellationToken,
+) -> Result<u64, Rejection> {
     let mut written = 0u64;
     // Explicit stack: a deep tree must not put the recursion in ours.
     let mut stack = vec![(PathBuf::from(src), PathBuf::from(dst))];
@@ -390,6 +418,25 @@ mod tests {
         assert_eq!(rejection.issue, ItemIssue::Cancelled);
         assert!(!dst.exists());
         assert!(src.exists());
+    }
+
+    #[test]
+    fn a_cancelled_tree_copy_leaves_no_partial_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("tree");
+        fs::create_dir_all(src.join("a/b")).unwrap();
+        fs::write(src.join("a/one.txt"), b"1").unwrap();
+        fs::write(src.join("a/b/two.txt"), b"22").unwrap();
+        let dst = tmp.path().join("copy");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let rejection = StdMutator.copy(&src, &dst, &cancel).unwrap_err();
+        assert_eq!(rejection.issue, ItemIssue::Cancelled);
+        assert!(
+            !dst.exists(),
+            "a cancelled tree copy leaves nothing at the destination"
+        );
+        assert!(src.join("a/b/two.txt").exists(), "the source is untouched");
     }
 
     #[cfg(unix)]
