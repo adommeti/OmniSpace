@@ -169,9 +169,10 @@ export function useAiConversation(context: {
     const requestId = activeRequest.current;
     if (!requestId) return;
     void backend.cancelAiRequest();
-    // Stop accepting this request's events immediately: the backend stops at
-    // the next chunk, and anything still in flight belongs to a turn the user
-    // has already abandoned.
+    // Stop accepting this request's events immediately: the backend stops
+    // while waiting for the provider or at the next streamed frame, and
+    // anything still in flight belongs to a turn the user has already
+    // abandoned.
     activeRequest.current = null;
     setBusy(false);
     setMessages((prev) =>

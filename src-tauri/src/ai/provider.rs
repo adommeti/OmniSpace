@@ -51,9 +51,10 @@ pub struct ProviderCredentials {
     pub api_key: SecretString,
 }
 
-/// Cooperative cancellation for a long provider call. Checked between streamed
-/// chunks, so a cancelled chat stops at the next chunk rather than after the
-/// whole completion.
+/// Cooperative cancellation for a long provider call. Observed before the
+/// request is sent, while waiting for the provider's response headers, and
+/// between streamed frames — not inside a blocked body read, which the
+/// provider's timeout ends.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 

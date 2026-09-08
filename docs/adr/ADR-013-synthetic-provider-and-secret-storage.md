@@ -81,6 +81,9 @@ never reaches `operations`.
    with a newline-free 200 body is refused as `AI_RESPONSE_TOO_LARGE` instead of
    buffered) and the cancellation flag is checked once per frame — a cancelled
    stream stops at the next chunk instead of at the end of the answer.
+   `send()` itself has no abort handle, so it runs on a helper thread and the
+   cancel flag is polled every 50 ms while headers are awaited; a body read
+   that stalls between frames is ended only by the 300 s stream timeout.
 
 6. **`native-tls`, not the `rustls` default.** reqwest 0.13's default TLS stack
    pulls `ring`/`rustls-platform-verifier`; `ring` needs NASM on Windows MSVC

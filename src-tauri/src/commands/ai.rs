@@ -228,7 +228,10 @@ pub async fn send_ai_chat(
     blocking(&state, move |s| chat(s, request)).await
 }
 
-/// Stop the in-flight provider call (a slow test-connection or a long answer).
+/// Stop the in-flight provider call (a slow test-connection or a long
+/// answer). Takes effect while the call waits for the provider's response or
+/// its next streamed frame; a stall mid-frame is ended by the provider
+/// timeout.
 #[tauri::command]
 pub async fn cancel_ai_request(state: State<'_, AppState>) -> AppResult<()> {
     state.ai.cancel_current();
@@ -451,8 +454,9 @@ mod tests {
         chat(&state, req).unwrap();
         let calls = provider.calls();
         let sent = calls.iter().rfind(|c| c.model.is_some()).unwrap();
-        assert!(sent.messages.iter().any(|m| m.role == ChatRole::User
-            && m.content.chars().count() == MAX_HISTORY_TURN_CHARS));
+        assert!(sent.messages.iter().any(
+            |m| m.role == ChatRole::User && m.content.chars().count() == MAX_HISTORY_TURN_CHARS
+        ));
     }
 
     #[test]
