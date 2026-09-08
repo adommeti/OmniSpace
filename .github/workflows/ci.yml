@@ -161,9 +161,10 @@ jobs:
     #
     # As of phase 14 that now includes the privileged helper's Windows half:
     # `helper/src/pipe.rs` (named-pipe server, security descriptor, peer
-    # authentication) and `helper/src/winfs.rs` (handle-based path resolution)
-    # are `#[cfg(windows)]` and compile nowhere else either. It is also the only
-    # job that compiles the helper with `elevated-writes` on, so the
+    # authentication), `helper/src/winfs.rs` (handle-based path resolution) and
+    # the `win32` submodule of `helper/src/fixture.rs` (the runner admin/UAC
+    # probe) are `#[cfg(windows)]` and compile nowhere else either. It is also
+    # the only job that compiles the helper with `elevated-writes` on, so the
     # configuration a future signed build would ship is type-checked here even
     # though nothing ships it yet (ADR-015 decisions 3, 5 and 11).
     name: Windows build
@@ -217,6 +218,8 @@ jobs:
         working-directory: src-tauri
       - run: cargo test --workspace
         working-directory: src-tauri
+        env:
+          OMNISPACE_ASSERT_SPLIT_TOKEN_RUNNER: ${{ vars.OMNISPACE_SPLIT_TOKEN_RUNNER }}
       # The write verbs are absent from every build above, by design: the enum
       # is compiled from a feature that stays off until the binary is signed and
       # installed machine-wide (ADR-015 decision 5). Absent is not the same as
@@ -230,5 +233,15 @@ jobs:
       - name: Windows scanner integration tests (verbose so SKIP notes are visible)
         run: cargo test --test windows_scanner -- --nocapture
         working-directory: src-tauri
+      # Off until the runner is a split-token administrator with UAC on: today it is
+      # NETWORK SERVICE, and windows-runner-account.ps1 keeps it a non-administrator.
+      # Setting the OMNISPACE_SPLIT_TOKEN_RUNNER repository variable to 1 turns the
+      # SKIP into a hard failure that names the actual fixture (issue #29, ADR-015
+      # "Windows validation required"; .github/runner-setup/README.md).
+      - name: UAC split-token fixture assertion (verbose so the SKIP note is visible)
+        run: cargo test -p omnispace-helper --test uac_fixture -- --nocapture
+        working-directory: src-tauri
+        env:
+          OMNISPACE_ASSERT_SPLIT_TOKEN_RUNNER: ${{ vars.OMNISPACE_SPLIT_TOKEN_RUNNER }}
       - name: Build Tauri app (no bundle)
         run: pnpm tauri build --no-bundle

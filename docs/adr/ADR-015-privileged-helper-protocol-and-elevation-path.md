@@ -296,7 +296,12 @@ medium integrity and never actually elevates. And the linked-token logon-SID
 comparison only exists under a split-token administrator account with UAC
 enabled; a runner that is a plain administrator with UAC off would pass tests
 that fail for real users, so the runner's UAC configuration is part of the
-fixture and is asserted at test start rather than assumed.
+fixture and is asserted at test start rather than assumed. The manual items
+are scripted in `docs/manual-tests/uac-elevation.md`; the runner fixture is
+asserted by `helper/tests/uac_fixture.rs`, gated on
+`OMNISPACE_ASSERT_SPLIT_TOKEN_RUNNER` (see
+`.github/runner-setup/README.md`), and stays a SKIP until the Windows runner
+is that fixture.
 
 Mapped-drive divergence between linked tokens needs a real share and a real
 split-token session, and 8.3 short-name normalisation needs a volume with 8.3

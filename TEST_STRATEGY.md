@@ -55,7 +55,8 @@ Required for:
 - hard links;
 - allocated size;
 - Shell operations;
-- UAC/elevation;
+- UAC/elevation (manual script: docs/manual-tests/uac-elevation.md; runner
+  fixture assertion: src-tauri/helper/tests/uac_fixture.rs);
 - WebView2;
 - installer.
 
