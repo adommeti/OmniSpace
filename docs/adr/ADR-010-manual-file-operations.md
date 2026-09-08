@@ -119,6 +119,12 @@ item that cannot be acted on.
   corrupt data.
 - A cancelled or failed archive removes its partial file, including from
   `Drop`, so a truncated ZIP never survives to look like an archive.
+- A member whose source fails to open or read after its header was written is
+  aborted, so a Failed journal row never has a member in the ZIP. A folder
+  item that fails partway keeps the children that were already complete and
+  its journal message says how many; the bytes of the aborted member remain
+  as dead space inside a valid archive because the zip crate does not expose
+  its writer for truncation.
 - Destinations are typed as text. There is no native folder picker because the
   Tauri dialog plugin is not part of this build; adding it is a small, separate
   change and is noted as deferred rather than faked.
