@@ -2,11 +2,11 @@
 
 CI runs on three self-hosted runners, one per operating system:
 
-| Runner        | Labels                          | Jobs it carries            |
-| ------------- | ------------------------------- | -------------------------- |
-| `ghlinux01`   | `self-hosted`, `Linux`, `X64`   | `Frontend`, `Rust (Linux)` |
-| `ghmacbook01` | `self-hosted`, `macOS`, `X64`   | `Rust (macOS)`             |
-| `ghwindows01` | `self-hosted`, `Windows`, `X64` | `Windows build`            |
+| Runner        | Labels                          | Jobs it carries                      |
+| ------------- | ------------------------------- | ------------------------------------ |
+| `ghlinux01`   | `self-hosted`, `Linux`, `X64`   | `Frontend`, `Rust (Linux)`           |
+| `ghmacbook01` | `self-hosted`, `macOS`, `X64`   | `Rust (macOS)`                       |
+| `ghwindows01` | `self-hosted`, `Windows`, `X64` | `Windows build`, `Windows benchmark` |
 
 Each script is run **once, on its own machine**, from a clone of this
 repository, as the account the runner service runs as:

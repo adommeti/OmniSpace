@@ -245,3 +245,21 @@ Three resilience properties are asserted only in simulation and would need a
 size-limited volume to prove: that SQLite raises `SQLITE_FULL` rather than a
 generic `SQLITE_IOERR` at the real boundary, that `VACUUM INTO` fails cleanly on
 a full volume, and anything about the Windows disk-full codes.
+
+## Revision — regression comparison (2026-09-08)
+
+The Consequences bullet above ("nothing compares two reports... this phase
+delivered the artifact, not the job") is now half stale. `omnispace_lib::
+fixtures::bench_compare` and the `bench_compare` example exist and diff two
+`OMNISPACE_BENCH_JSON` reports' p50s against a threshold, refusing when the
+environment blocks do not describe the same database or build
+(`docs/BENCHMARKS.md` "Regression tracking"). `.github/workflows/
+windows-bench.yml` runs `query_bench` on the self-hosted Windows runner
+(manual dispatch or weekly) and compares its report against a committed
+baseline the same way.
+
+What has not changed: no Windows run has been recorded yet, so the artifact
+half of this ADR's finding stands until one is. The status line above stays
+"accepted (Windows performance unmeasured)" until that first run's report is
+committed as `docs/bench-baselines/windows-x64.json` and its environment block
+lands in `docs/BENCHMARKS.md` (#48).

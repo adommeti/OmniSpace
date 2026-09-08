@@ -29,7 +29,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// The one seed every 2M-row benchmark uses.
 ///
@@ -236,7 +236,7 @@ pub fn assert_release_build() -> bool {
 }
 
 /// The machine and build a report was produced on.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchEnvironment {
     pub os: String,
     pub arch: String,
@@ -248,7 +248,7 @@ pub struct BenchEnvironment {
     /// binary. A non-rustup cargo can make the two differ.
     pub rustc: Option<String>,
     /// `"release"` or `"debug"`, inferred from `debug_assertions`.
-    pub profile: &'static str,
+    pub profile: String,
     pub fixture_rows: u64,
     pub seed: u64,
     pub batch_size: usize,
@@ -265,9 +265,9 @@ impl BenchEnvironment {
             cpus: std::thread::available_parallelism().ok().map(|n| n.get()),
             rustc: rustc_version(),
             profile: if cfg!(debug_assertions) {
-                "debug"
+                "debug".to_string()
             } else {
-                "release"
+                "release".to_string()
             },
             fixture_rows,
             seed: BENCH_SEED,
@@ -296,7 +296,7 @@ fn rustc_version() -> Option<String> {
 }
 
 /// One named measurement, summarised.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Measurement {
     pub name: String,
     pub unit: String,
@@ -306,7 +306,7 @@ pub struct Measurement {
     pub min: f64,
     pub max: f64,
     pub mean: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
@@ -314,9 +314,9 @@ pub struct Measurement {
 ///
 /// Serialises to JSON so a CI job can diff runs instead of a human eyeballing
 /// stdout (TEST_STRATEGY.md §"regression thresholds or dedicated benchmark
-/// jobs"). Nothing in this crate compares two reports yet; this is the format
-/// such a comparison would read.
-#[derive(Debug, Clone, Serialize)]
+/// jobs"). It also deserialises, so a saved report can be read back and
+/// compared against another one — see [`crate::fixtures::bench_compare`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchReport {
     pub environment: BenchEnvironment,
     pub measurements: Vec<Measurement>,
@@ -445,5 +445,21 @@ mod tests {
     fn sample_count_is_at_least_one() {
         // Reads the ambient environment; whatever it is, it is usable.
         assert!(sample_count() >= 1);
+    }
+
+    #[test]
+    fn a_report_round_trips_through_json() {
+        let mut report = BenchReport::new(3);
+        let mut single = Samples::new();
+        single.record_value(1.5);
+        report.push_noted("x", "ms", &single, None);
+        let mut noted = Samples::new();
+        noted.record_value(2.0);
+        noted.record_value(4.0);
+        report.push_noted("y", "rows/s", &noted, Some("n"));
+
+        let json = serde_json::to_string(&report).unwrap();
+        let round_tripped: BenchReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(report, round_tripped);
     }
 }
