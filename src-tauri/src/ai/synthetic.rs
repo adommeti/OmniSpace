@@ -47,6 +47,13 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 const MAX_STREAMED_TOOL_CALLS: usize = 32;
 /// Cap on one tool call's accumulated argument text.
 const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
+/// Cap on one SSE line before it is parsed. `read_line` has no ceiling of its
+/// own, and every other streamed-path cap applies only after a whole line has
+/// been buffered — so without this a 200 body with no newline grows the
+/// process until EOF or `STREAM_TIMEOUT`. One frame carries at most one answer
+/// delta or one tool-argument fragment, so 256 KiB is far above any real frame
+/// and well under `MAX_ANSWER_BYTES`.
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 
 pub struct SyntheticProvider {
     client: reqwest::blocking::Client,
@@ -213,13 +220,21 @@ fn wire_message(message: &super::provider::ChatMessage) -> serde_json::Value {
 /// Read `data:`-framed SSE chunks, forwarding each delta and assembling the
 /// full answer. Cancellation is checked once per frame, so a cancelled stream
 /// stops at the next chunk instead of at the end of the completion.
+///
+/// Every buffer this function grows is bounded: one line is capped at
+/// [`MAX_STREAM_LINE_BYTES`] (256 KiB), the assembled answer at
+/// [`MAX_ANSWER_BYTES`] (1 MiB), and pending tool-call arguments at
+/// `(MAX_STREAMED_TOOL_CALLS + 1) * MAX_TOOL_ARGUMENT_BYTES` (~2 MiB). Total
+/// bytes on the wire are otherwise bounded only by `STREAM_TIMEOUT` — a
+/// whole-stream cap is deliberately not added, since a 1 MiB answer streamed
+/// token by token is tens of MiB of SSE framing and would be truncated by one.
 fn read_stream(
     response: reqwest::blocking::Response,
     sink: &dyn ChatSink,
     cancel: &CancelToken,
 ) -> AppResult<ChatCompletion> {
     let mut reader = BufReader::new(response);
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut finish_reason = None;
     let mut model = None;
@@ -232,15 +247,38 @@ fn read_stream(
             return Err(cancelled_error());
         }
         line.clear();
-        let read = reader.read_line(&mut line).map_err(|err| {
+        // `Take` bounds one line at MAX_STREAM_LINE_BYTES + 1: reading one byte
+        // past the cap without hitting a newline is how a hostile, newline-free
+        // body is told apart from a line that legitimately ends right at the
+        // cap. `read_until` (unlike `read_line`) does not UTF-8-validate as it
+        // goes, so a limit that lands mid-codepoint cannot be misreported as a
+        // stream failure instead of the size error below.
+        let read = reader
+            .by_ref()
+            .take(MAX_STREAM_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|err| {
+                ai_error("AI_STREAM_FAILED", "The provider's response stopped early.")
+                    .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
+                    .retryable(true)
+            })?;
+        if read == 0 {
+            break;
+        }
+        // `Take` stopped us one byte past the cap without seeing a newline:
+        // this line would keep growing, so refuse it before it is parsed.
+        if line.len() > MAX_STREAM_LINE_BYTES && !line.ends_with(b"\n") {
+            return Err(ai_error(
+                "AI_RESPONSE_TOO_LARGE",
+                "The provider's answer exceeded the size this build accepts.",
+            ));
+        }
+        let text = std::str::from_utf8(&line).map_err(|err| {
             ai_error("AI_STREAM_FAILED", "The provider's response stopped early.")
                 .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
                 .retryable(true)
         })?;
-        if read == 0 {
-            break;
-        }
-        let Some(payload) = line.trim_end().strip_prefix("data:") else {
+        let Some(payload) = text.trim_end().strip_prefix("data:") else {
             continue; // comments, `event:` lines and blank separators
         };
         let payload = payload.trim();
@@ -845,6 +883,52 @@ mod tests {
         // Clamped to the ceiling, not honoured as a length.
         assert_eq!(completion.tool_calls.len(), 1);
         assert_eq!(completion.tool_calls[0].name, "scan_summary");
+    }
+
+    #[test]
+    fn an_endless_sse_line_is_refused_instead_of_buffered() {
+        // One `data:` line, no newline, past the per-line cap. Ordinary frames
+        // are ~200 bytes; a line this long is not a frame, it is a hostile
+        // body.
+        let body = format!("data: {}", "x".repeat(MAX_STREAM_LINE_BYTES + 4096));
+        let server = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let err = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "AI_RESPONSE_TOO_LARGE");
+    }
+
+    #[test]
+    fn a_line_exactly_at_the_cap_is_still_parsed() {
+        // prefix `data: {"choices":[{"delta":{"content":"` is 39 bytes,
+        // suffix `"}}]}` is 5 bytes.
+        let prefix = "data: {\"choices\":[{\"delta\":{\"content\":\"";
+        let suffix = "\"}}]}";
+        assert_eq!(prefix.len(), 39);
+        assert_eq!(suffix.len(), 5);
+        let n = MAX_STREAM_LINE_BYTES - prefix.len() - suffix.len();
+        let first_line = format!("{prefix}{}{suffix}", "y".repeat(n));
+        assert_eq!(first_line.len(), MAX_STREAM_LINE_BYTES);
+        let body = format!("{first_line}\n\ndata: [DONE]\n\n");
+        let server = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let completion = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(completion.content.len(), n);
     }
 
     #[test]

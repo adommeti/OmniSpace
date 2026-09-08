@@ -76,9 +76,11 @@ never reaches `operations`.
    in this crate is synchronous and commands hop to the blocking pool; a second,
    async-only style for one module would buy nothing. `reqwest`'s blocking
    client gives per-request timeouts (10 s connect, 60 s discovery/non-streamed
-   chat, 300 s streamed chat) and a `Read` body, so SSE frames are parsed with
-   `BufRead::read_line` and the cancellation flag is checked once per frame — a
-   cancelled stream stops at the next chunk instead of at the end of the answer.
+   chat, 300 s streamed chat) and a `Read` body, so SSE frames are parsed line by
+   line through a `Take` bounded at 256 KiB per line (a hostile host answering
+   with a newline-free 200 body is refused as `AI_RESPONSE_TOO_LARGE` instead of
+   buffered) and the cancellation flag is checked once per frame — a cancelled
+   stream stops at the next chunk instead of at the end of the answer.
 
 6. **`native-tls`, not the `rustls` default.** reqwest 0.13's default TLS stack
    pulls `ring`/`rustls-platform-verifier`; `ring` needs NASM on Windows MSVC
@@ -88,7 +90,9 @@ never reaches `operations`.
 
 7. **Provider text is untrusted.** Error bodies are read with a 64 KB cap,
    flattened, stripped of control characters and truncated to 300 characters
-   before they land in `AppError.details`; assembled answers are capped at 1 MB;
+   before they land in `AppError.details`; assembled answers are capped at 1 MB
+   and, upstream of that, each streamed SSE line is capped at 256 KiB before it
+   is parsed;
    unparseable SSE frames are skipped rather than treated as fatal. Status codes
    map to stable codes (`AI_UNAUTHORIZED`, `AI_RATE_LIMITED`,
    `AI_PROVIDER_UNAVAILABLE`, `AI_TIMEOUT`, …) with `retryable` set, so the UI
