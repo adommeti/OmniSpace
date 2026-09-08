@@ -35,7 +35,7 @@ describe("ElevationPanel", () => {
     expect(button).toBeDisabled();
 
     // Refuse loudly: the reason is on screen, and the button points at it.
-    const reason = await screen.findByText(/elevated scanning is a windows feature/i);
+    const reason = await screen.findByText(/elevation is a windows mechanism/i);
     expect(reason).toBeVisible();
     expect(button).toHaveAttribute("aria-describedby", reason.getAttribute("id"));
     backend.dispose();
