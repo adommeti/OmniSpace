@@ -519,35 +519,64 @@ impl OperationManager {
 
         let failure = outcome.err();
         let completed_at = now_ms();
-        {
-            let catalog = self.catalog();
-            let _ = catalog.update_operation_progress(
-                &operation_id,
-                state,
-                &progress,
-                Some(completed_at),
-                failure.as_ref(),
-            );
-            // Only a batch that actually changed something invalidates a scan.
-            if progress.succeeded > 0 {
-                let touched = touched_roots(&prepared);
-                let stale = stale_scan_ids(&catalog, &touched);
-                let _ = catalog.mark_scans_stale(&stale, completed_at);
-            }
-        }
-        // The terminal row is in the catalog, but the operation still reads as
-        // Running until this line: `get`/`list` overlay Running while the
-        // session exists, and `delete`/`cancel` refuse on the same map. So the
-        // first moment any observer, polling or reacting to the event below,
-        // can see Completed is also the first moment `delete` accepts it.
-        // Retiring the session *after* the event, or reporting a terminal
-        // state while the session was still here, both opened a window where
-        // a finished batch was refused with OPERATION_RUNNING.
-        self.sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&operation_id);
-        if let Ok(record) = self.get(&operation_id) {
+        // Only a batch that actually changed something invalidates a scan.
+        let touched = if progress.succeeded > 0 {
+            touched_roots(&prepared)
+        } else {
+            Vec::new()
+        };
+        self.retire(
+            &operation_id,
+            state,
+            &progress,
+            completed_at,
+            failure.as_ref(),
+            &touched,
+        );
+    }
+
+    /// Publish the terminal row and retire the session as one step, then
+    /// announce it. The only place a session leaves the map and the only
+    /// place a terminal `operations://state` event is emitted (twin of
+    /// `DuplicateManager::retire`).
+    ///
+    /// Nested sessions -> catalog. `get`/`list`/`delete` take the two guards
+    /// one after the other, never nested, so this order cannot deadlock
+    /// them. The event is built from the row read back under both guards --
+    /// while the session is still in the map `delete` refuses, so the row
+    /// cannot vanish -- and emitted only after both guards drop (a
+    /// subscriber may call `delete` from inside the sink, which needs the
+    /// sessions lock) (issue #85).
+    fn retire(
+        &self,
+        operation_id: &OperationId,
+        state: OperationState,
+        progress: &OperationProgress,
+        completed_at: i64,
+        failure: Option<&AppError>,
+        touched: &[String],
+    ) {
+        let retired = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let retired = {
+                let catalog = self.catalog();
+                let _ = catalog.update_operation_progress(
+                    operation_id,
+                    state,
+                    progress,
+                    Some(completed_at),
+                    failure,
+                );
+                if progress.succeeded > 0 {
+                    let stale = stale_scan_ids(&catalog, touched);
+                    let _ = catalog.mark_scans_stale(&stale, completed_at);
+                }
+                catalog.get_operation(operation_id).ok().flatten()
+            };
+            sessions.remove(operation_id);
+            retired
+        };
+        if let Some(record) = retired {
             self.emit(OperationEventKind::State, &record);
         }
     }
@@ -810,11 +839,12 @@ impl OperationManager {
             .unwrap_or_else(PoisonError::into_inner)
             .get(operation_id)
         {
-            // Hide the whole terminal triple, not just the state: `run`
-            // writes the terminal row and removes the session as two
-            // separate locked sections, so a read landing between them must
-            // not leak a completed_at or failure onto a record it reports as
-            // Running (issue #80).
+            // Hide the whole terminal triple, not just the state: `retire`
+            // writes the terminal row and removes the session under one
+            // sessions guard now, so this window is no longer reachable from
+            // `run` (issue #85). The overlay stays anyway -- session
+            // membership IS the running state, and a stale read of `record`
+            // taken before the lock above must still be corrected.
             record.progress = session.progress();
             record.state = OperationState::Running;
             record.completed_at = None;
@@ -1118,7 +1148,9 @@ fn assign_destinations(
 mod tests {
     use super::*;
     use crate::domain::NodeId;
-    use crate::operations::api::NoopOperationEvents;
+    use crate::operations::api::{
+        CollectingOperationEvents, NoopOperationEvents, OperationEvent, OperationEventSink,
+    };
     use crate::operations::tests_support::sample_record;
 
     /// The literal is also asserted by `operations-groups.test.ts` ("words the
@@ -1138,29 +1170,29 @@ mod tests {
 
     /// A manager over an empty temporary app directory.
     fn manager() -> (tempfile::TempDir, Arc<OperationManager>) {
+        manager_with(Arc::new(NoopOperationEvents))
+    }
+
+    /// [`manager`] with the event sink supplied, so a test can observe or
+    /// react to what `retire` emits.
+    fn manager_with(
+        events: Arc<dyn OperationEventSink>,
+    ) -> (tempfile::TempDir, Arc<OperationManager>) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::new(tmp.path().join("OmniSpace"));
         dirs.ensure().expect("app dirs");
         let catalog = Arc::new(Mutex::new(
             CatalogDb::open(dirs.catalog_db()).expect("catalog"),
         ));
-        (
-            tmp,
-            Arc::new(OperationManager::new(
-                dirs,
-                catalog,
-                Arc::new(NoopOperationEvents),
-            )),
-        )
+        (tmp, Arc::new(OperationManager::new(dirs, catalog, events)))
     }
 
     /// Issue #80: `get`/`list` overlay Running while a session exists, but
     /// only touched `state` and `progress`, leaving `completed_at` and
     /// `failure` from a terminal row visible on a record the caller is told
-    /// is still running. Unlike duplicates, this window is reachable here:
-    /// `run` writes the terminal row and removes the session as two separate
-    /// locked sections (service.rs `run`), so a `get`/`list` landing between
-    /// them saw exactly this half-terminal record.
+    /// is still running. This test drives that overlay directly by planting
+    /// a session next to a terminal row rather than by racing `retire`
+    /// (issue #85 closed the only window `run` used to leave open).
     #[test]
     fn a_live_session_hides_the_terminal_row_entirely() {
         let (_tmp, manager) = manager();
@@ -1269,5 +1301,109 @@ mod tests {
         assign_destinations(&permanent_delete_plan(), &mut items, now_ms()).unwrap();
 
         assert_ne!(items[0].issue, Some(ItemIssue::Unsupported));
+    }
+
+    /// A sink that, on seeing a terminal `operations://state` event, calls
+    /// back into the manager's `delete` from inside `emit` -- exactly what a
+    /// subscriber reacting to "this operation just finished" would do. If
+    /// `retire` emitted while still holding the sessions lock, this deadlocks
+    /// the worker thread; the std `Mutex` here is not reentrant.
+    #[derive(Default)]
+    struct DeleteOnTerminal {
+        manager: std::sync::OnceLock<std::sync::Weak<OperationManager>>,
+        seen: Mutex<Vec<(OperationEvent, Result<(), String>)>>,
+    }
+
+    impl OperationEventSink for DeleteOnTerminal {
+        fn emit(&self, event: OperationEvent) {
+            if event.kind != OperationEventKind::State || !event.operation.state.is_terminal() {
+                return;
+            }
+            let Some(manager) = self.manager.get().and_then(std::sync::Weak::upgrade) else {
+                return;
+            };
+            let result = manager
+                .delete(&event.operation.operation_id)
+                .map_err(|e| e.code);
+            self.seen.lock().unwrap().push((event, result));
+        }
+    }
+
+    /// Issue #85: `run` used to write the terminal row, drop the catalog
+    /// guard, remove the session, and only then re-read the row through
+    /// `get`. A `delete` landing in the gap between the session leaving the
+    /// map and that re-read made `get` fail with `OPERATION_NOT_FOUND`, so
+    /// the run's only terminal event was silently dropped. `retire` reads
+    /// the row back under the same guards it writes and removes the session
+    /// under, so a delete issued from inside the sink -- the earliest any
+    /// observer can act on the event -- still sees the row.
+    #[test]
+    fn the_terminal_event_survives_a_delete_issued_from_inside_the_sink() {
+        let sink = Arc::new(DeleteOnTerminal::default());
+        let (_tmp, manager) = manager_with(Arc::clone(&sink) as Arc<dyn OperationEventSink>);
+        sink.manager.set(Arc::downgrade(&manager)).unwrap();
+
+        let mut record = sample_record();
+        record.state = OperationState::Running;
+        let id = record.operation_id.clone();
+        manager.catalog().insert_operation(&record).expect("row");
+        manager.sessions.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Session {
+                cancel: CancellationToken::new(),
+                progress: Mutex::new(OperationProgress::default()),
+            }),
+        );
+
+        manager.retire(
+            &id,
+            OperationState::Completed,
+            &OperationProgress::default(),
+            2,
+            None,
+            &[],
+        );
+
+        let seen = sink.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0.kind, OperationEventKind::State);
+        assert_eq!(seen[0].0.operation.state, OperationState::Completed);
+        assert_eq!(seen[0].0.operation.completed_at, Some(2));
+        assert_eq!(seen[0].1, Ok(()));
+        drop(seen);
+
+        let err = manager.get(&id).expect_err("row was deleted from the sink");
+        assert_eq!(err.code, "OPERATION_NOT_FOUND");
+        assert!(!manager.sessions.lock().unwrap().contains_key(&id));
+    }
+
+    /// Mirrors the duplicates read-modify-write guard: `retire` must never
+    /// resurrect a row that was deleted while the operation was still
+    /// nominally running (e.g. by an admin journal-clear racing the finish).
+    #[test]
+    fn a_retired_row_that_was_already_deleted_emits_nothing() {
+        let sink = Arc::new(CollectingOperationEvents::default());
+        let (_tmp, manager) = manager_with(Arc::clone(&sink) as Arc<dyn OperationEventSink>);
+
+        let id = sample_record().operation_id;
+        manager.sessions.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Session {
+                cancel: CancellationToken::new(),
+                progress: Mutex::new(OperationProgress::default()),
+            }),
+        );
+
+        manager.retire(
+            &id,
+            OperationState::Completed,
+            &OperationProgress::default(),
+            2,
+            None,
+            &[],
+        );
+
+        assert!(sink.events().is_empty());
+        assert!(!manager.sessions.lock().unwrap().contains_key(&id));
     }
 }
