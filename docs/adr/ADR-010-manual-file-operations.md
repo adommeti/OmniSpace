@@ -57,6 +57,9 @@ item that cannot be acted on.
    the kernel-level window between the check and the call; no path-based API
    can close that one, and pretending otherwise would be worse than saying so.
 
+   The preview now states which of the two applies, so the confirmation says
+   what "we checked" actually means on the platform it is running on (#10).
+
    Directories are checked for existence and type only. A directory's own row
    has no size and its timestamp moves whenever any child does, so comparing
    either would reject every folder operation for no reason.

@@ -41,6 +41,9 @@ export type ItemIssue =
 export type Recoverability =
   "nothingRemoved" | "osRecycleBin" | "movedElsewhere" | "notRecoverable";
 
+/** Which comparison revalidation runs right before each item is touched. */
+export type Revalidation = "fileIdentity" | "sizeAndTime";
+
 export const ACTIVE_OPERATION_STATES = [
   "ready",
   "running",
@@ -151,6 +154,7 @@ export interface OperationPreview {
   missing: number;
   unsupported: number;
   recoverability: Recoverability;
+  revalidation: Revalidation;
   network: boolean;
   warnings: string[];
   /** A bounded sample, not the batch. */

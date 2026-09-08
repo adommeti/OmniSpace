@@ -118,6 +118,7 @@ export type {
   PreviewItem,
   QuarantineRootEntry,
   Recoverability,
+  Revalidation,
 } from "./dto/operations";
 export {
   ACTIVE_OPERATION_STATES,

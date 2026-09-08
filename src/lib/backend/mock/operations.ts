@@ -2,6 +2,7 @@ import type {
   CollisionPolicy,
   ItemIssue,
   ItemOutcome,
+  ObjectType,
   OperationCapabilities,
   OperationEvent,
   OperationItemRecord,
@@ -15,6 +16,7 @@ import type {
   PageRequest,
   PreviewItem,
   Recoverability,
+  Revalidation,
   VolumeKind,
 } from "@/lib/tauri";
 import {
@@ -37,7 +39,9 @@ export interface MockOperationSource {
     name: string;
     size: number;
     isDirectory: boolean;
+    objectType: ObjectType;
     relative: string;
+    hasIdentity: boolean;
   }[];
   markScansStale(scanIds: string[], at: number): void;
   /** Drive-type answer for one letter, mirroring `recycle::platform_drive_kind`. */
@@ -53,7 +57,9 @@ interface ResolvedItem {
   name: string;
   size: number;
   isDirectory: boolean;
+  objectType: ObjectType;
   relative: string;
+  hasIdentity: boolean;
   destinationPath: string | null;
   issue: ItemIssue | null;
 }
@@ -80,6 +86,37 @@ const MAX_PREPARED = 8;
 const MAX_GROUP_REFS = 10_000;
 /** Rust twin: MAX_ITEMS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
 const MAX_ITEMS = 10_000;
+
+/**
+ * The mock impersonates the shipping Windows product -- drive letters,
+ * `C:\\`/UNC paths, a Recycle Bin, `platform: "windows"` in diagnostics -- so
+ * it reports the Windows answer, not the answer for the Mac or Linux box the
+ * dev build is running on. Rust twin: `revalidation_strength()` in
+ * src-tauri/src/operations/identity.rs, which yields `sizeAndTime` off
+ * Windows (issue #10).
+ */
+const PLATFORM_REVALIDATION: Revalidation = "fileIdentity";
+
+/**
+ * What this specific preview can promise, not just what the platform is
+ * capable of: a Quick-profile scan (or Custom with the identity toggle off)
+ * leaves a file node without `fileIdentity`, and the real revalidation
+ * compares identity only when the scan row also recorded one. Filtered on
+ * `objectType === "file"`, not `!isDirectory`: a reparse point (junction)
+ * always carries `hasIdentity: false` in the mock seed, and counting it here
+ * would downgrade the preview even though `revalidate` never checks its
+ * identity. Rust twin: `preview_revalidation` in
+ * src-tauri/src/operations/identity.rs, which filters on
+ * `ObjectType::File`.
+ */
+function previewRevalidation(items: ResolvedItem[]): Revalidation {
+  const everyFileHasIdentity = items
+    .filter((i) => i.objectType === "file")
+    .every((i) => i.hasIdentity);
+  return PLATFORM_REVALIDATION === "fileIdentity" && everyFileHasIdentity
+    ? "fileIdentity"
+    : "sizeAndTime";
+}
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -271,7 +308,9 @@ export class MockOperationEngine {
           name: node.name,
           size: node.size,
           isDirectory: node.isDirectory,
+          objectType: node.objectType,
           relative: node.relative,
+          hasIdentity: node.hasIdentity,
           destinationPath,
           issue,
         });
@@ -584,6 +623,7 @@ export class MockOperationEngine {
       missing: 0,
       unsupported,
       recoverability: recoverabilityOf(plan.kind.kind),
+      revalidation: previewRevalidation(items),
       network,
       warnings,
       items: items.slice(0, 200).map((i): PreviewItem => ({
