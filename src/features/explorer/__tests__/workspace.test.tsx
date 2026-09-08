@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -497,5 +497,40 @@ describe("scan workspace (mock backend, seeded scans)", () => {
     renderApp(backend, "#/scans/scan-failed-01");
     expect(await screen.findByText("No results were stored")).toBeInTheDocument();
     expect(screen.queryByTestId("scan-workspace")).not.toBeInTheDocument();
+  });
+
+  it("owners stale-threshold input follows the route param and does not revert it on blur", async () => {
+    installMatchMedia(1920);
+    const { backend, calls } = seededBackend();
+    const user = userEvent.setup();
+    renderApp(backend, "#/scans/scan-errors-01/owners?stale=90");
+    const input = await screen.findByRole("textbox", { name: "Stale threshold in days" });
+    expect(input).toHaveValue("90");
+    // Route changes underneath the mounted view (AI chip click or external hashchange); ScanDetailPage is keyed by scanId only, so nothing remounts.
+    act(() => {
+      window.location.hash = "#/scans/scan-errors-01/owners?stale=365";
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+    });
+    await waitFor(() =>
+      expect(
+        calls.some(
+          (c) =>
+            c.method === "getOwnerBreakdown" &&
+            (c.args as { request: { staleAfterDays: number } }).request.staleAfterDays === 365,
+        ),
+      ).toBe(true),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Stale threshold in days" })).toHaveValue("365"),
+    );
+    // Blur must not write the stale draft back into the route.
+    await user.click(screen.getByRole("textbox", { name: "Stale threshold in days" }));
+    await user.tab();
+    expect(window.location.hash).toContain("stale=365");
+    expect(window.location.hash).not.toContain("stale=90");
+    const staleCalls = calls
+      .filter((c) => c.method === "getOwnerBreakdown")
+      .map((c) => (c.args as { request: { staleAfterDays: number } }).request.staleAfterDays);
+    expect(staleCalls.at(-1)).toBe(365);
   });
 });
