@@ -275,7 +275,15 @@ fn order_clause_for(sort: SortSpec, files_only: bool) -> String {
         NodeSortKey::Extension => "n.extension IS NULL ASC, n.extension".to_string(),
         NodeSortKey::Path => "n.display_path COLLATE NOCASE".to_string(),
     };
-    format!("{expr} {dir}, n.name COLLATE NOCASE ASC, n.id ASC")
+    // Unknown timestamps sort last in both directions, matching the mock's
+    // `compareNodes`. `NULLS LAST` rather than an `IS NULL` prefix so
+    // `idx_nodes_modified` still drives the ordering (an `IS NULL` leading
+    // term forces a full temp-B-tree sort).
+    let nulls = match sort.key {
+        NodeSortKey::ModifiedAt | NodeSortKey::CreatedAt => " NULLS LAST",
+        _ => "",
+    };
+    format!("{expr} {dir}{nulls}, n.name COLLATE NOCASE ASC, n.id ASC")
 }
 
 /// Escape `%`, `_` and the escape char for a `LIKE ... ESCAPE '!'` pattern.
@@ -1283,5 +1291,34 @@ mod tests {
         );
         let mixed = order_clause_for(SortSpec::default(), false);
         assert!(mixed.contains("COALESCE(s.logical_bytes, n.logical_size)"));
+    }
+
+    #[test]
+    fn timestamp_sorts_put_unknown_values_last_in_both_directions() {
+        for (key, col) in [
+            (NodeSortKey::ModifiedAt, "n.modified_at"),
+            (NodeSortKey::CreatedAt, "n.created_at"),
+        ] {
+            let asc = order_clause(SortSpec {
+                key,
+                direction: SortDirection::Asc,
+            });
+            assert_eq!(
+                asc,
+                format!("{col} ASC NULLS LAST, n.name COLLATE NOCASE ASC, n.id ASC")
+            );
+            // files_only must not change the timestamp term (it only affects size columns).
+            let desc = order_clause_for(
+                SortSpec {
+                    key,
+                    direction: SortDirection::Desc,
+                },
+                true,
+            );
+            assert_eq!(
+                desc,
+                format!("{col} DESC NULLS LAST, n.name COLLATE NOCASE ASC, n.id ASC")
+            );
+        }
     }
 }
