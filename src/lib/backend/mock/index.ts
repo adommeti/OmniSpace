@@ -32,6 +32,7 @@ import {
   MAX_DUPLICATE_SCOPES,
   PERFORMANCE_LIMITS,
 } from "@/lib/tauri";
+import type { ParsedPath } from "@/lib/validation/paths";
 import { parseWindowsPath, shareOf, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
@@ -89,6 +90,39 @@ const LOCATIONS_KEY = "omnispace.mock.saved-locations.v1";
 
 function validationError(code: string, message: string, path?: string): AppError {
   return { code, category: "validation", message, retryable: false, path };
+}
+
+/** Rust renders the kind with `{:?}` in LOCATION_KIND_MISMATCH; mirror the Debug names. */
+const RUST_KIND_NAMES: Record<TargetKind, string> = {
+  localVolume: "LocalVolume",
+  localFolder: "LocalFolder",
+  uncPath: "UncPath",
+  mappedDrive: "MappedDrive",
+};
+
+/** `check_target_kind` in saved.rs: kind must match the parsed shape, except `mappedDrive` for any drive path. */
+function checkTargetKind(parsed: ParsedPath, requested: TargetKind): void {
+  const consistent =
+    requested === parsed.targetKind ||
+    (requested === "mappedDrive" && parsed.driveLetter !== undefined);
+  if (consistent) return;
+  throw new AppErrorException(
+    validationError(
+      "LOCATION_KIND_MISMATCH",
+      `'${parsed.displayPath}' does not match the requested location kind (${RUST_KIND_NAMES[requested]}); it looks like ${RUST_KIND_NAMES[parsed.targetKind]}.`,
+      parsed.displayPath,
+    ),
+  );
+}
+
+/** `validate_exclusions` in saved.rs: reject the whole call on the first bad pattern, store trimmed. */
+function validateExclusions(patterns: string[]): string[] {
+  return patterns.map((pattern) => {
+    const message = validateExclusion(pattern);
+    if (message !== null)
+      throw new AppErrorException(validationError("INVALID_EXCLUSION", message));
+    return pattern.trim();
+  });
 }
 
 /** Duplicate-run refusals carry the same codes as the Rust engine. */
@@ -699,18 +733,30 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
   }
 
   function upsertLocation(request: SaveLocationRequest): SavedLocation {
-    const key = request.displayPath.toLowerCase();
+    const parsed = parseWindowsPath(request.displayPath);
+    if (!parsed.ok) {
+      throw new AppErrorException(
+        validationError(`PATH_${parsed.code}`, parsed.message, request.displayPath),
+      );
+    }
+    checkTargetKind(parsed.value, request.targetKind);
+    const requestedExclusions =
+      request.defaultExclusions === undefined
+        ? undefined
+        : validateExclusions(request.defaultExclusions);
+    const displayPath = parsed.value.displayPath;
+    const key = displayPath.toLowerCase();
     const idx = locations.findIndex((l) => l.displayPath.toLowerCase() === key);
     const existing = locations[idx];
     const next: SavedLocation = {
-      locationId: existing?.locationId ?? `loc-${hash(request.displayPath)}`,
-      displayName: request.displayName.trim() || request.displayPath,
-      displayPath: request.displayPath,
+      locationId: existing?.locationId ?? `loc-${hash(displayPath)}`,
+      displayName: request.displayName.trim() || displayPath,
+      displayPath,
       targetKind: request.targetKind,
       pinned: request.pinned ?? existing?.pinned ?? false,
       defaultProfile:
         request.defaultProfile ?? existing?.defaultProfile ?? settings.scanDefaults.profile,
-      defaultExclusions: request.defaultExclusions ?? existing?.defaultExclusions ?? [],
+      defaultExclusions: requestedExclusions ?? existing?.defaultExclusions ?? [],
       lastScannedAt: existing?.lastScannedAt,
       access: existing?.access ?? "unknown",
     };
@@ -741,17 +787,23 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
 
     saveLocation: async (request) => delay(upsertLocation(request)),
 
-    updateSavedLocation: (locationId, patch: SavedLocationPatch) => {
+    updateSavedLocation: async (locationId, patch: SavedLocationPatch) => {
       const idx = locations.findIndex((l) => l.locationId === locationId);
       const existing = locations[idx];
       if (!existing) {
-        return Promise.reject(
-          new AppErrorException(
-            validationError("LOCATION_NOT_FOUND", "That saved location no longer exists."),
-          ),
+        throw new AppErrorException(
+          validationError("LOCATION_NOT_FOUND", "That saved location no longer exists."),
         );
       }
-      const next = { ...existing, ...patch };
+      const next: SavedLocation = { ...existing };
+      if (patch.displayName !== undefined) {
+        next.displayName = patch.displayName.trim() || existing.displayPath;
+      }
+      if (patch.pinned !== undefined) next.pinned = patch.pinned;
+      if (patch.defaultProfile !== undefined) next.defaultProfile = patch.defaultProfile;
+      if (patch.defaultExclusions !== undefined) {
+        next.defaultExclusions = validateExclusions(patch.defaultExclusions);
+      }
       locations[idx] = next;
       persistLocations();
       return delay({ ...next });

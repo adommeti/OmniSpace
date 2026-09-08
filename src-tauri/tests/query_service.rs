@@ -759,6 +759,72 @@ fn partial_scan_is_readable_while_writing_and_upgrades_after_finalize() {
 }
 
 #[test]
+fn unknown_timestamps_sort_last_in_both_directions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = ScanDb::create(tmp.path().join("ts.db"), &new_scan("ts", "C:\\x")).unwrap();
+    let mut writer = ScanWriter::new(db).unwrap();
+    let stamped = |id: i64, name: &str, ts: Option<i64>| {
+        let mut r = named_file(id, name);
+        r.modified_at = ts;
+        r.created_at = ts;
+        r
+    };
+    writer
+        .write_records(&[
+            named_file(1, "x"),
+            stamped(2, "b.txt", Some(200)),
+            stamped(3, "c.txt", None),
+            stamped(4, "a.txt", Some(100)),
+        ])
+        .unwrap();
+    writer.finalize(ScanState::Completed, 1).unwrap();
+    let service = SqliteQueryService::new(DirLocator(tmp.path().to_path_buf()));
+    let scan = ScanId::new("ts");
+    let page = PageRequest {
+        offset: 0,
+        limit: 10,
+    };
+    for key in [NodeSortKey::ModifiedAt, NodeSortKey::CreatedAt] {
+        for (direction, expected) in [
+            (SortDirection::Asc, vec![4, 2, 3]),
+            (SortDirection::Desc, vec![2, 4, 3]),
+        ] {
+            let sort = SortSpec { key, direction };
+            // Mixed query (LEFT JOIN directory_stats path).
+            let ids: Vec<i64> = service
+                .list_children(&scan, Some(NodeId(1)), sort, page)
+                .unwrap()
+                .items
+                .iter()
+                .map(|e| e.node.node_id.0)
+                .collect();
+            assert_eq!(ids, expected, "list_children {key:?} {direction:?}");
+            // Files-only query (pick subquery over `nodes` alone).
+            let ids: Vec<i64> = service
+                .search_nodes(
+                    &scan,
+                    &SearchRequest {
+                        filter: NodeFilter {
+                            object_types: vec![ObjectType::File],
+                            ..NodeFilter::default()
+                        },
+                        sort,
+                        page,
+                        include_totals: false,
+                    },
+                )
+                .unwrap()
+                .page
+                .items
+                .iter()
+                .map(|e| e.node.node_id.0)
+                .collect();
+            assert_eq!(ids, expected, "search_nodes {key:?} {direction:?}");
+        }
+    }
+}
+
+#[test]
 fn like_wildcards_in_user_text_are_literal_and_errors_are_typed() {
     let tmp = tempfile::tempdir().unwrap();
     let db = ScanDb::create(tmp.path().join("esc.db"), &new_scan("esc", "C:\\x")).unwrap();

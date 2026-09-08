@@ -953,15 +953,19 @@ impl CatalogDb {
         Ok(u64_from_db(n))
     }
 
-    pub fn remove_operation(&self, operation_id: &OperationId) -> AppResult<bool> {
-        self.conn.execute(
+    /// Remove the header and its items together: a crash between the two
+    /// deletes must not leave counters that `list_operation_items` contradicts.
+    pub fn remove_operation(&mut self, operation_id: &OperationId) -> AppResult<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "DELETE FROM operation_items WHERE operation_id = ?1",
             params![operation_id.as_str()],
         )?;
-        let n = self.conn.execute(
+        let n = tx.execute(
             "DELETE FROM operations WHERE operation_id = ?1",
             params![operation_id.as_str()],
         )?;
+        tx.commit()?;
         Ok(n > 0)
     }
 
@@ -1412,6 +1416,55 @@ mod tests {
         let capped = cat.list_recent_imports(1).unwrap();
         assert_eq!(capped.len(), 1);
         assert_eq!(capped[0].package_path, "C:\\pkgs\\b.omniscan");
+    }
+
+    #[test]
+    fn remove_operation_deletes_header_and_items_in_one_transaction() {
+        use crate::domain::{ItemOutcome, NodeId, OperationId};
+
+        let mut cat = CatalogDb::open_in_memory().unwrap();
+        let op = crate::operations::tests_support::sample_record();
+        cat.insert_operation(&op).unwrap();
+        let item = |node: i64| CatalogOperationItem {
+            item_id: 0,
+            scan_id: ScanId::new("scan-a"),
+            node_id: NodeId(node),
+            source_path: format!("D:\\Data\\{node}.bin"),
+            destination_path: None,
+            size: 1,
+            outcome: ItemOutcome::Pending,
+            issue: None,
+            os_code: None,
+            message: None,
+            completed_at: None,
+        };
+        cat.insert_operation_items(&op.operation_id, &[item(1), item(2)])
+            .unwrap();
+        assert_eq!(cat.count_operation_items(&op.operation_id).unwrap(), 2);
+
+        // Make the header DELETE fail: the item DELETE that ran first must roll back.
+        cat.conn
+            .execute_batch(
+                "CREATE TRIGGER block_ops BEFORE DELETE ON operations
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(cat.remove_operation(&op.operation_id).is_err());
+        assert_eq!(
+            cat.count_operation_items(&op.operation_id).unwrap(),
+            2,
+            "items must survive a failed header delete"
+        );
+        assert!(cat.get_operation(&op.operation_id).unwrap().is_some());
+        cat.conn.execute_batch("DROP TRIGGER block_ops").unwrap();
+
+        assert!(cat.remove_operation(&op.operation_id).unwrap());
+        assert!(cat.get_operation(&op.operation_id).unwrap().is_none());
+        assert_eq!(cat.count_operation_items(&op.operation_id).unwrap(), 0);
+        assert!(
+            !cat.remove_operation(&OperationId::new("op-1")).unwrap(),
+            "second delete is a no-op"
+        );
     }
 
     #[test]
