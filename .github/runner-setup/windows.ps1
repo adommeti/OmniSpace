@@ -331,7 +331,7 @@ if ((Test-Path $vswhere) -and (& $vswhere -latest -products '*' -requires Micros
 }
 
 if ($svc) {
-  $q = & sc.exe qfailure $svc.Name
+  $q = (& sc.exe qfailure $svc.Name) -join "`n"
   if ($q -notmatch 'RESTART') { $fail += 'service recovery actions are not set' }
   else { Ok 'service recovery: restart' }
 }
