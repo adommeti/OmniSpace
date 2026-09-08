@@ -512,15 +512,16 @@ impl DuplicateManager {
         }
 
         // ---- stage D ------------------------------------------------------
+        let mut verified = false;
         if config.verify_bytes && !cancel.is_cancelled() {
             self.set_phase(session, DuplicatePhase::Verifying);
-            self.verify_stage(run_id, session, &mut run, &mut tracker)?;
+            verified = self.verify_stage(run_id, session, &mut run, &mut tracker)?;
             run.exclude_unique_hashes()?;
         }
 
         // ---- results ------------------------------------------------------
         self.set_phase(session, DuplicatePhase::Grouping);
-        run.build_groups(config.verify_bytes)?;
+        run.build_groups(verified)?;
         run.refresh_result_counters()?;
         let stored = run.counters()?;
         self.bump(session, |p| {
@@ -596,31 +597,37 @@ impl DuplicateManager {
 
     /// Stage D. Every member is compared against the first member of its class;
     /// a mismatch drops that member rather than the group.
+    ///
+    /// Returns whether every confirmed class was drained. `execute` uses this
+    /// (rather than assuming completion) to decide whether `build_groups` may
+    /// stamp its groups verified -- a cancel partway through must not.
     fn verify_stage(
         &self,
         run_id: &DuplicateRunId,
         session: &Arc<Session>,
         run: &mut DuplicateRunDb,
         tracker: &mut ProgressTracker,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let mut after: Option<(u64, String)> = None;
         loop {
             if session.cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             let keys = run.confirmed_keys(
                 after.as_ref().map(|(size, hash)| (*size, hash.as_str())),
                 CONFIRMED_PAGE,
             )?;
             let Some(last) = keys.last().cloned() else {
-                return Ok(());
+                return Ok(true);
             };
             after = Some(last);
             for (size, hash) in keys {
                 if session.cancel.is_cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.verify_class(run_id, session, run, tracker, size, &hash)?;
+                if !self.verify_class(run_id, session, run, tracker, size, &hash)? {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -632,6 +639,10 @@ impl DuplicateManager {
     /// `batch_size` rows, the same bound the hashing stages already page by.
     /// The reference is the first member of the first page and is re-read for
     /// every comparison, exactly as before.
+    ///
+    /// Returns whether this class was fully compared -- `false` on a cancel.
+    /// `verify_stage` uses this to decide whether stage D as a whole finished,
+    /// which is what `build_groups` is allowed to stamp verified.
     fn verify_class(
         &self,
         run_id: &DuplicateRunId,
@@ -640,11 +651,11 @@ impl DuplicateManager {
         tracker: &mut ProgressTracker,
         size: u64,
         hash: &str,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let page = self.config.batch_size.max(1);
         let mut members = run.confirmed_members(size, hash, None, page)?;
         let Some(reference) = members.first().cloned() else {
-            return Ok(());
+            return Ok(true);
         };
         let reference_expected = Expected {
             size: reference.size,
@@ -655,7 +666,7 @@ impl DuplicateManager {
         let mut skip_reference = true;
         loop {
             let Some(last_id) = members.last().map(|m| m.candidate_id) else {
-                return Ok(());
+                return Ok(true);
             };
             let exhausted = members.len() < page;
             let compared = if skip_reference {
@@ -721,8 +732,11 @@ impl DuplicateManager {
                 p.failure_count += failed;
             });
             self.publish(run_id, session, run, tracker, false);
-            if cancelled || exhausted {
-                return Ok(());
+            if cancelled {
+                return Ok(false);
+            }
+            if exhausted {
+                return Ok(true);
             }
             members = run.confirmed_members(size, hash, Some(last_id), page)?;
         }
@@ -979,6 +993,8 @@ fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Strin
 mod tests {
     use super::*;
     use crate::domain::ScanId;
+    use crate::duplicates::store::CandidateRow;
+    use crate::query::PageRequest;
 
     #[test]
     fn progress_is_throttled_to_the_configured_interval() {
@@ -1063,6 +1079,42 @@ mod tests {
             progress: Mutex::new(DuplicateProgress::default()),
             workers: 1,
         })
+    }
+
+    /// A run database holding `paths` as one hashed class (same size, same
+    /// hash), as if stages A-C already finished.
+    fn hashed_class_db(
+        manager: &DuplicateManager,
+        run_id: &DuplicateRunId,
+        config: &DuplicateRunConfig,
+        paths: &[std::path::PathBuf],
+    ) -> std::path::PathBuf {
+        let db_path = manager.dirs.duplicate_run_db(run_id).unwrap();
+        let mut run = DuplicateRunDb::create(&db_path, run_id, config, &[], 0).unwrap();
+        let rows: Vec<CandidateRow> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| CandidateRow {
+                scan_id: ScanId::new("s1"),
+                node_id: NodeId(i as i64 + 1),
+                size: std::fs::metadata(p).unwrap().len(),
+                display_path: p.to_string_lossy().into_owned(),
+                internal_path: p.to_string_lossy().into_owned(),
+                modified_at: None,
+                owner_sid: None,
+                identity_key: None,
+                network: false,
+            })
+            .collect();
+        run.insert_candidates(&rows).unwrap();
+        let ids: Vec<(i64, String)> = run
+            .pending_tasks(0, rows.len())
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.candidate_id, "cafe".repeat(16)))
+            .collect();
+        run.set_content_hashes(&ids).unwrap();
+        db_path // `run` drops here so execute() can reopen the file
     }
 
     /// Issue #65: `run_to_completion` upserts the terminal catalog row before
@@ -1243,5 +1295,89 @@ mod tests {
         assert_eq!(summary.run.state, DuplicateRunState::Failed);
         assert_eq!(summary.run.completed_at, Some(2));
         assert!(summary.run.failure.is_some());
+    }
+
+    /// Issue #88: a cancel landing during stage B, C, or partway through D
+    /// must not fall through to `build_groups(true)` -- only a run that
+    /// actually finished stage D may stamp its groups verified.
+    #[test]
+    fn a_cancelled_run_never_stamps_groups_verified_when_stage_d_did_not_run() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let path_a = tmp.path().join("a.bin");
+        let path_b = tmp.path().join("b.bin");
+        std::fs::write(&path_a, &content).unwrap();
+        std::fs::write(&path_b, &content).unwrap();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-88");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &[path_a, path_b]);
+
+        let session = live_session();
+        session.cancel.cancel();
+        manager
+            .execute(&run_id, &config, &[], &session, &db_path)
+            .unwrap();
+
+        let run = DuplicateRunDb::open_read_only(&db_path).unwrap();
+        let page = run
+            .list_groups(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            page.items.len(),
+            1,
+            "hash evidence collected before the cancel must be kept"
+        );
+        assert!(
+            !page.items[0].verified,
+            "a cancelled run must never stamp a group verified when stage D did not run"
+        );
+    }
+
+    /// Issue #88: `verify_stage` must report whether it actually drained
+    /// every confirmed class, so `execute` knows whether stage D finished.
+    #[test]
+    fn verify_stage_reports_whether_it_drained_the_confirmed_classes() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let path_a = tmp.path().join("a.bin");
+        let path_b = tmp.path().join("b.bin");
+        std::fs::write(&path_a, &content).unwrap();
+        std::fs::write(&path_b, &content).unwrap();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-88b");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &[path_a, path_b]);
+
+        let cancelled_session = live_session();
+        cancelled_session.cancel.cancel();
+        {
+            let mut run = DuplicateRunDb::open(&db_path).unwrap();
+            let mut tracker = ProgressTracker::new(250);
+            let drained = manager
+                .verify_stage(&run_id, &cancelled_session, &mut run, &mut tracker)
+                .unwrap();
+            assert!(!drained, "a pre-cancelled session must not report draining");
+        }
+
+        let session = live_session();
+        let mut run = DuplicateRunDb::open(&db_path).unwrap();
+        let mut tracker = ProgressTracker::new(250);
+        let drained = manager
+            .verify_stage(&run_id, &session, &mut run, &mut tracker)
+            .unwrap();
+        assert!(
+            drained,
+            "an uninterrupted stage D over identical files must report draining"
+        );
     }
 }
