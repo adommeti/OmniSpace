@@ -86,8 +86,9 @@ exclusions, reparse policy, cycle guards) is the bulk of the risk.
    target's final path is resolved and the link is _not_ followed — with an
    explanatory `reparse`-phase error record — if the target is an ancestor
    (cycle), lies inside the scan root (already enumerated → double count) or
-   was already reached through another link. A `max_depth` bound is the
-   last-resort guard.
+   equals, lies inside, or contains a target already reached through
+   another link (overlapping targets would double count). A `max_depth`
+   bound is the last-resort guard.
 
 8. **Exclusions.** Case-insensitive `*`/`?` globs: absolute patterns exclude
    a subtree, patterns with `\` match a component-aligned path tail, bare
