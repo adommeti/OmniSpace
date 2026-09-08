@@ -259,7 +259,8 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for the module map)
   windows/           the application manifest embedded into the Windows binary
 docs/adr/            architecture decision records (ADR-001 … ADR-017)
 scripts/windows/     release packaging, checksums, install/uninstall smoke tests
-.github/workflows/   ci.yml (4 jobs, self-hosted) + windows-release.yml
+.github/workflows/   ci.yml (4 jobs, self-hosted), windows-release.yml,
+                     rerun-lost-runner.yml, runner-watchdog.yml
 .github/runner-setup/ one-time provisioning for the self-hosted runners
 ```
 

@@ -148,6 +148,12 @@ file is committed. See `docs/BENCHMARKS.md` "Regression tracking" for what it
 does and does not measure, and how to promote a run's artifact into that
 baseline.
 
+Two more workflows, `.github/workflows/rerun-lost-runner.yml` and
+`.github/workflows/runner-watchdog.yml`, are operational rather than a gate —
+they never run tests, they watch the self-hosted runners themselves and
+retry or report on them. See
+`.github/runner-setup/README.md#recovery`.
+
 ## Windows-specific code
 
 The Windows-only surface is roughly 1,099 lines, concentrated in:
