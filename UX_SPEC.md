@@ -328,7 +328,8 @@ Show:
 - destination;
 - changed/missing items;
 - collisions;
-- recoverability.
+- recoverability;
+- which check runs immediately before each item changes (file identity, size and time; or size and modification time only).
 
 Danger hierarchy:
 
