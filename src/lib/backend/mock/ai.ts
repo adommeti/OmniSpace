@@ -11,7 +11,7 @@ import type {
   ToolChip,
   ToolInvocation,
 } from "@/lib/tauri";
-import { AppErrorException, MAX_QUESTION_LENGTH } from "@/lib/tauri";
+import { AppErrorException, MAX_HISTORY_TURN_LENGTH, MAX_QUESTION_LENGTH } from "@/lib/tauri";
 
 /**
  * Mock provider for browser preview and tests. It mirrors the Rust service's
@@ -279,6 +279,19 @@ export class MockAiEngine {
    */
   chat(request: AiChatRequest, emit: (event: AiEvent) => void): AnalystAnswer {
     const requestId = request.requestId;
+
+    // Mirrors commands::ai::chat: refused before `started`, so no event is
+    // published.
+    if (
+      (request.history ?? []).some(
+        (turn) => Array.from(turn.content).length > MAX_HISTORY_TURN_LENGTH,
+      )
+    ) {
+      throw new AppErrorException(
+        validationError("AI_HISTORY_TOO_LONG", "The conversation history is too long to send."),
+      );
+    }
+
     emit({ kind: "started", requestId });
 
     const fail = (error: AppError): never => {

@@ -4,7 +4,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useAiStatus } from "@/features/settings/hooks";
 import { useBackend } from "@/lib/backend";
 import type { AiChatTurn, AiEvent, AiStatus, AppError, ToolInvocation } from "@/lib/tauri";
-import { AppErrorException, isAppError } from "@/lib/tauri";
+import {
+  AppErrorException,
+  isAppError,
+  MAX_HISTORY_TURN_LENGTH,
+  MAX_HISTORY_TURNS,
+} from "@/lib/tauri";
 
 /** One turn as the conversation view renders it. */
 export interface AiMessage {
@@ -45,6 +50,23 @@ function toError(raw: unknown): AppError {
     message: raw instanceof Error ? raw.message : "The question could not be answered.",
     retryable: false,
   };
+}
+
+/**
+ * The prior turns to replay: what the user and the assistant said, newest
+ * `MAX_HISTORY_TURNS` only, each cut to `MAX_HISTORY_TURN_LENGTH` code points.
+ * Tool results are not replayed from here — the backend owns them — and the
+ * limits match `commands::ai::chat`, so a long earlier answer can never make
+ * the backend refuse the next question.
+ */
+export function buildHistory(messages: AiMessage[]): AiChatTurn[] {
+  return messages
+    .filter((m) => !m.error && m.content.length > 0)
+    .slice(-MAX_HISTORY_TURNS)
+    .map((m) => ({
+      role: m.role,
+      content: Array.from(m.content).slice(0, MAX_HISTORY_TURN_LENGTH).join(""),
+    }));
 }
 
 /**
@@ -108,11 +130,7 @@ export function useAiConversation(context: {
       if (!trimmed || busy) return;
       const requestId = nextRequestId();
 
-      // The history sent is what the user and the assistant said. Tool results
-      // are not replayed from here — the backend owns them.
-      const history: AiChatTurn[] = messages
-        .filter((m) => !m.error && m.content.length > 0)
-        .map((m) => ({ role: m.role, content: m.content }));
+      const history = buildHistory(messages);
 
       activeRequest.current = requestId;
       setBusy(true);

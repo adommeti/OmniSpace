@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { AppErrorException } from "@/lib/tauri";
+import { AppErrorException, MAX_HISTORY_TURN_LENGTH } from "@/lib/tauri";
 
 import { createMockBackend } from "../mock";
 import { memoryStorage } from "../mock/storage";
@@ -214,6 +214,21 @@ describe("mock backend: AI analyst", () => {
     ).rejects.toBeInstanceOf(AppErrorException);
     off();
     expect(events.at(-1)!.kind).toBe("failed");
+  });
+
+  it("rejects an oversized history turn with the Rust code and emits nothing", async () => {
+    const { backend, scanId } = await analyst();
+    const { events, off } = collect(backend);
+    await expect(
+      backend.sendAiChat({
+        requestId: "r7",
+        question: "And now?",
+        scanId,
+        history: [{ role: "assistant", content: "x".repeat(MAX_HISTORY_TURN_LENGTH + 1) }],
+      }),
+    ).rejects.toMatchObject({ error: { code: "AI_HISTORY_TOO_LONG", category: "validation" } });
+    off();
+    expect(events).toHaveLength(0);
   });
 
   it("answers the same question identically every time", async () => {

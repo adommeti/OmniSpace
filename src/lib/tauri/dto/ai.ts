@@ -157,6 +157,12 @@ export interface AiEvent {
 /** Longest question the backend accepts (`commands::ai::MAX_QUESTION_CHARS`). */
 export const MAX_QUESTION_LENGTH = 4_000;
 
+/** Most prior turns the backend replays (`commands::ai::MAX_HISTORY_TURNS`); older ones are dropped. */
+export const MAX_HISTORY_TURNS = 20;
+
+/** Longest single history turn the backend accepts (`commands::ai::MAX_HISTORY_TURN_CHARS`), in code points. */
+export const MAX_HISTORY_TURN_LENGTH = 16_000;
+
 /** Placeholder shown in the key field once a key is stored. */
 export const MASKED_API_KEY = "••••••••••••••••";
 
