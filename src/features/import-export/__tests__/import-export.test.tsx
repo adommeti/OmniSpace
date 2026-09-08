@@ -151,4 +151,35 @@ describe("ExportScanMenu", () => {
     expect(screen.queryByText(/export complete/i)).toBeNull();
     backend.dispose();
   });
+
+  it("starts a second export from Preparing, never from the previous job's Done", async () => {
+    const backend = mock();
+    // Second job never emits or resolves, so the pre-first-event window stays open.
+    backend.exportXlsx = vi.fn(() => new Promise<never>(() => undefined));
+    const user = userEvent.setup();
+    renderWithProviders(
+      <ExportScanMenu scan={SCAN} view="files" state={DEFAULT_WORKSPACE_STATE} />,
+      backend,
+    );
+
+    // Job 1: the real mock emits preparing/writing/done (kind exportReport) and resolves.
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+    await user.click(screen.getByRole("button", { name: /current view \(csv\)/i }));
+    expect(await screen.findByText(/export complete/i)).toBeVisible();
+    // The outcome panel replaces the options, so a second export means close and reopen;
+    // the hook state lives in ExportScanMenu, which stays mounted across that. There are
+    // two elements named "Close" (the dialog's own X, and the footer button) -- the
+    // footer one is the last in DOM order.
+    const closeButtons = screen.getAllByRole("button", { name: "Close" });
+    await user.click(closeButtons[closeButtons.length - 1]!);
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+
+    // Job 2, same JobKind (exportReport): no event has arrived yet.
+    await user.click(await screen.findByRole("button", { name: /analysis workbook \(xlsx\)/i }));
+    await waitFor(() => expect(backend.exportXlsx).toHaveBeenCalled());
+    expect(screen.getByText(/preparing/i)).toBeVisible();
+    expect(screen.queryByText(/^done$/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /stop/i })).toBeNull();
+    backend.dispose();
+  });
 });

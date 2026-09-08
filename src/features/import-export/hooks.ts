@@ -60,10 +60,23 @@ export function useCancelImportExport() {
  * There is at most one import/export job running at a time from this UI, so
  * kind alone is enough to pick out "the current one" without knowing its id
  * up front — the id only becomes known once the first event arrives.
+ *
+ * The backend emits a job's terminal Done/Cancelled/Failed event before the
+ * command resolves, so by the time `active` drops the last event stored here
+ * is the finished job's. Each new active window therefore starts from `null`
+ * (reset during render, keyed on the window), so that event is never shown as
+ * the next job's progress or its jobId offered to Stop.
  */
 export function useImportExportProgress(kind: JobKind, active: boolean) {
   const backend = useBackend();
   const [progress, setProgress] = useState<ImportExportProgress | null>(null);
+
+  const windowKey = active ? kind : null;
+  const [seenWindow, setSeenWindow] = useState(windowKey);
+  if (windowKey !== seenWindow) {
+    setSeenWindow(windowKey);
+    setProgress(null);
+  }
 
   useEffect(() => {
     if (!active) return undefined;
@@ -72,7 +85,5 @@ export function useImportExportProgress(kind: JobKind, active: boolean) {
     });
   }, [backend, kind, active]);
 
-  // Nulled out (rather than reset inside the effect) so a stale event from a
-  // previous job never leaks into the next one's "Preparing…" state.
   return active ? progress : null;
 }
