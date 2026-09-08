@@ -38,7 +38,7 @@ describe("the confirmation states which revalidation applies (issue #10)", () =>
     );
     expect(
       screen.getByText(
-        "Each item is re-checked by file identity, size and time right before it changes.",
+        "Each file is re-checked by file identity, size and time right before it changes.",
       ),
     ).toBeVisible();
   });
@@ -54,7 +54,7 @@ describe("the confirmation states which revalidation applies (issue #10)", () =>
     );
     expect(
       screen.getByText(
-        "Each item is re-checked by size and modification time only right before it changes; a byte-identical replacement would not be detected.",
+        "Each file is re-checked by size and modification time only right before it changes; a byte-identical replacement would not be detected.",
       ),
     ).toBeVisible();
   });

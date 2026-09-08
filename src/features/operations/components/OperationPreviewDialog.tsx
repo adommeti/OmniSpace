@@ -25,9 +25,9 @@ const RECOVERABILITY_TEXT = {
  * and is entitled to know what "we checked" means here.
  */
 const REVALIDATION_TEXT = {
-  fileIdentity: "Each item is re-checked by file identity, size and time right before it changes.",
+  fileIdentity: "Each file is re-checked by file identity, size and time right before it changes.",
   sizeAndTime:
-    "Each item is re-checked by size and modification time only right before it changes; a byte-identical replacement would not be detected.",
+    "Each file is re-checked by size and modification time only right before it changes; a byte-identical replacement would not be detected.",
 } as const;
 
 const TONE_TO_SEVERITY: Record<string, ConfirmSeverity> = {
