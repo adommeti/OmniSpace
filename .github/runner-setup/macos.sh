@@ -93,18 +93,32 @@ fi
 # owner should decide on.
 # ---------------------------------------------------------------------------
 if [ -n "$runner_dir" ]; then
-  plist=$(cat "$runner_dir/.service" 2>/dev/null || true)
-  if [ -z "$plist" ]; then
+  service_name=$(cat "$runner_dir/.service" 2>/dev/null || true)
+  if [ -z "$service_name" ]; then
     printf '\n\033[33mnote: no .service file in %s -- install the service with ./svc.sh install first, then re-run this script\033[0m\n' "$runner_dir"
   else
-    say "Service recovery ($plist)"
-    if ! /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist" >/dev/null 2>&1; then
-      /usr/libexec/PlistBuddy -c 'Add :KeepAlive bool true' "$plist"
+    # .service holds the launchd label (svc.sh writes it with or without the
+    # .plist suffix depending on version) -- the plist itself always lives in
+    # ~/Library/LaunchAgents, never in the runner directory.
+    label="${service_name%.plist}"
+    candidate="$HOME/Library/LaunchAgents/$label.plist"
+    if [ ! -f "$candidate" ]; then
+      printf '\n\033[33mnote: %s not found -- install the service with ./svc.sh install first, then re-run this script\033[0m\n' "$candidate"
     else
-      /usr/libexec/PlistBuddy -c 'Set :KeepAlive true' "$plist"
+      plist="$candidate"
+      say "Service recovery ($plist)"
+      if ! /usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist" >/dev/null 2>&1; then
+        /usr/libexec/PlistBuddy -c 'Add :KeepAlive bool true' "$plist"
+      else
+        /usr/libexec/PlistBuddy -c 'Set :KeepAlive true' "$plist"
+      fi
+      launchctl unload "$plist" 2>/dev/null || true
+      launchctl load -w "$plist"
+      # launchctl's exit status is not trustworthy here (a load failure can
+      # still exit 0), so confirm the label actually registered.
+      launchctl list | grep -q "$label" \
+        || die "launchctl did not register $label after loading $plist -- run 'launchctl load -w \"$plist\"' by hand and check its output"
     fi
-    launchctl unload "$plist" || true
-    launchctl load -w "$plist"
   fi
 fi
 
