@@ -28,7 +28,6 @@ use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE};
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FILEOPERATION_FLAGS,
     FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
@@ -36,8 +35,10 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::domain::{CancellationToken, ItemIssue};
+use crate::locations::VolumeKind;
 
 use super::fsops::{FileMutator, StdMutator};
+use super::recycle::{self, RecycleBin};
 use super::validate::Rejection;
 
 /// Quiet, non-interactive, fail-early. OmniSpace has already previewed and
@@ -157,23 +158,23 @@ fn split_destination(dst: &Path) -> Result<(&Path, Vec<u16>), Rejection> {
     Ok((parent, wide_z(&name.to_string_lossy())))
 }
 
+/// The one Win32 call in this module's Recycle Bin answer; `recycle_bin_for`
+/// (all platforms) does everything else. `pub(super)` because it is also the
+/// seam `recycle::platform_drive_kind` calls into on Windows.
+pub(super) fn drive_kind(letter: char) -> VolumeKind {
+    let root = wide_z(&format!("{letter}:\\"));
+    // SAFETY: `root` is a NUL-terminated wide string that outlives the call.
+    let raw = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    crate::locations::volumes::kind_for_drive_type(raw)
+}
+
 /// Local volumes are the only ones with a Recycle Bin OmniSpace will trust.
 /// A network or virtual path is refused up front rather than risking an
-/// `FOF_ALLOWUNDO` delete that quietly becomes permanent.
+/// `FOF_ALLOWUNDO` delete that quietly becomes permanent. Shares the exact
+/// predicate `service::assign_destinations` uses at preview (issue #86), so
+/// this refusal is never a surprise the user only meets after confirming.
 fn has_recycle_bin(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    let stripped = text.strip_prefix("\\\\?\\").unwrap_or(&text);
-    if stripped.starts_with("UNC\\") || stripped.starts_with("\\\\") {
-        return false;
-    }
-    let mut chars = stripped.chars();
-    let (Some(drive), Some(':')) = (chars.next(), chars.next()) else {
-        return false;
-    };
-    let root = wide_z(&format!("{drive}:\\"));
-    // SAFETY: `root` is a NUL-terminated wide string that outlives the call.
-    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-    kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE
+    recycle::recycle_bin_for(&path.to_string_lossy(), drive_kind) == RecycleBin::Present
 }
 
 impl FileMutator for ShellMutator {

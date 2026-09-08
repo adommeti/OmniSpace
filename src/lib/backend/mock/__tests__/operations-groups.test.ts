@@ -110,6 +110,103 @@ describe("mock preview", () => {
     backend.dispose();
   });
 
+  it("refuses to quarantine something already inside the quarantine root", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const file = largest.items.find((n) => n.node.objectType === "file");
+    if (!file) throw new Error("fixture has no files");
+    const items = [{ scanId: scan.scanId, nodeId: file.node.nodeId }];
+    const parent = file.node.displayPath.replace(/\\[^\\]+$/, "");
+
+    const already = await backend.previewOperation({
+      kind: { kind: "quarantine", quarantineRoot: parent },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(already.unsupported).toBe(1);
+    expect(already.items[0]?.issue).toBe("unsupported");
+    expect(already.warnings).toContain("1 item(s) cannot take part in this operation");
+
+    const elsewhere = await backend.previewOperation({
+      kind: { kind: "quarantine", quarantineRoot: "C:\\.omnispace-quarantine" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(elsewhere.unsupported).toBe(0);
+    backend.dispose();
+  });
+
+  it("refuses to recycle a mapped drive, and stays silent for a local one", async () => {
+    const backend = mock();
+    const cancelled = await backend.getScan("scan-cancelled-01");
+    const largest = await backend.getLargestFiles({ scanId: cancelled.scanId, limit: 5 });
+    const items = largest.items.map((n) => ({ scanId: cancelled.scanId, nodeId: n.node.nodeId }));
+    expect(items.length).toBeGreaterThan(0);
+
+    const mapped = await backend.previewOperation({
+      kind: { kind: "recycle" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(mapped.unsupported).toBe(items.length);
+    for (const item of mapped.items) expect(item.issue).toBe("unsupported");
+    expect(mapped.network).toBe(false);
+    expect(mapped.warnings.some((w) => w.startsWith("Network locations"))).toBe(false);
+    expect(mapped.warnings).toContain(`${items.length} item(s) cannot take part in this operation`);
+
+    const completed = await backend.getScan("scan-completed-01");
+    const localFiles = (
+      await backend.getLargestFiles({ scanId: completed.scanId, limit: 5 })
+    ).items.map((n) => ({ scanId: completed.scanId, nodeId: n.node.nodeId }));
+    const local = await backend.previewOperation({
+      kind: { kind: "recycle" },
+      items: localFiles,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(local.unsupported).toBe(0);
+    backend.dispose();
+  });
+
+  it("counts a UNC scan as network for recycle, both for items and for a destination", async () => {
+    const backend = mock();
+    const errors = await backend.getScan("scan-errors-01");
+    const largest = await backend.getLargestFiles({ scanId: errors.scanId, limit: 5 });
+    const items = largest.items.map((n) => ({ scanId: errors.scanId, nodeId: n.node.nodeId }));
+    expect(items.length).toBeGreaterThan(0);
+
+    const preview = await backend.previewOperation({
+      kind: { kind: "recycle" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(preview.unsupported).toBe(items.length);
+    expect(preview.network).toBe(true);
+    expect(
+      preview.warnings.includes(
+        "Network locations have no Recycle Bin; those items will be refused rather than deleted.",
+      ),
+    ).toBe(true);
+
+    const completed = await backend.getScan("scan-completed-01");
+    const localFiles = (
+      await backend.getLargestFiles({ scanId: completed.scanId, limit: 5 })
+    ).items.map((n) => ({ scanId: completed.scanId, nodeId: n.node.nodeId }));
+    const toShare = await backend.previewOperation({
+      kind: { kind: "copy", destination: "\\\\fs01\\eng\\out" },
+      items: localFiles,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(toShare.network).toBe(true);
+    backend.dispose();
+  });
+
   it("refuses a group payload past the cap, like the Rust service", async () => {
     const backend = mock();
     const scan = await backend.getScan("scan-completed-01");

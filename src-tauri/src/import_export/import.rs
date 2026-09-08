@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
@@ -66,7 +67,7 @@ impl Drop for StagingDir {
 
 pub fn import_package(
     dirs: &AppDirs,
-    catalog: &CatalogDb,
+    catalog: &Mutex<CatalogDb>,
     source: &Path,
     cancel: &CancellationToken,
     on_progress: &mut dyn FnMut(u64, u64),
@@ -231,6 +232,9 @@ pub fn import_package(
     install_file(&scan_db_staged, &install_path)?;
 
     // 10. Register in the catalog and record the package in `recent_imports`.
+    // This is the only point at which this function touches the catalog, and
+    // it locks it only for these two calls: a hostile package is validated
+    // and installed entirely before the app-wide catalog mutex is ever taken.
     let display_name = default_display_name(&manifest.root_display_path);
     let partial = !matches!(
         staged_meta.state,
@@ -259,8 +263,11 @@ pub fn import_package(
         stale_at: None,
     };
     row.apply_metadata(&staged_meta, allocated_available(&staged_meta));
-    catalog.upsert_scan(&row)?;
-    catalog.insert_recent_import(&source.to_string_lossy(), Some(&new_scan_id), now_ms())?;
+    {
+        let catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        catalog.upsert_scan(&row)?;
+        catalog.insert_recent_import(&source.to_string_lossy(), Some(&new_scan_id), now_ms())?;
+    }
 
     Ok(ImportedScan {
         scan_id: new_scan_id,
@@ -416,6 +423,8 @@ fn check_sqlite_header(path: &Path) -> AppResult<()> {
 /// `SCAN_DB_SCHEMA_OUTDATED`. Only that one refusal is retried: a file that
 /// is too new, has no schema, or defines core tables as views still fails
 /// with its own code, and the migration runs on the staged copy only.
+/// `ScanDb::open` checks the core tables before its migration pass, so a
+/// crafted schema never reaches a migration statement.
 fn open_staged_at_current_schema(path: &Path) -> AppResult<ScanDb> {
     match ScanDb::open_read_only(path) {
         Err(err) if err.code == "SCAN_DB_SCHEMA_OUTDATED" => {

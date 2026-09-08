@@ -144,6 +144,20 @@ mod tests {
     }
 
     #[test]
+    fn something_already_in_quarantine_is_inside() {
+        assert!(is_inside(
+            "/srv/q",
+            Path::new("/srv/q/2026-08-16/projects/a.txt")
+        ));
+        assert!(is_inside("/srv/q", Path::new("/srv/q")));
+        assert!(!is_inside("/srv/q", Path::new("/srv/qq/a.txt")));
+        assert!(!is_inside("/srv/q", Path::new("/srv/a.txt")));
+        if cfg!(windows) {
+            assert!(is_inside("D:\\q", Path::new("d:/Q/2026-08-16/a.txt")));
+        }
+    }
+
+    #[test]
     fn the_suggested_root_stays_on_the_share() {
         assert_eq!(
             suggested_root("\\\\fs01\\eng\\projects"),

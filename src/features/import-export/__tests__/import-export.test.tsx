@@ -1,5 +1,6 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { renderWithProviders } from "@/features/explorer/__tests__/helpers";
@@ -70,13 +71,13 @@ describe("ImportScanDialog", () => {
     backend.dispose();
   });
 
-  it("renders the backend's typed rejection message for a hostile or corrupt package", async () => {
+  it("renders the backend's typed rejection message for a corrupt or tampered package", async () => {
     const backend = mock();
     backend.importScan = vi.fn().mockRejectedValue(
       new AppErrorException({
-        code: "IMPORT_VALIDATION_FAILED",
+        code: "IMPORT_CHECKSUM_MISMATCH",
         category: "import",
-        message: "This package failed validation and was rejected.",
+        message: "This package failed checksum verification and may be corrupt or tampered with",
         retryable: false,
       }),
     );
@@ -84,7 +85,89 @@ describe("ImportScanDialog", () => {
     renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
 
     await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/failed validation/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/checksum verification/i);
+    backend.dispose();
+  });
+
+  it("imports the first dropped .omniscan path and shows the outcome", async () => {
+    const backend = mock();
+    backend.importScan = vi.fn().mockResolvedValue(OUTCOME);
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\Users\\me\\notes.txt", "C:\\Users\\me\\finance.OMNISCAN"]);
+    });
+
+    expect(await screen.findByText("Imported: Finance Q2")).toBeVisible();
+    expect(backend.importScan).toHaveBeenCalledTimes(1);
+    expect(backend.importScan).toHaveBeenCalledWith("C:\\Users\\me\\finance.OMNISCAN");
+    backend.dispose();
+  });
+
+  it("rejects a drop with no .omniscan file in the dialog's alert and never calls the backend", async () => {
+    const backend = mock();
+    backend.importScan = vi.fn();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\x\\archive.zip"]);
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "OmniSpace only imports .omniscan files",
+    );
+    expect(backend.importScan).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /choose a \.omniscan file/i })).toBeVisible();
+    backend.dispose();
+  });
+
+  it("ignores drops while a package is already validating", async () => {
+    const backend = mock();
+    let resolve!: (value: ImportOutcome | null) => void;
+    backend.importScan = vi.fn(
+      () =>
+        new Promise<ImportOutcome | null>((r) => {
+          resolve = r;
+        }),
+    );
+    const user = userEvent.setup();
+    renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
+
+    await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
+    expect(await screen.findByText(/validating package/i)).toBeVisible();
+
+    act(() => {
+      backend.simulateFileDrop(["C:\\x\\b.omniscan"]);
+    });
+
+    expect(backend.importScan).toHaveBeenCalledTimes(1);
+    resolve(OUTCOME);
+    expect(await screen.findByText("Imported: Finance Q2")).toBeVisible();
+    backend.dispose();
+  });
+
+  it("stops listening for drops when the dialog is closed", async () => {
+    const backend = mock();
+    const unsubscribe = vi.fn();
+    backend.onFileDrop = vi.fn(() => unsubscribe);
+
+    function Wrapper() {
+      const [open, setOpen] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(false)}>
+            close
+          </button>
+          <ImportScanDialog open={open} onOpenChange={setOpen} />
+        </>
+      );
+    }
+
+    renderWithProviders(<Wrapper />, backend);
+    expect(backend.onFileDrop).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "close", hidden: true }));
+    expect(unsubscribe).toHaveBeenCalled();
     backend.dispose();
   });
 });
@@ -149,6 +232,37 @@ describe("ExportScanMenu", () => {
 
     await waitFor(() => expect(backend.exportCsv).toHaveBeenCalled());
     expect(screen.queryByText(/export complete/i)).toBeNull();
+    backend.dispose();
+  });
+
+  it("starts a second export from Preparing, never from the previous job's Done", async () => {
+    const backend = mock();
+    // Second job never emits or resolves, so the pre-first-event window stays open.
+    backend.exportXlsx = vi.fn(() => new Promise<never>(() => undefined));
+    const user = userEvent.setup();
+    renderWithProviders(
+      <ExportScanMenu scan={SCAN} view="files" state={DEFAULT_WORKSPACE_STATE} />,
+      backend,
+    );
+
+    // Job 1: the real mock emits preparing/writing/done (kind exportReport) and resolves.
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+    await user.click(screen.getByRole("button", { name: /current view \(csv\)/i }));
+    expect(await screen.findByText(/export complete/i)).toBeVisible();
+    // The outcome panel replaces the options, so a second export means close and reopen;
+    // the hook state lives in ExportScanMenu, which stays mounted across that. There are
+    // two elements named "Close" (the dialog's own X, and the footer button) -- the
+    // footer one is the last in DOM order.
+    const closeButtons = screen.getAllByRole("button", { name: "Close" });
+    await user.click(closeButtons[closeButtons.length - 1]!);
+    await user.click(screen.getByRole("button", { name: /^export$/i }));
+
+    // Job 2, same JobKind (exportReport): no event has arrived yet.
+    await user.click(await screen.findByRole("button", { name: /analysis workbook \(xlsx\)/i }));
+    await waitFor(() => expect(backend.exportXlsx).toHaveBeenCalled());
+    expect(screen.getByText(/preparing/i)).toBeVisible();
+    expect(screen.queryByText(/^done$/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /stop/i })).toBeNull();
     backend.dispose();
   });
 });

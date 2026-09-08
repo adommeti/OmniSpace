@@ -27,6 +27,17 @@ pub const NETWORK_HASH_WORKER_LIMIT: usize = 8;
 pub const READ_BUFFER_RANGE: (usize, usize) = (16 * 1024, 8 * 1024 * 1024);
 pub const FINGERPRINT_BLOCK_RANGE: (usize, usize) = (4 * 1024, 1024 * 1024);
 
+/// Two scopes on one scan where one contains the other. Shared by
+/// `DuplicateRunConfig::validated` (whole scan vs. folder, decided here) and
+/// `DuplicateManager::resolve_scopes` (folder vs. ancestor folder, which
+/// needs the scan database).
+pub(crate) fn overlapping_scopes() -> AppError {
+    AppError::validation(
+        "OVERLAPPING_DUPLICATE_SCOPES",
+        "Two selected scopes overlap; a folder cannot be analysed together with the scan or folder that contains it",
+    )
+}
+
 /// One scan (optionally narrowed to a subtree) taking part in a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,7 +94,7 @@ impl DuplicateRunConfig {
                 format!("At most {MAX_SCOPES_PER_RUN} scopes per run"),
             ));
         }
-        let mut seen = Vec::with_capacity(self.scopes.len());
+        let mut seen: Vec<(ScanId, Option<NodeId>)> = Vec::with_capacity(self.scopes.len());
         for scope in &self.scopes {
             crate::db::paths::validate_scan_id(&scope.scan_id)?;
             let key = (scope.scan_id.clone(), scope.node_id);
@@ -92,6 +103,14 @@ impl DuplicateRunConfig {
                     "DUPLICATE_SCOPE_REPEATED",
                     "The same scope was selected twice",
                 ));
+            }
+            // A folder cannot be analysed together with the whole scan that
+            // contains it. Folder-vs-ancestor-folder overlap needs the scan
+            // database and is decided by `DuplicateManager::resolve_scopes`.
+            if seen.iter().any(|(scan, node)| {
+                *scan == scope.scan_id && (node.is_none() || scope.node_id.is_none())
+            }) {
+                return Err(overlapping_scopes());
             }
             seen.push(key);
         }
@@ -190,6 +209,13 @@ mod tests {
         }
     }
 
+    fn sub(scan: &str, id: i64) -> DuplicateScope {
+        DuplicateScope {
+            scan_id: ScanId::new(scan),
+            node_id: Some(NodeId(id)),
+        }
+    }
+
     #[test]
     fn rejects_empty_repeated_and_invalid_scopes() {
         let base = DuplicateRunConfig::default();
@@ -219,6 +245,50 @@ mod tests {
         assert_eq!(
             too_many.validated().unwrap_err().code,
             "TOO_MANY_DUPLICATE_SCOPES"
+        );
+    }
+
+    #[test]
+    fn a_folder_inside_a_whole_scan_scope_is_refused_as_overlapping() {
+        let base = DuplicateRunConfig::default();
+        let whole_then_sub = DuplicateRunConfig {
+            scopes: vec![scope("a"), sub("a", 5)],
+            ..base.clone()
+        };
+        assert_eq!(
+            whole_then_sub.validated().unwrap_err().code,
+            "OVERLAPPING_DUPLICATE_SCOPES"
+        );
+        let sub_then_whole = DuplicateRunConfig {
+            scopes: vec![sub("a", 5), scope("a")],
+            ..base.clone()
+        };
+        assert_eq!(
+            sub_then_whole.validated().unwrap_err().code,
+            "OVERLAPPING_DUPLICATE_SCOPES"
+        );
+        // Two folders on the same scan: ancestry is the engine's call, not
+        // config validation's.
+        let two_subs = DuplicateRunConfig {
+            scopes: vec![sub("a", 5), sub("a", 6)],
+            ..base.clone()
+        };
+        assert!(two_subs.validated().is_ok());
+        // Different scans never overlap.
+        let different_scans = DuplicateRunConfig {
+            scopes: vec![scope("a"), sub("b", 5)],
+            ..base.clone()
+        };
+        assert!(different_scans.validated().is_ok());
+        // An exact repeat of the whole scan is still reported as repeated,
+        // not overlapping.
+        let repeated = DuplicateRunConfig {
+            scopes: vec![scope("a"), scope("a")],
+            ..base
+        };
+        assert_eq!(
+            repeated.validated().unwrap_err().code,
+            "DUPLICATE_SCOPE_REPEATED"
         );
     }
 

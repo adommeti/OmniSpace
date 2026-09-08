@@ -15,6 +15,8 @@
 //! * `fsops`      — the `FileMutator` seam and the `std::fs` backend;
 //! * `archive`    — ZIP creation;
 //! * `quarantine` — the SMB quarantine layout;
+//! * `recycle`    — where a Recycle Bin can exist (all platforms, though the
+//!   drive-type lookup itself is Windows-only);
 //! * `windows`    — `IFileOperation` backend, Windows only;
 //! * `service`    — the manager that ties them together;
 //! * `api`        — DTOs and the event seam.
@@ -25,6 +27,7 @@ pub mod fsops;
 pub mod identity;
 pub mod plan;
 pub mod quarantine;
+pub mod recycle;
 pub mod service;
 pub mod validate;
 #[cfg(windows)]

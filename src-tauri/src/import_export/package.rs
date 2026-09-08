@@ -11,6 +11,7 @@
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rusqlite::params;
 use serde::Serialize;
@@ -85,18 +86,26 @@ impl Drop for ScratchFile {
 /// Exporting an in-progress/partial scan is allowed (ADR-012 "Known gaps");
 /// the manifest's `state` field labels it truthfully rather than pretending
 /// completion is a precondition.
+///
+/// The catalog mutex is locked only for the existence check above -- never
+/// across the `VACUUM INTO` + SHA-256 + deflate stream that follows, so a
+/// scan heartbeat or another catalog read is never blocked by an in-flight
+/// export.
 pub fn export_scan(
     dirs: &AppDirs,
-    catalog: &CatalogDb,
+    catalog: &Mutex<CatalogDb>,
     scan_id: &ScanId,
     include_summary: bool,
     destination: &Path,
     cancel: &CancellationToken,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> AppResult<u64> {
-    catalog.get_scan(scan_id)?.ok_or_else(|| {
-        AppError::validation("SCAN_NOT_FOUND", "No scan with this id is catalogued")
-    })?;
+    {
+        let catalog = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        catalog.get_scan(scan_id)?.ok_or_else(|| {
+            AppError::validation("SCAN_NOT_FOUND", "No scan with this id is catalogued")
+        })?;
+    }
 
     let scan_db_path = dirs.scan_db(scan_id)?;
     if let Some(parent) = destination.parent() {
@@ -329,7 +338,12 @@ mod tests {
         FileRecord, NodeId, ObjectType, ScanProfile, ScanSource, ScanState, TargetKind,
     };
 
-    fn build_scan(dirs: &AppDirs, catalog: &CatalogDb, id: &str, state: ScanState) -> ScanId {
+    fn build_scan(
+        dirs: &AppDirs,
+        catalog: &Mutex<CatalogDb>,
+        id: &str,
+        state: ScanState,
+    ) -> ScanId {
         let scan_id = ScanId::new(id);
         let db = ScanDb::create(
             dirs.scan_db(&scan_id).unwrap(),
@@ -368,6 +382,8 @@ mod tests {
         writer.finalize(state, 2).unwrap();
 
         catalog
+            .lock()
+            .unwrap()
             .upsert_scan(&CatalogScan {
                 scan_id: scan_id.clone(),
                 display_name: "Data".into(),
@@ -399,7 +415,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(tmp.path().join("app"));
         dirs.ensure().unwrap();
-        let catalog = CatalogDb::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogDb::open_in_memory().unwrap());
         let scan_id = build_scan(&dirs, &catalog, "scan-1", ScanState::Completed);
 
         let dest = tmp.path().join("out.omniscan");
@@ -472,7 +488,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(tmp.path().join("app"));
         dirs.ensure().unwrap();
-        let catalog = CatalogDb::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogDb::open_in_memory().unwrap());
         let scan_id = build_scan(&dirs, &catalog, "scan-2", ScanState::Cancelled);
 
         let dest = tmp.path().join("partial.omniscan");
@@ -509,7 +525,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(tmp.path().join("app"));
         dirs.ensure().unwrap();
-        let catalog = CatalogDb::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogDb::open_in_memory().unwrap());
         let scan_id = build_scan(&dirs, &catalog, "scan-3", ScanState::Completed);
 
         let dest = tmp.path().join("cancelled.omniscan");
@@ -537,7 +553,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::new(tmp.path().join("app"));
         dirs.ensure().unwrap();
-        let catalog = CatalogDb::open_in_memory().unwrap();
+        let catalog = Mutex::new(CatalogDb::open_in_memory().unwrap());
         let dest = tmp.path().join("missing.omniscan");
         let cancel = CancellationToken::new();
         let err = export_scan(

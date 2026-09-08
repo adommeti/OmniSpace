@@ -22,6 +22,14 @@ function backend(overrides: Parameters<typeof createMockBackend>[0] = {}) {
   });
 }
 
+/** Resolves a rejected promise to its `AppError`, or `null` if it did not reject. */
+function failure(p: Promise<unknown>): Promise<unknown> {
+  return p.then(
+    () => null,
+    (e: unknown) => (e instanceof AppErrorException ? e.error : null),
+  );
+}
+
 const options: ScanOptions = {
   profile: "standard",
   collectOwner: false,
@@ -114,6 +122,116 @@ describe("mock backend: locations", () => {
     expect((await b.listSavedLocations()).some((l) => l.locationId === saved.locationId)).toBe(
       false,
     );
+  });
+
+  it("saveLocation applies the Rust path, kind and exclusion rules and stores the normalised path", async () => {
+    const b = backend();
+    const before = (await b.listSavedLocations()).length;
+    await expect(
+      failure(b.saveLocation({ displayPath: "", targetKind: "localVolume", displayName: "x" })),
+    ).resolves.toMatchObject({ code: "PATH_EMPTY", category: "validation", path: "" });
+    await expect(
+      failure(
+        b.saveLocation({
+          displayPath: "C:\\bad<name",
+          targetKind: "localFolder",
+          displayName: "x",
+        }),
+      ),
+    ).resolves.toMatchObject({ code: "PATH_INVALID_CHARS", path: "C:\\bad<name" });
+    await expect(
+      failure(
+        b.saveLocation({
+          displayPath: "\\\\srv\\share",
+          targetKind: "localVolume",
+          displayName: "x",
+        }),
+      ),
+    ).resolves.toMatchObject({
+      code: "LOCATION_KIND_MISMATCH",
+      category: "validation",
+      path: "\\\\srv\\share",
+      message:
+        "'\\\\srv\\share' does not match the requested location kind (LocalVolume); it looks like UncPath.",
+    });
+    await expect(
+      failure(b.saveLocation({ displayPath: "E:\\Data", targetKind: "uncPath", displayName: "x" })),
+    ).resolves.toMatchObject({ code: "LOCATION_KIND_MISMATCH" });
+    await expect(
+      failure(
+        b.saveLocation({
+          displayPath: "E:\\Data",
+          targetKind: "localFolder",
+          displayName: "x",
+          defaultExclusions: ["   "],
+        }),
+      ),
+    ).resolves.toMatchObject({ code: "INVALID_EXCLUSION", message: "Exclusion cannot be empty." });
+    await expect(
+      failure(
+        b.saveLocation({
+          displayPath: "E:\\Data",
+          targetKind: "localFolder",
+          displayName: "x",
+          defaultExclusions: ["a|b"],
+        }),
+      ),
+    ).resolves.toMatchObject({
+      code: "INVALID_EXCLUSION",
+      message: 'Exclusion contains characters Windows does not allow: < > " |',
+    });
+    expect((await b.listSavedLocations()).length).toBe(before); // no partial write
+
+    // mappedDrive is the one allowed divergence for any drive path (saved.rs check_target_kind).
+    await expect(
+      b.saveLocation({ displayPath: "E:\\Data", targetKind: "mappedDrive", displayName: "x" }),
+    ).resolves.toMatchObject({ targetKind: "mappedDrive", displayPath: "E:\\Data" });
+    // Normalisation: bare `e:` -> `E:\`, blank name falls back to the normalised path, patterns trimmed.
+    await expect(
+      b.saveLocation({
+        displayPath: "e:",
+        targetKind: "localVolume",
+        displayName: "   ",
+        defaultExclusions: [" *.tmp "],
+      }),
+    ).resolves.toMatchObject({
+      displayPath: "E:\\",
+      displayName: "E:\\",
+      defaultExclusions: ["*.tmp"],
+    });
+  });
+
+  it("updateSavedLocation re-validates exclusions, trims the name and ignores undefined patch keys", async () => {
+    const b = backend();
+    const saved = await b.saveLocation({
+      displayPath: "E:\\Data",
+      targetKind: "localFolder",
+      displayName: "Data",
+      pinned: true,
+      defaultExclusions: ["*.tmp"],
+    });
+    await expect(
+      failure(b.updateSavedLocation(saved.locationId, { defaultExclusions: ["a|b"] })),
+    ).resolves.toMatchObject({ code: "INVALID_EXCLUSION" });
+    await expect(
+      b.updateSavedLocation(saved.locationId, { displayName: "  Renamed  " }),
+    ).resolves.toMatchObject({
+      displayName: "Renamed",
+      pinned: true,
+      defaultExclusions: ["*.tmp"],
+    });
+    await expect(
+      b.updateSavedLocation(saved.locationId, { displayName: "   ", pinned: undefined }),
+    ).resolves.toMatchObject({ displayName: "E:\\Data", pinned: true });
+    await expect(
+      b.updateSavedLocation(saved.locationId, { defaultExclusions: [" *.log "] }),
+    ).resolves.toMatchObject({ defaultExclusions: ["*.log"] });
+    await expect(
+      failure(b.updateSavedLocation("missing", { pinned: true })),
+    ).resolves.toMatchObject({
+      code: "LOCATION_NOT_FOUND",
+      message: "That saved location no longer exists.",
+    });
   });
 });
 
@@ -238,5 +356,41 @@ describe("mock backend: scans", () => {
     const later = await b.listScans();
     expect(later.find((s) => s.scanId === "scan-cancelling-01")?.state).toBe("cancelled");
     expect(later.find((s) => s.scanId === "scan-running-01")?.state).toBe("completedWithErrors");
+  });
+});
+
+describe("mock backend: import drop", () => {
+  it("fans simulated drops out to onFileDrop listeners until unsubscribed", () => {
+    const b = backend();
+    const seen: unknown[] = [];
+    const unsubscribe = b.onFileDrop((event) => seen.push(event));
+
+    b.simulateFileDrop(["C:\\a.omniscan"]);
+    unsubscribe();
+    b.simulateFileDrop(["C:\\b.omniscan"]);
+
+    expect(seen).toEqual([{ type: "drop", paths: ["C:\\a.omniscan"] }]);
+  });
+
+  it("rejects a non-.omniscan path with IMPORT_SOURCE_WRONG_EXTENSION", async () => {
+    const b = backend();
+    const err = await b.importScan("C:\\x\\a.zip").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppErrorException);
+    expect((err as AppErrorException).error).toMatchObject({
+      code: "IMPORT_SOURCE_WRONG_EXTENSION",
+      category: "import",
+      message: "OmniSpace only imports .omniscan files",
+    });
+  });
+
+  it("rejects a missing package with IMPORT_SOURCE_NOT_FOUND", async () => {
+    const b = backend();
+    const err = await b.importScan("C:\\x\\missing.omniscan").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(AppErrorException);
+    expect((err as AppErrorException).error).toMatchObject({
+      code: "IMPORT_SOURCE_NOT_FOUND",
+      category: "import",
+      message: "That file could not be found",
+    });
   });
 });

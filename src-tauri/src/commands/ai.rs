@@ -71,6 +71,11 @@ pub enum ChatTurnRole {
 const MAX_HISTORY_TURNS: usize = 20;
 /// Longest question accepted. A prompt longer than this is not a question.
 const MAX_QUESTION_CHARS: usize = 4_000;
+/// Longest single replayed turn. Assistant answers can legitimately run to
+/// `MAX_ANSWER_BYTES`, but the provider only needs the gist of an earlier turn
+/// for context, and the UI trims to this before sending (`features/ai/hooks.ts`).
+/// Anything longer did not come from that UI.
+const MAX_HISTORY_TURN_CHARS: usize = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +103,16 @@ pub fn chat(state: &AppState, request: AiChatRequest) -> AppResult<AnalystAnswer
         return Err(AppError::validation(
             "AI_QUESTION_TOO_LONG",
             "That question is too long to send.",
+        ));
+    }
+    if request
+        .history
+        .iter()
+        .any(|turn| turn.content.chars().count() > MAX_HISTORY_TURN_CHARS)
+    {
+        return Err(AppError::validation(
+            "AI_HISTORY_TOO_LONG",
+            "The conversation history is too long to send.",
         ));
     }
     let now_ms = crate::scan::time::now_ms();
@@ -213,7 +228,10 @@ pub async fn send_ai_chat(
     blocking(&state, move |s| chat(s, request)).await
 }
 
-/// Stop the in-flight provider call (a slow test-connection or a long answer).
+/// Stop the in-flight provider call (a slow test-connection or a long
+/// answer). Takes effect while the call waits for the provider's response or
+/// its next streamed frame; a stall mid-frame is ended by the provider
+/// timeout.
 #[tauri::command]
 pub async fn cancel_ai_request(state: State<'_, AppState>) -> AppResult<()> {
     state.ai.cancel_current();
@@ -405,6 +423,40 @@ mod tests {
         let err = chat(&state, request(&"x".repeat(MAX_QUESTION_CHARS + 1))).unwrap_err();
         assert_eq!(err.code, "AI_QUESTION_TOO_LONG");
         assert_eq!(provider.call_count(), before);
+    }
+
+    #[test]
+    fn an_oversized_history_turn_is_refused_before_the_provider_is_called() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, provider, events) = analyst_state(&tmp);
+        let before = provider.call_count();
+        let mut req = request("And now?");
+        req.history = vec![AiChatTurn {
+            role: ChatTurnRole::Assistant,
+            content: "x".repeat(MAX_HISTORY_TURN_CHARS + 1),
+        }];
+        let err = chat(&state, req).unwrap_err();
+        assert_eq!(err.code, "AI_HISTORY_TOO_LONG");
+        assert_eq!(provider.call_count(), before);
+        // Like AI_QUESTION_TOO_LONG, this is refused before `started`: no event.
+        assert!(events.events().is_empty());
+    }
+
+    #[test]
+    fn a_history_turn_exactly_at_the_cap_is_replayed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, provider, _events) = analyst_state(&tmp);
+        let mut req = request("And now?");
+        req.history = vec![AiChatTurn {
+            role: ChatTurnRole::User,
+            content: "é".repeat(MAX_HISTORY_TURN_CHARS),
+        }];
+        chat(&state, req).unwrap();
+        let calls = provider.calls();
+        let sent = calls.iter().rfind(|c| c.model.is_some()).unwrap();
+        assert!(sent.messages.iter().any(
+            |m| m.role == ChatRole::User && m.content.chars().count() == MAX_HISTORY_TURN_CHARS
+        ));
     }
 
     #[test]

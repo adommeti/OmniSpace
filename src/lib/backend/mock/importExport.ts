@@ -54,7 +54,7 @@ export class MockImportExportEngine {
 
   exportScan(request: ExportScanRequest): ExportOutcome {
     const scan = this.source.getScan(request.scanId);
-    if (!scan) throw new Error("EXPORT_SCAN_NOT_FOUND");
+    if (!scan) throw new Error("SCAN_NOT_FOUND");
     const jobId = this.job("exportPackage");
     const fileName = `${sanitizeFileName(scan.displayName)}.omniscan`;
     const bytes = Math.max(4_096, Math.round(scan.logicalBytes / 5_000) + scan.fileCount * 24);
@@ -67,13 +67,19 @@ export class MockImportExportEngine {
   importScan(sourcePath: string | null): ImportOutcome | null {
     if (sourcePath === null) return null; // native dialog dismissed
     const lower = sourcePath.toLowerCase();
-    if (!lower.endsWith(".omniscan")) throw new Error("IMPORT_INVALID_EXTENSION");
+    // Mirrors `resolve_import_source` in
+    // src-tauri/src/commands/import_export.rs: existence first, extension
+    // second, then the package validators.
+    if (basename(sourcePath).toLowerCase().includes("missing")) {
+      throw new Error("IMPORT_SOURCE_NOT_FOUND");
+    }
+    if (!lower.endsWith(".omniscan")) throw new Error("IMPORT_SOURCE_WRONG_EXTENSION");
     const jobId = this.job("importPackage");
     this.progress(jobId, "importPackage", "preparing", 0, 0);
     this.progress(jobId, "importPackage", "validating", 0, 0);
     if (lower.includes("corrupt") || lower.includes("hostile") || lower.includes("malicious")) {
       this.progress(jobId, "importPackage", "failed", 0, 0);
-      throw new Error("IMPORT_VALIDATION_FAILED");
+      throw new Error("IMPORT_CHECKSUM_MISMATCH");
     }
     this.progress(jobId, "importPackage", "installing", 1, 1);
     const name = basename(sourcePath).replace(/\.omniscan$/i, "");
@@ -128,7 +134,7 @@ export class MockImportExportEngine {
 
   private exportReport(request: ExportReportRequest, extension: "csv" | "xlsx"): ExportOutcome {
     const scan = this.source.getScan(request.scope.scanId);
-    if (!scan) throw new Error("EXPORT_SCAN_NOT_FOUND");
+    if (!scan) throw new Error("SCAN_NOT_FOUND");
     const jobId = this.job("exportReport");
     const dataset = DATASET_SUFFIX[request.scope.dataset] ?? request.scope.dataset;
     const fileName = `${sanitizeFileName(scan.displayName)}-${dataset}.${extension}`;
@@ -156,8 +162,14 @@ export class MockImportExportEngine {
   }
 }
 
+/**
+ * Byte-for-byte twin of `sanitize_filename` in
+ * src-tauri/src/commands/import_export.rs: every char that is not
+ * alphanumeric (Rust `char::is_alphanumeric` = Alphabetic | Nd | Nl | No),
+ * space, `-` or `_` becomes one `_`; no run collapsing; trim; "scan" fallback.
+ */
 function sanitizeFileName(name: string): string {
-  return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "scan";
+  return name.replace(/[^\p{Alphabetic}\p{N} _-]/gu, "_").trim() || "scan";
 }
 
 function hashOf(input: string): number {

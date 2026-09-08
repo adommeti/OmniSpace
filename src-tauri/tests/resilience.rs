@@ -1005,10 +1005,9 @@ fn a_failed_package_export_leaves_neither_a_part_file_nor_a_vacuum_copy() {
     cancel.cancel();
     let dest = h.dirs.root().join("out").join("scan.omniscan");
     let err = {
-        let catalog = h.catalog.lock().unwrap();
         export_scan(
             &h.dirs,
-            &catalog,
+            &h.catalog,
             &scan_id,
             true,
             &dest,

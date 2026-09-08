@@ -145,11 +145,127 @@ describe("mock operations engine", () => {
     const { items } = await selection(backend, 2);
 
     await expect(backend.previewOperation(plan([]))).rejects.toMatchObject({
-      error: { code: "NO_OPERATION_ITEMS" },
+      error: { code: "NO_OPERATION_ITEMS", message: "Select at least one item" },
     });
     await expect(
       backend.previewOperation(plan(items, { kind: { kind: "rename", newName: "x.txt" } })),
-    ).rejects.toMatchObject({ error: { code: "RENAME_NEEDS_ONE_ITEM" } });
+    ).rejects.toMatchObject({
+      error: { code: "RENAME_NEEDS_ONE_ITEM", message: "Rename applies to a single item" },
+    });
+    backend.dispose();
+  });
+
+  it("refuses a batch past the item cap, like the Rust service", async () => {
+    const backend = mock();
+    const { scanId } = await selection(backend, 1);
+    const many = Array.from({ length: 10_001 }, (_, i) => ({ scanId, nodeId: i + 1 }));
+
+    await expect(backend.previewOperation(plan(many))).rejects.toMatchObject({
+      error: {
+        code: "TOO_MANY_OPERATION_ITEMS",
+        message: "At most 10000 items in one operation",
+      },
+    });
+    backend.dispose();
+  });
+
+  it("refuses the same item listed twice", async () => {
+    const backend = mock();
+    const { items } = await selection(backend, 1);
+    const one = items.slice(0, 1);
+
+    await expect(backend.previewOperation(plan([...one, ...one]))).rejects.toMatchObject({
+      error: {
+        code: "OPERATION_ITEM_REPEATED",
+        message: "The same item appears twice in one operation",
+      },
+    });
+    backend.dispose();
+  });
+
+  it("rename takes a name that is only a name", async () => {
+    const backend = mock();
+    const { items } = await selection(backend, 1);
+
+    for (const bad of ["", "  ", "..", "a/b", "a\\b", "c:name", "wat?"]) {
+      await expect(
+        backend.previewOperation(plan(items, { kind: { kind: "rename", newName: bad } })),
+      ).rejects.toMatchObject({ error: { code: "INVALID_NAME" } });
+    }
+
+    await expect(
+      backend.previewOperation(plan(items, { kind: { kind: "rename", newName: "" } })),
+    ).rejects.toMatchObject({ error: { code: "INVALID_NAME", message: "Enter a name" } });
+    await expect(
+      backend.previewOperation(plan(items, { kind: { kind: "rename", newName: ".." } })),
+    ).rejects.toMatchObject({ error: { code: "INVALID_NAME", message: "Enter a real name" } });
+    await expect(
+      backend.previewOperation(plan(items, { kind: { kind: "rename", newName: "a/b" } })),
+    ).rejects.toMatchObject({
+      error: { code: "INVALID_NAME", message: 'A name cannot contain \\ / : * ? " < > |' },
+    });
+    await expect(
+      backend.previewOperation(plan(items, { kind: { kind: "rename", newName: "a\tb" } })),
+    ).rejects.toMatchObject({
+      error: { code: "INVALID_NAME", message: "A name cannot contain control characters" },
+    });
+
+    const preview = await backend.previewOperation(
+      plan(items, { kind: { kind: "rename", newName: "renamed.txt" } }),
+    );
+    expect(preview.kind).toEqual({ kind: "rename", newName: "renamed.txt" });
+    backend.dispose();
+  });
+
+  it("a destination must be a full path without traversal", async () => {
+    const backend = mock();
+    const { items } = await selection(backend, 2);
+
+    await expect(
+      backend.previewOperation(plan(items, { kind: { kind: "copy", destination: "" } })),
+    ).rejects.toMatchObject({
+      error: { code: "NO_DESTINATION", message: "Choose a destination" },
+    });
+    await expect(
+      backend.previewOperation(
+        plan(items, { kind: { kind: "copy", destination: "relative\\path" } }),
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "INVALID_DESTINATION", message: "The destination must be a full path" },
+    });
+    await expect(
+      backend.previewOperation(
+        plan(items, { kind: { kind: "move", destination: "C:\\ok\\..\\escape" } }),
+      ),
+    ).rejects.toMatchObject({
+      error: { code: "INVALID_DESTINATION", message: "The destination must not contain .." },
+    });
+    await expect(
+      backend.previewOperation(
+        plan(items, { kind: { kind: "archiveZip", destination: "C:\\ok\0x.zip" } }),
+      ),
+    ).rejects.toMatchObject({
+      error: {
+        code: "INVALID_DESTINATION",
+        message: "The destination path is not a valid path",
+      },
+    });
+    await expect(
+      backend.previewOperation(
+        plan(items, { kind: { kind: "quarantine", quarantineRoot: "relative" } }),
+      ),
+    ).rejects.toMatchObject({ error: { code: "INVALID_DESTINATION" } });
+
+    const quarantineRoot = "\\\\server\\share\\.omnispace-quarantine";
+    const quarantinePreview = await backend.previewOperation(
+      plan(items, { kind: { kind: "quarantine", quarantineRoot } }),
+    );
+    expect(quarantinePreview.destination).toBe(quarantineRoot);
+
+    const forwardPreview = await backend.previewOperation(
+      plan(items, { kind: { kind: "copy", destination: "D:/forward" } }),
+    );
+    expect(forwardPreview.destination).toBe("D:/forward");
     backend.dispose();
   });
 

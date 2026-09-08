@@ -12,6 +12,7 @@
 //! and never sent as message content.
 
 use std::io::{BufRead, BufReader, Read};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -29,7 +30,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Whole-request budget for discovery and non-streamed chat.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Whole-request budget for a streamed chat. Longer because the response is
-/// produced token by token; cancellation is what stops a stream early.
+/// produced token by token; cancellation stops a stream between frames, and
+/// this is what ends a stream that stalls mid-frame.
 const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
 /// Cap on bytes read from an error body before it is parsed for a message.
 const MAX_ERROR_BODY: u64 = 64 * 1024;
@@ -47,6 +49,16 @@ const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 const MAX_STREAMED_TOOL_CALLS: usize = 32;
 /// Cap on one tool call's accumulated argument text.
 const MAX_TOOL_ARGUMENT_BYTES: usize = 64 * 1024;
+/// How often a cancelled flag is noticed while the request thread is blocked
+/// in `send()`.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// Cap on one SSE line before it is parsed. `read_line` has no ceiling of its
+/// own, and every other streamed-path cap applies only after a whole line has
+/// been buffered — so without this a 200 body with no newline grows the
+/// process until EOF or `STREAM_TIMEOUT`. One frame carries at most one answer
+/// delta or one tool-argument fragment, so 256 KiB is far above any real frame
+/// and well under `MAX_ANSWER_BYTES`.
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 
 pub struct SyntheticProvider {
     client: reqwest::blocking::Client,
@@ -82,13 +94,13 @@ impl AiProvider for SyntheticProvider {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let response = self
-            .client
-            .get(Self::endpoint(credentials, "models"))
-            .bearer_auth(credentials.api_key.expose())
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .map_err(transport_error)?;
+        let response = send_cancellable(
+            self.client
+                .get(Self::endpoint(credentials, "models"))
+                .bearer_auth(credentials.api_key.expose())
+                .timeout(REQUEST_TIMEOUT),
+            cancel,
+        )?;
         let response = check_status(response)?;
         let body: ModelsResponse = read_json_body(
             response,
@@ -148,14 +160,14 @@ impl AiProvider for SyntheticProvider {
         } else {
             REQUEST_TIMEOUT
         };
-        let response = self
-            .client
-            .post(Self::endpoint(credentials, "chat/completions"))
-            .bearer_auth(credentials.api_key.expose())
-            .timeout(timeout)
-            .json(&body)
-            .send()
-            .map_err(transport_error)?;
+        let response = send_cancellable(
+            self.client
+                .post(Self::endpoint(credentials, "chat/completions"))
+                .bearer_auth(credentials.api_key.expose())
+                .timeout(timeout)
+                .json(&body),
+            cancel,
+        )?;
         let response = check_status(response)?;
         if request.stream {
             read_stream(response, sink, cancel)
@@ -210,16 +222,68 @@ fn wire_message(message: &super::provider::ChatMessage) -> serde_json::Value {
     wire
 }
 
+/// `reqwest::blocking::RequestBuilder::send` has no abort handle: once it is
+/// waiting on response headers only its timeout ends it. Running it on its own
+/// thread and polling `cancel` here is what lets Stop / a cancelled
+/// test-connection return at once instead of after `CONNECT_TIMEOUT` +
+/// `REQUEST_TIMEOUT`. One thread per provider call, and provider calls are
+/// serialised by the UI, so this is bounded. An abandoned thread finishes on
+/// its own when the request times out; its `Response` is then dropped, which
+/// closes the connection.
+fn send_cancellable(
+    builder: reqwest::blocking::RequestBuilder,
+    cancel: &CancelToken,
+) -> AppResult<reqwest::blocking::Response> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("ai-provider-send".into())
+        .spawn(move || {
+            let _ = tx.send(builder.send());
+        })
+        .map_err(|err| {
+            ai_error("AI_CLIENT_INIT_FAILED", "The HTTP client could not start.")
+                .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
+        })?;
+    loop {
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(result) => return result.map_err(transport_error),
+            Err(RecvTimeoutError::Timeout) => {
+                if cancel.is_cancelled() {
+                    return Err(cancelled_error());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(AppError::new(
+                    ErrorCategory::Network,
+                    "AI_NETWORK_FAILED",
+                    "The request to the provider failed.",
+                )
+                .retryable(true));
+            }
+        }
+    }
+}
+
 /// Read `data:`-framed SSE chunks, forwarding each delta and assembling the
 /// full answer. Cancellation is checked once per frame, so a cancelled stream
-/// stops at the next chunk instead of at the end of the completion.
+/// stops at the next chunk instead of at the end of the completion; a body
+/// that stalls between two frames is only ended by `STREAM_TIMEOUT` —
+/// `read_until` has no abort handle.
+///
+/// Every buffer this function grows is bounded: one line is capped at
+/// [`MAX_STREAM_LINE_BYTES`] (256 KiB), the assembled answer at
+/// [`MAX_ANSWER_BYTES`] (1 MiB), and pending tool-call arguments at
+/// `(MAX_STREAMED_TOOL_CALLS + 1) * MAX_TOOL_ARGUMENT_BYTES` (~2 MiB). Total
+/// bytes on the wire are otherwise bounded only by `STREAM_TIMEOUT` — a
+/// whole-stream cap is deliberately not added, since a 1 MiB answer streamed
+/// token by token is tens of MiB of SSE framing and would be truncated by one.
 fn read_stream(
     response: reqwest::blocking::Response,
     sink: &dyn ChatSink,
     cancel: &CancelToken,
 ) -> AppResult<ChatCompletion> {
     let mut reader = BufReader::new(response);
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     let mut content = String::new();
     let mut finish_reason = None;
     let mut model = None;
@@ -232,15 +296,38 @@ fn read_stream(
             return Err(cancelled_error());
         }
         line.clear();
-        let read = reader.read_line(&mut line).map_err(|err| {
+        // `Take` bounds one line at MAX_STREAM_LINE_BYTES + 1: reading one byte
+        // past the cap without hitting a newline is how a hostile, newline-free
+        // body is told apart from a line that legitimately ends right at the
+        // cap. `read_until` (unlike `read_line`) does not UTF-8-validate as it
+        // goes, so a limit that lands mid-codepoint cannot be misreported as a
+        // stream failure instead of the size error below.
+        let read = reader
+            .by_ref()
+            .take(MAX_STREAM_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|err| {
+                ai_error("AI_STREAM_FAILED", "The provider's response stopped early.")
+                    .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
+                    .retryable(true)
+            })?;
+        if read == 0 {
+            break;
+        }
+        // `Take` stopped us one byte past the cap without seeing a newline:
+        // this line would keep growing, so refuse it before it is parsed.
+        if line.len() > MAX_STREAM_LINE_BYTES && !line.ends_with(b"\n") {
+            return Err(ai_error(
+                "AI_RESPONSE_TOO_LARGE",
+                "The provider's answer exceeded the size this build accepts.",
+            ));
+        }
+        let text = std::str::from_utf8(&line).map_err(|err| {
             ai_error("AI_STREAM_FAILED", "The provider's response stopped early.")
                 .with_details(super::provider::sanitize_provider_detail(&err.to_string()))
                 .retryable(true)
         })?;
-        if read == 0 {
-            break;
-        }
-        let Some(payload) = line.trim_end().strip_prefix("data:") else {
+        let Some(payload) = text.trim_end().strip_prefix("data:") else {
             continue; // comments, `event:` lines and blank separators
         };
         let payload = payload.trim();
@@ -624,6 +711,23 @@ mod tests {
         }
     }
 
+    /// Accepts one connection, reads the request, and never answers — the
+    /// provider is "up" but silent. Held open until the returned sender is
+    /// dropped.
+    fn serve_silently() -> (String, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, held) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = read_request_head(&mut stream);
+            let _ = held.recv(); // blocks until the test drops `release`
+        });
+        (base_url, release)
+    }
+
     #[derive(Default)]
     struct RecordingSink(Mutex<Vec<String>>);
 
@@ -741,6 +845,53 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_while_waiting_for_headers_returns_promptly() {
+        let (base_url, _release) = serve_silently();
+        let provider = SyntheticProvider::new().unwrap();
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = provider
+            .list_models(&credentials(&base_url), &cancel)
+            .unwrap_err();
+        assert_eq!(err.code, "AI_CANCELLED");
+        // Far below CONNECT_TIMEOUT + REQUEST_TIMEOUT (70 s), which is what a
+        // cancel used to wait for.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn cancelling_a_streamed_chat_before_its_first_byte_returns_promptly() {
+        let (base_url, _release) = serve_silently();
+        let provider = SyntheticProvider::new().unwrap();
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let err = provider
+            .chat(&credentials(&base_url), &request, &DiscardSink, &cancel)
+            .unwrap_err();
+        assert_eq!(err.code, "AI_CANCELLED");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn declared_tools_are_sent_and_tool_calls_come_back_parsed() {
         let server = serve(vec![http(
             "200 OK",
@@ -845,6 +996,52 @@ mod tests {
         // Clamped to the ceiling, not honoured as a length.
         assert_eq!(completion.tool_calls.len(), 1);
         assert_eq!(completion.tool_calls[0].name, "scan_summary");
+    }
+
+    #[test]
+    fn an_endless_sse_line_is_refused_instead_of_buffered() {
+        // One `data:` line, no newline, past the per-line cap. Ordinary frames
+        // are ~200 bytes; a line this long is not a frame, it is a hostile
+        // body.
+        let body = format!("data: {}", "x".repeat(MAX_STREAM_LINE_BYTES + 4096));
+        let server = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let err = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "AI_RESPONSE_TOO_LARGE");
+    }
+
+    #[test]
+    fn a_line_exactly_at_the_cap_is_still_parsed() {
+        // prefix `data: {"choices":[{"delta":{"content":"` is 39 bytes,
+        // suffix `"}}]}` is 5 bytes.
+        let prefix = "data: {\"choices\":[{\"delta\":{\"content\":\"";
+        let suffix = "\"}}]}";
+        assert_eq!(prefix.len(), 39);
+        assert_eq!(suffix.len(), 5);
+        let n = MAX_STREAM_LINE_BYTES - prefix.len() - suffix.len();
+        let first_line = format!("{prefix}{}{suffix}", "y".repeat(n));
+        assert_eq!(first_line.len(), MAX_STREAM_LINE_BYTES);
+        let body = format!("{first_line}\n\ndata: [DONE]\n\n");
+        let server = serve(vec![http("200 OK", "text/event-stream", &body)]);
+        let provider = SyntheticProvider::new().unwrap();
+        let request = ChatRequest::new("m", vec![ChatMessage::user("hi")]).streaming();
+        let completion = provider
+            .chat(
+                &credentials(&server.base_url),
+                &request,
+                &DiscardSink,
+                &CancelToken::new(),
+            )
+            .unwrap();
+        assert_eq!(completion.content.len(), n);
     }
 
     #[test]

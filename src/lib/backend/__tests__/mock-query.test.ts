@@ -78,6 +78,34 @@ describe("mock query engine (in-process stand-in for the Rust query service)", (
       expect(ext.items[i - 1]!.logicalBytes).toBeGreaterThanOrEqual(ext.items[i]!.logicalBytes);
   });
 
+  it("puts unknown modifiedAt last under asc too, matching the Rust NULLS LAST contract", () => {
+    const q = engine();
+    const tree = buildMockTree(completed, MOCK_NOW.getTime());
+    const nullCount = tree.nodes.filter(
+      (n) => n.record.objectType === "file" && n.record.modifiedAt === null,
+    ).length;
+    expect(nullCount).toBeGreaterThan(0);
+    const head = q.searchNodes(completed.scanId, {
+      filter: { objectTypes: ["file"] },
+      sort: { key: "modifiedAt", direction: "asc" },
+      page: { offset: 0, limit: 10 },
+      includeTotals: true,
+    });
+    expect(head.page.items.every((e) => e.node.modifiedAt !== null)).toBe(true);
+    const total = head.totals!.matched;
+    const tail = q
+      .searchNodes(completed.scanId, {
+        filter: { objectTypes: ["file"] },
+        sort: { key: "modifiedAt", direction: "asc" },
+        page: { offset: Math.max(0, total - MAX_PAGE_SIZE), limit: MAX_PAGE_SIZE },
+      })
+      .page.items.map((e) => e.node.modifiedAt);
+    const firstNull = tail.indexOf(null);
+    expect(firstNull).toBe(tail.length - nullCount);
+    expect(tail.slice(firstNull).every((t) => t === null)).toBe(true);
+    for (let i = 1; i < firstNull; i++) expect(tail[i - 1]!).toBeLessThanOrEqual(tail[i]!);
+  });
+
   it("scopes searches to descendants and applies every filter field", () => {
     const q = engine();
     const rootChildren = q.listChildren(

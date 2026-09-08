@@ -546,7 +546,7 @@ function compareNodes(tree: MockTree, sort: SortSpec) {
     const sb = b.record.objectType === "directory" ? tree.stats.get(b.record.nodeId) : undefined;
     const va = sortValue(a, sa, sort.key);
     const vb = sortValue(b, sb, sort.key);
-    // Nulls sort last regardless of direction (allocated/extension semantics).
+    // Nulls sort last regardless of direction (allocated/extension/timestamp semantics).
     if (va === null && vb !== null) return 1;
     if (vb === null && va !== null) return -1;
     let cmp = 0;

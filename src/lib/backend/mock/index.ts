@@ -9,6 +9,7 @@ import type {
   ExportDiagnosticsRequest,
   ExportReportRequest,
   ExportScanRequest,
+  FileDropEvent,
   LocationAccess,
   LocationValidation,
   OperationItemRef,
@@ -29,8 +30,10 @@ import {
   AppErrorException,
   DEFAULT_APP_SETTINGS,
   MAX_DENIED_PATHS,
+  MAX_DUPLICATE_SCOPES,
   PERFORMANCE_LIMITS,
 } from "@/lib/tauri";
+import type { ParsedPath } from "@/lib/validation/paths";
 import { parseWindowsPath, shareOf, validateExclusion } from "@/lib/validation/paths";
 
 import type { OmniSpaceBackend } from "../types";
@@ -79,6 +82,8 @@ export interface MockBackend extends OmniSpaceBackend {
   tick(steps?: number): void;
   /** Pretend the target of `scanId` went offline mid-scan (tests/dev tooling). */
   simulateDisconnect(scanId: string): void;
+  /** Pretend the user dropped these paths on the window (tests/dev tooling). */
+  simulateFileDrop(paths: string[]): void;
   /** Stop timers; safe to call repeatedly. */
   dispose(): void;
 }
@@ -90,8 +95,45 @@ function validationError(code: string, message: string, path?: string): AppError
   return { code, category: "validation", message, retryable: false, path };
 }
 
+/** Rust renders the kind with `{:?}` in LOCATION_KIND_MISMATCH; mirror the Debug names. */
+const RUST_KIND_NAMES: Record<TargetKind, string> = {
+  localVolume: "LocalVolume",
+  localFolder: "LocalFolder",
+  uncPath: "UncPath",
+  mappedDrive: "MappedDrive",
+};
+
+/** `check_target_kind` in saved.rs: kind must match the parsed shape, except `mappedDrive` for any drive path. */
+function checkTargetKind(parsed: ParsedPath, requested: TargetKind): void {
+  const consistent =
+    requested === parsed.targetKind ||
+    (requested === "mappedDrive" && parsed.driveLetter !== undefined);
+  if (consistent) return;
+  throw new AppErrorException(
+    validationError(
+      "LOCATION_KIND_MISMATCH",
+      `'${parsed.displayPath}' does not match the requested location kind (${RUST_KIND_NAMES[requested]}); it looks like ${RUST_KIND_NAMES[parsed.targetKind]}.`,
+      parsed.displayPath,
+    ),
+  );
+}
+
+/** `validate_exclusions` in saved.rs: reject the whole call on the first bad pattern, store trimmed. */
+function validateExclusions(patterns: string[]): string[] {
+  return patterns.map((pattern) => {
+    const message = validateExclusion(pattern);
+    if (message !== null)
+      throw new AppErrorException(validationError("INVALID_EXCLUSION", message));
+    return pattern.trim();
+  });
+}
+
 /** Duplicate-run refusals carry the same codes as the Rust engine. */
 function duplicateError(error: unknown): AppError {
+  // An error surfaced from the query engine (unknown scan/node) already
+  // carries its own code and message; pass it through unchanged rather than
+  // reporting it under the generic fallback below.
+  if (error instanceof AppErrorException) return error.error;
   const code = error instanceof Error ? error.message : "DUPLICATE_RUN_NOT_FOUND";
   const messages: Record<string, string> = {
     DUPLICATE_RUN_NOT_FOUND: "That duplicate analysis does not exist.",
@@ -100,6 +142,11 @@ function duplicateError(error: unknown): AppError {
     DUPLICATE_RUN_ACTIVE: "Cancel the analysis before deleting it.",
     DUPLICATE_GROUP_NOT_FOUND: "No such duplicate group in this run.",
     NO_DUPLICATE_SCOPES: "Select at least one scan or folder to analyse.",
+    OVERLAPPING_DUPLICATE_SCOPES:
+      "Two selected scopes overlap; a folder cannot be analysed together with the scan or folder that contains it",
+    TOO_MANY_DUPLICATE_SCOPES: `At most ${MAX_DUPLICATE_SCOPES} scopes per run`,
+    DUPLICATE_SCOPE_REPEATED: "The same scope was selected twice",
+    INVALID_SCAN_ID: "Scan id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
   };
   return {
     code,
@@ -109,8 +156,12 @@ function duplicateError(error: unknown): AppError {
   };
 }
 
-/** Operation refusals carry the same codes as the Rust service. */
+/**
+ * Operation refusals carry the same codes as the Rust service; a plan
+ * refusal arrives with its Rust wording already attached.
+ */
 function operationError(error: unknown): AppError {
+  if (error instanceof AppErrorException) return error.error;
   const code = error instanceof Error ? error.message : "OPERATION_NOT_FOUND";
   const messages: Record<string, string> = {
     OPERATION_NOT_FOUND: "That operation is not in the journal.",
@@ -118,10 +169,14 @@ function operationError(error: unknown): AppError {
     OPERATION_ALREADY_RUNNING: "Wait for the running file operation to finish.",
     OPERATION_NOT_RUNNING: "That operation is not running.",
     OPERATION_RUNNING: "Cancel the operation before removing its journal entry.",
-    NO_OPERATION_ITEMS: "Select at least one item.",
+    NO_OPERATION_ITEMS: "Select at least one item",
+    TOO_MANY_OPERATION_ITEMS: "At most 10000 items in one operation",
     TOO_MANY_OPERATION_GROUPS: "At most 10000 duplicate group members in one operation",
-    RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item.",
-    NO_DESTINATION: "Choose a destination.",
+    OPERATION_ITEM_REPEATED: "The same item appears twice in one operation",
+    RENAME_NEEDS_ONE_ITEM: "Rename applies to a single item",
+    INVALID_NAME: "Enter a name",
+    NO_DESTINATION: "Choose a destination",
+    INVALID_DESTINATION: "The destination must be a full path",
     NODE_NOT_FOUND: "Those items are not in this scan any more.",
   };
   return {
@@ -132,35 +187,46 @@ function operationError(error: unknown): AppError {
   };
 }
 
-/** Elevation refusals carry the same codes as the Rust elevation service. */
+/** Elevation refusals carry the same codes, categories and messages as the Rust elevation service. */
 function elevationError(error: unknown): AppError {
-  const code = error instanceof Error ? error.message : "ELEVATION_NOT_SUPPORTED";
-  const messages: Record<string, string> = {
-    ELEVATION_NOT_SUPPORTED: "This build cannot request administrator rights.",
-    ELEVATION_SCAN_NOT_FOUND: "That scan does not exist.",
-    ELEVATION_ROOT_REQUIRED: "Choose the folder the elevated scan may read.",
-    ELEVATION_ALREADY_ACTIVE:
-      "One elevated task at a time; wait for it to finish or cancel it first.",
-    ELEVATION_TASK_NOT_FOUND: "That elevated task is not in the list.",
-    ELEVATION_TASK_NOT_ACTIVE: "That elevated task has already finished.",
+  const code = error instanceof Error ? error.message : "ELEVATION_UNAVAILABLE";
+  const refusals: Record<string, Pick<AppError, "category" | "message">> = {
+    ELEVATION_UNAVAILABLE: {
+      category: "internal",
+      message: "Elevated tasks are not available in this build.",
+    },
+    ELEVATION_SCAN_NOT_FOUND: { category: "validation", message: "That scan does not exist." },
+    ELEVATION_ROOT_REQUIRED: {
+      category: "validation",
+      message: "An elevated task needs the folder it is for.",
+    },
+    ELEVATION_TASK_ACTIVE: {
+      category: "validation",
+      message: "Another elevated task is already waiting for consent.",
+    },
+    ELEVATION_TASK_NOT_FOUND: { category: "validation", message: "No such elevated task." },
+    ELEVATION_PROMPT_NOT_CANCELLABLE: {
+      category: "validation",
+      message: "The Windows consent prompt can only be answered by the user.",
+    },
+    SCAN_DB_NOT_FOUND: { category: "database", message: "The scan database does not exist" },
   };
-  return {
-    code,
-    // Refusing to elevate is a permission answer, not a validation failure.
-    category: code === "ELEVATION_SCAN_NOT_FOUND" ? "validation" : "permission",
-    message: messages[code] ?? "The elevated scan could not be started.",
-    retryable: false,
+  const refusal = refusals[code] ?? {
+    category: "internal" as const,
+    message: "The elevated scan could not be started.",
   };
+  return { code, ...refusal, retryable: false };
 }
 
 /** Import/export refusals carry the same codes as the Rust service. */
 function importExportError(error: unknown): AppError {
-  const code = error instanceof Error ? error.message : "EXPORT_SCAN_NOT_FOUND";
+  const code = error instanceof Error ? error.message : "SCAN_NOT_FOUND";
   const messages: Record<string, string> = {
-    EXPORT_SCAN_NOT_FOUND: "That scan does not exist.",
-    IMPORT_INVALID_EXTENSION: "OmniSpace can only import a .omniscan file.",
-    IMPORT_VALIDATION_FAILED:
-      "This package failed validation and was rejected. It may be corrupted or was not produced by OmniSpace.",
+    SCAN_NOT_FOUND: "No scan with this id is catalogued",
+    IMPORT_SOURCE_NOT_FOUND: "That file could not be found",
+    IMPORT_SOURCE_WRONG_EXTENSION: "OmniSpace only imports .omniscan files",
+    IMPORT_CHECKSUM_MISMATCH:
+      "This package failed checksum verification and may be corrupt or tampered with",
   };
   const category = code.startsWith("IMPORT_") ? ("import" as const) : ("validation" as const);
   return {
@@ -323,6 +389,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     {
       candidates: (scanId, nodeId, minSizeBytes) =>
         query.duplicateCandidates(scanId, nodeId, minSizeBytes).map((c) => ({ ...c, scanId })),
+      ancestorIds: (scanId, nodeId) => query.nodeAncestry(scanId, nodeId).map((e) => e.node.nodeId),
     },
     now,
   );
@@ -334,6 +401,19 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
         engine.markStale(scanIds, at);
         for (const scanId of scanIds) query.invalidate(scanId);
       },
+      // Mirrors `recycle::platform_drive_kind` via a mapped drive's scan, the
+      // only drive kind this mock's seed data distinguishes; everything else
+      // reads as fixed (issue #86).
+      driveKind: (letter) =>
+        engine
+          .list()
+          .some(
+            (s) =>
+              s.targetKind === "mappedDrive" &&
+              s.displayPath.toUpperCase().startsWith(`${letter}:`),
+          )
+          ? "mapped"
+          : "fixed",
     },
     now,
   );
@@ -490,6 +570,9 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
     now,
   );
+
+  /** Stands in for the native `tauri://drag-*` channel (tests/dev tooling). */
+  const dropListeners = new Set<(event: FileDropEvent) => void>();
 
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
@@ -666,18 +749,30 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
   }
 
   function upsertLocation(request: SaveLocationRequest): SavedLocation {
-    const key = request.displayPath.toLowerCase();
+    const parsed = parseWindowsPath(request.displayPath);
+    if (!parsed.ok) {
+      throw new AppErrorException(
+        validationError(`PATH_${parsed.code}`, parsed.message, request.displayPath),
+      );
+    }
+    checkTargetKind(parsed.value, request.targetKind);
+    const requestedExclusions =
+      request.defaultExclusions === undefined
+        ? undefined
+        : validateExclusions(request.defaultExclusions);
+    const displayPath = parsed.value.displayPath;
+    const key = displayPath.toLowerCase();
     const idx = locations.findIndex((l) => l.displayPath.toLowerCase() === key);
     const existing = locations[idx];
     const next: SavedLocation = {
-      locationId: existing?.locationId ?? `loc-${hash(request.displayPath)}`,
-      displayName: request.displayName.trim() || request.displayPath,
-      displayPath: request.displayPath,
+      locationId: existing?.locationId ?? `loc-${hash(displayPath)}`,
+      displayName: request.displayName.trim() || displayPath,
+      displayPath,
       targetKind: request.targetKind,
       pinned: request.pinned ?? existing?.pinned ?? false,
       defaultProfile:
         request.defaultProfile ?? existing?.defaultProfile ?? settings.scanDefaults.profile,
-      defaultExclusions: request.defaultExclusions ?? existing?.defaultExclusions ?? [],
+      defaultExclusions: requestedExclusions ?? existing?.defaultExclusions ?? [],
       lastScannedAt: existing?.lastScannedAt,
       access: existing?.access ?? "unknown",
     };
@@ -708,17 +803,23 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
 
     saveLocation: async (request) => delay(upsertLocation(request)),
 
-    updateSavedLocation: (locationId, patch: SavedLocationPatch) => {
+    updateSavedLocation: async (locationId, patch: SavedLocationPatch) => {
       const idx = locations.findIndex((l) => l.locationId === locationId);
       const existing = locations[idx];
       if (!existing) {
-        return Promise.reject(
-          new AppErrorException(
-            validationError("LOCATION_NOT_FOUND", "That saved location no longer exists."),
-          ),
+        throw new AppErrorException(
+          validationError("LOCATION_NOT_FOUND", "That saved location no longer exists."),
         );
       }
-      const next = { ...existing, ...patch };
+      const next: SavedLocation = { ...existing };
+      if (patch.displayName !== undefined) {
+        next.displayName = patch.displayName.trim() || existing.displayPath;
+      }
+      if (patch.pinned !== undefined) next.pinned = patch.pinned;
+      if (patch.defaultProfile !== undefined) next.defaultProfile = patch.defaultProfile;
+      if (patch.defaultExclusions !== undefined) {
+        next.defaultExclusions = validateExclusions(patch.defaultExclusions);
+      }
       locations[idx] = next;
       persistLocations();
       return delay({ ...next });
@@ -964,6 +1065,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       runImportExport(() => importExport.exportXlsx(request)),
     cancelImportExport: (jobId: string) =>
       runImportExport(() => importExport.cancelImportExport(jobId)),
+    onFileDrop: (listener) => {
+      dropListeners.add(listener);
+      return () => dropListeners.delete(listener);
+    },
 
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
     listChildren: ({ scanId, parentId, sort, page }) =>
@@ -1012,6 +1117,11 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       engine.simulateDisconnect(scanId);
     },
 
+    simulateFileDrop(paths) {
+      const event: FileDropEvent = { type: "drop", paths };
+      dropListeners.forEach((listener) => listener(event));
+    },
+
     dispose() {
       if (timer !== undefined) clearInterval(timer);
       timer = undefined;
@@ -1019,6 +1129,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       operations.dispose();
       elevation.dispose();
       importExport.dispose();
+      dropListeners.clear();
     },
   };
   return backend;

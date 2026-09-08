@@ -1,5 +1,5 @@
 import { Download, FileArchive, Loader2 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -14,50 +14,81 @@ import { formatBytes } from "@/lib/formatting/bytes";
 import { formatDateTime } from "@/lib/formatting/date";
 import { formatCount } from "@/lib/formatting/number";
 import { AppErrorException, type ImportOutcome } from "@/lib/tauri";
+import { cn } from "@/lib/utils";
 
-import { useImportScan } from "../hooks";
+import { useFileDrop, useImportScan } from "../hooks";
 
 interface ImportScanDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
 
+// Same string as Rust's `resolve_import_source` (IMPORT_SOURCE_WRONG_EXTENSION).
+const WRONG_EXTENSION_MESSAGE = "OmniSpace only imports .omniscan files";
+
+function firstPackagePath(paths: string[]): string | null {
+  return paths.find((p) => /\.omniscan$/i.test(p)) ?? null;
+}
+
 /**
- * Import a `.omniscan` package (UX_SPEC §13). The only frontend-initiated
- * path is "browse", which opens the native picker on the Rust side
- * (`import_scan(null)`); there is no drag-and-drop event plumbing anywhere
- * else in this codebase, and enabling native OS drag-and-drop needs a
- * Rust-side webview builder change owned by the Rust phase, so the drop zone
- * below is a clearly-labelled affordance that works by click rather than a
- * silently-broken drag target (see ADR-012 decision 7).
+ * Import a `.omniscan` package (UX_SPEC §13). Two frontend-initiated paths
+ * both end up calling `importScan`, which the Rust side re-validates hard
+ * either way (`resolve_import_source`) — dropped paths are untrusted
+ * (CLAUDE.md invariant 10) and the client-side `.omniscan` filter below is a
+ * UX convenience, not the security boundary:
+ *  - "browse" opens the native picker (`importScan(null)`).
+ *  - a native OS drag/drop over the window (`useFileDrop`, backed by
+ *    Tauri's `tauri://drag-*` channel — `dragDropEnabled` defaults to true,
+ *    so HTML5 drop events never reach the DOM on Windows and this channel is
+ *    the only path) picks the first `.omniscan` path out of the dropped list
+ *    and calls `importScan(path)`.
  *
  * A `null` result (dialog dismissed) is a no-op, not an error: the dialog
  * simply stays on the picker step. A rejection (hostile/corrupt/stale
- * package) surfaces the backend's typed `category: "import"` message plainly.
+ * package, or a drop with no `.omniscan` file) surfaces a typed message
+ * plainly.
  */
 export function ImportScanDialog({ open, onOpenChange }: ImportScanDialogProps) {
   const importScan = useImportScan();
   const [result, setResult] = useState<ImportOutcome | null>(null);
+  const [dropError, setDropError] = useState<string | null>(null);
 
   const close = (next: boolean) => {
     if (!next) {
       importScan.reset();
       setResult(null);
+      setDropError(null);
     }
     onOpenChange(next);
   };
 
-  const browse = () => {
-    importScan.mutate(null, {
-      onSuccess: (outcome) => {
-        // outcome === null means the native dialog was dismissed: deliberate no-op.
-        if (outcome) setResult(outcome);
-      },
-    });
+  const onImported = (outcome: ImportOutcome | null) => {
+    // outcome === null means the native dialog was dismissed: deliberate no-op.
+    if (outcome) setResult(outcome);
   };
 
+  const browse = () => {
+    importScan.mutate(null, { onSuccess: onImported });
+  };
+
+  const onDrop = useCallback(
+    (paths: string[]) => {
+      const path = firstPackagePath(paths);
+      if (!path) {
+        setDropError(WRONG_EXTENSION_MESSAGE);
+        return;
+      }
+      setDropError(null);
+      importScan.mutate(path, { onSuccess: onImported });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mutate is stable; importScan itself is not.
+    [importScan.mutate],
+  );
+
+  const dragActive = useFileDrop(open && result === null && !importScan.isPending, onDrop);
+
   const errorMessage =
-    importScan.error instanceof AppErrorException ? importScan.error.error.message : null;
+    importScan.error instanceof AppErrorException ? importScan.error.error.message : dropError;
 
   return (
     <Dialog open={open} onOpenChange={close}>
@@ -102,9 +133,10 @@ export function ImportScanDialog({ open, onOpenChange }: ImportScanDialogProps) 
             onClick={browse}
             disabled={importScan.isPending}
             aria-label="Choose a .omniscan file to import"
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => e.preventDefault()}
-            className="border-input hover:bg-accent flex flex-col items-center gap-2 rounded-lg border-2 border-dashed px-6 py-8 text-center text-sm transition-colors disabled:pointer-events-none disabled:opacity-50"
+            className={cn(
+              "border-input hover:bg-accent flex flex-col items-center gap-2 rounded-lg border-2 border-dashed px-6 py-8 text-center text-sm transition-colors disabled:pointer-events-none disabled:opacity-50",
+              dragActive && "border-primary bg-accent",
+            )}
           >
             {importScan.isPending ? (
               <Loader2 aria-hidden="true" className="text-muted-foreground size-6 animate-spin" />
@@ -112,10 +144,12 @@ export function ImportScanDialog({ open, onOpenChange }: ImportScanDialogProps) 
               <Download aria-hidden="true" className="text-muted-foreground size-6" />
             )}
             <span className="font-medium">
-              {importScan.isPending ? "Validating package…" : "Click to choose a .omniscan file"}
+              {importScan.isPending
+                ? "Validating package…"
+                : "Drop a .omniscan file here, or click to choose one"}
             </span>
             <span className="text-muted-foreground text-xs">
-              Drag-and-drop support isn't wired up in this build yet — use the picker.
+              Dropped files are validated before anything is imported.
             </span>
           </button>
         )}

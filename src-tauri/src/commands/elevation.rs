@@ -73,6 +73,23 @@ pub fn denied(
 }
 
 pub fn start(state: &AppState, scan_id: ScanId, root: String) -> AppResult<ElevationTask> {
+    // An unknown scan is refused before any task exists and before the UAC
+    // prompt is raised. The lookup lives here, not in `ElevationService`,
+    // which holds no catalog by design (see its struct docs). The catalog
+    // lock is released before the service takes its own `tasks` lock.
+    {
+        let catalog = state
+            .catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if catalog.get_scan(&scan_id)?.is_none() {
+            return Err(AppError::validation(
+                "ELEVATION_SCAN_NOT_FOUND",
+                "That scan does not exist.",
+            )
+            .with_details(scan_id.to_string()));
+        }
+    }
     state
         .elevation
         .start(scan_id, root, crate::scan::time::now_ms())
@@ -141,12 +158,56 @@ pub async fn cancel_elevated_task(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    use crate::db::CatalogScan;
+    #[cfg(not(windows))]
+    use crate::domain::{ScanPhase, ScanProfile, ScanSource, ScanState, TargetKind};
     use crate::elevation::ElevationTaskState;
 
     fn state() -> (tempfile::TempDir, AppState) {
         let tmp = tempfile::tempdir().unwrap();
         let state = AppState::new(tmp.path().join("OmniSpace")).unwrap();
         (tmp, state)
+    }
+
+    /// Mirrors the fixture in `db::catalog::tests::scan` — a minimal, fully
+    /// populated catalogued scan row. Only the off-Windows refusal test seeds
+    /// a scan, so the fixture is gated with it to keep the Windows test build
+    /// free of dead code.
+    #[cfg(not(windows))]
+    fn catalogued_scan(id: &str) -> CatalogScan {
+        CatalogScan {
+            scan_id: ScanId::new(id),
+            display_name: format!("Scan {id}"),
+            display_path: "D:\\Data".into(),
+            target_kind: TargetKind::LocalFolder,
+            profile: ScanProfile::Admin,
+            source: ScanSource::Local,
+            state: ScanState::Running,
+            started_at: 1_000,
+            completed_at: None,
+            file_count: 0,
+            folder_count: 0,
+            logical_bytes: 0,
+            allocated_bytes: None,
+            error_count: 0,
+            db_file: format!("scans/{id}.db"),
+            phase: Some(ScanPhase::Enumerating),
+            heartbeat_at: Some(1_000),
+            paused_ms: 0,
+            failure: None,
+            stale_at: None,
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn seed_scan(state: &AppState, id: &str) {
+        state
+            .catalog
+            .lock()
+            .unwrap()
+            .upsert_scan(&catalogued_scan(id))
+            .unwrap();
     }
 
     /// On the development platform the capability probe must say "no" and say
@@ -163,10 +224,26 @@ mod tests {
         assert_eq!(caps.helper_path, None);
     }
 
+    /// The scan lookup happens before the capability guard, so it runs (and
+    /// is tested) on every platform, not only Windows.
+    #[test]
+    fn starting_an_elevated_scan_for_an_unknown_scan_is_a_validation_error() {
+        let (_tmp, state) = state();
+        let err = start(&state, ScanId::new("no-such-scan"), "C:\\Windows".into()).unwrap_err();
+        assert_eq!(err.code, "ELEVATION_SCAN_NOT_FOUND");
+        assert_eq!(err.category, ErrorCategory::Validation);
+        assert_eq!(err.message, "That scan does not exist.");
+        assert_eq!(err.details.as_deref(), Some("no-such-scan"));
+    }
+
+    // Refusal order is: scan lookup -> capability -> root -> active-task
+    // ceiling. The mock backend (src/lib/backend/mock/elevation.ts) mirrors
+    // the same order.
     #[cfg(not(windows))]
     #[test]
     fn starting_an_elevated_scan_off_windows_is_a_stated_refusal() {
         let (_tmp, state) = state();
+        seed_scan(&state, "scan-1");
         let err = start(&state, ScanId::new("scan-1"), "C:\\Windows".into()).unwrap_err();
         assert_eq!(err.code, "ELEVATION_UNAVAILABLE");
     }

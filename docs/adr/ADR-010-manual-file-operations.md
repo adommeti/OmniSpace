@@ -119,6 +119,18 @@ item that cannot be acted on.
   corrupt data.
 - A cancelled or failed archive removes its partial file, including from
   `Drop`, so a truncated ZIP never survives to look like an archive.
+- A cancelled copy or cross-volume move of a directory removes the
+  destination tree it created (`copy_tree` creates the root itself with
+  `create_dir`, so it knows it owns it), and a cross-volume move cancelled
+  after the copy landed but before the original was removed removes that
+  copy; together with the single-file case this keeps decision 4 literal: a
+  `Cancelled` item left nothing at the destination.
+- A member whose source fails to open or read after its header was written is
+  aborted, so a Failed journal row never has a member in the ZIP. A folder
+  item that fails partway keeps the children that were already complete and
+  its journal message says how many; the bytes of the aborted member remain
+  as dead space inside a valid archive because the zip crate does not expose
+  its writer for truncation.
 - Destinations are typed as text. There is no native folder picker because the
   Tauri dialog plugin is not part of this build; adding it is a small, separate
   change and is noted as deferred rather than faked.

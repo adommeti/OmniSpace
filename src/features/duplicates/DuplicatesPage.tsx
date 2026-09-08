@@ -142,6 +142,13 @@ export function DuplicatesPage() {
             busy={cancel.isPending || remove.isPending}
             onCancel={() => cancel.mutate(current.runId)}
             onDelete={() => remove.mutate(current.runId)}
+            actionError={
+              cancel.isError && cancel.variables === current.runId
+                ? toAppError(cancel.error)
+                : remove.isError && remove.variables === current.runId
+                  ? toAppError(remove.error)
+                  : null
+            }
           />
           <GroupsView
             runId={current.runId}

@@ -1,6 +1,6 @@
 export * from "./errors";
 export { isBackendAvailable, COMMANDS, type CommandName } from "./invoke";
-export { subscribe, type EventName } from "./events";
+export { subscribe, subscribeFileDrop, type EventName, type FileDropEvent } from "./events";
 export type { AppInfo } from "./dto/app";
 export type {
   PerformancePreset,
@@ -94,6 +94,7 @@ export {
   ACTIVE_DUPLICATE_STATES,
   DEFAULT_DUPLICATE_CONFIG,
   isActiveDuplicateRun,
+  MAX_DUPLICATE_SCOPES,
 } from "./dto/duplicates";
 export type {
   CollisionPolicy,
@@ -172,6 +173,8 @@ export {
   isChipView,
   MASKED_API_KEY,
   MAX_API_KEY_LENGTH,
+  MAX_HISTORY_TURN_LENGTH,
+  MAX_HISTORY_TURNS,
   MAX_QUESTION_LENGTH,
   secretStorageLabel,
 } from "./dto/ai";

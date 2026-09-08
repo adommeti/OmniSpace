@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::db::{AppDirs, CatalogDb, CatalogDuplicateRun};
 use crate::domain::{
     CancellationToken, DuplicateFailureKind, DuplicatePhase, DuplicateProgress, DuplicateRunId,
-    DuplicateRunState, NodeId,
+    DuplicateRunState, NodeId, ScanId,
 };
 use crate::error::{AppError, AppResult};
 use crate::scan::config::is_network_target;
@@ -37,7 +37,7 @@ use super::api::{
 };
 use super::candidates::{self, ScopeInput};
 use super::config::{DuplicateResourceConfig, DuplicateRunConfig, HASH_ALGORITHM};
-use super::hash::{self, Expected};
+use super::hash::{self, Expected, Side};
 use super::store::{DuplicateRunDb, FailureRow, HashTask, ScopeRow};
 
 /// Content hashing saturates a disk long before it saturates a CPU, and two
@@ -60,6 +60,17 @@ struct Session {
     phase: Mutex<DuplicatePhase>,
     progress: Mutex<DuplicateProgress>,
     workers: usize,
+}
+
+/// How one pass of `verify_class_once` over a confirmed class ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassOutcome {
+    /// Every member was compared against a healthy reference.
+    Done,
+    Cancelled,
+    /// The reference itself failed; the class must be retried against the
+    /// next surviving member.
+    ReferenceFailed,
 }
 
 impl Session {
@@ -367,6 +378,10 @@ impl DuplicateManager {
     /// that cannot be analysed before a run is registered.
     fn resolve_scopes(&self, config: &DuplicateRunConfig) -> AppResult<Vec<ScopeInput>> {
         let mut out = Vec::with_capacity(config.scopes.len());
+        // Folder scopes already accepted on this scan, with their ancestor
+        // chain, so a later folder can be checked against every earlier one
+        // without re-reading the scan database.
+        let mut subtrees: Vec<(ScanId, NodeId, Vec<NodeId>)> = Vec::new();
         for scope in &config.scopes {
             let row = {
                 let catalog = self.catalog();
@@ -388,6 +403,16 @@ impl DuplicateManager {
                 Some(node_id) => node_display_path(&db, node_id)?,
                 None => meta.root_display_path.clone(),
             };
+            if let Some(node_id) = scope.node_id {
+                let ancestors = ancestor_ids(&db, node_id)?;
+                if subtrees.iter().any(|(scan, other, other_ancestors)| {
+                    *scan == scope.scan_id
+                        && (ancestors.contains(other) || other_ancestors.contains(&node_id))
+                }) {
+                    return Err(super::config::overlapping_scopes());
+                }
+                subtrees.push((scope.scan_id.clone(), node_id, ancestors));
+            }
             out.push(ScopeInput {
                 scan_id: scope.scan_id.clone(),
                 node_id: scope.node_id,
@@ -512,15 +537,16 @@ impl DuplicateManager {
         }
 
         // ---- stage D ------------------------------------------------------
+        let mut verified = false;
         if config.verify_bytes && !cancel.is_cancelled() {
             self.set_phase(session, DuplicatePhase::Verifying);
-            self.verify_stage(run_id, session, &mut run, &mut tracker)?;
+            verified = self.verify_stage(run_id, session, &mut run, &mut tracker)?;
             run.exclude_unique_hashes()?;
         }
 
         // ---- results ------------------------------------------------------
         self.set_phase(session, DuplicatePhase::Grouping);
-        run.build_groups(config.verify_bytes)?;
+        run.build_groups(verified)?;
         run.refresh_result_counters()?;
         let stored = run.counters()?;
         self.bump(session, |p| {
@@ -596,31 +622,37 @@ impl DuplicateManager {
 
     /// Stage D. Every member is compared against the first member of its class;
     /// a mismatch drops that member rather than the group.
+    ///
+    /// Returns whether every confirmed class was drained. `execute` uses this
+    /// (rather than assuming completion) to decide whether `build_groups` may
+    /// stamp its groups verified -- a cancel partway through must not.
     fn verify_stage(
         &self,
         run_id: &DuplicateRunId,
         session: &Arc<Session>,
         run: &mut DuplicateRunDb,
         tracker: &mut ProgressTracker,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let mut after: Option<(u64, String)> = None;
         loop {
             if session.cancel.is_cancelled() {
-                return Ok(());
+                return Ok(false);
             }
             let keys = run.confirmed_keys(
                 after.as_ref().map(|(size, hash)| (*size, hash.as_str())),
                 CONFIRMED_PAGE,
             )?;
             let Some(last) = keys.last().cloned() else {
-                return Ok(());
+                return Ok(true);
             };
             after = Some(last);
             for (size, hash) in keys {
                 if session.cancel.is_cancelled() {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.verify_class(run_id, session, run, tracker, size, &hash)?;
+                if !self.verify_class(run_id, session, run, tracker, size, &hash)? {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -630,8 +662,14 @@ impl DuplicateManager {
     /// A hash class is as crowded as the filesystem makes it, so neither the
     /// member list nor the failure list may be held whole: both are capped at
     /// `batch_size` rows, the same bound the hashing stages already page by.
-    /// The reference is the first member of the first page and is re-read for
-    /// every comparison, exactly as before.
+    /// The reference is the first member of the first page. When the
+    /// reference itself turns out to be the broken file, `verify_class`
+    /// restarts against the next survivor rather than blaming every member
+    /// compared against it.
+    ///
+    /// Returns whether this class was fully compared -- `false` on a cancel.
+    /// `verify_stage` uses this to decide whether stage D as a whole finished,
+    /// which is what `build_groups` is allowed to stamp verified.
     fn verify_class(
         &self,
         run_id: &DuplicateRunId,
@@ -640,11 +678,34 @@ impl DuplicateManager {
         tracker: &mut ProgressTracker,
         size: u64,
         hash: &str,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
+        loop {
+            match self.verify_class_once(run_id, session, run, tracker, size, hash)? {
+                ClassOutcome::Done => return Ok(true),
+                ClassOutcome::Cancelled => return Ok(false),
+                ClassOutcome::ReferenceFailed => continue,
+            }
+        }
+    }
+
+    /// One pass over a confirmed class against a single reference (the first
+    /// surviving member). Stops early -- without touching any member's
+    /// status -- when the reference itself fails, so `verify_class` can
+    /// restart against the next survivor instead of wrongly blaming members
+    /// that never actually differed from a healthy reference.
+    fn verify_class_once(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+        size: u64,
+        hash: &str,
+    ) -> AppResult<ClassOutcome> {
         let page = self.config.batch_size.max(1);
         let mut members = run.confirmed_members(size, hash, None, page)?;
         let Some(reference) = members.first().cloned() else {
-            return Ok(());
+            return Ok(ClassOutcome::Done);
         };
         let reference_expected = Expected {
             size: reference.size,
@@ -655,7 +716,7 @@ impl DuplicateManager {
         let mut skip_reference = true;
         loop {
             let Some(last_id) = members.last().map(|m| m.candidate_id) else {
-                return Ok(());
+                return Ok(ClassOutcome::Done);
             };
             let exhausted = members.len() < page;
             let compared = if skip_reference {
@@ -668,6 +729,7 @@ impl DuplicateManager {
             let mut failures = Vec::new();
             let mut bytes = 0u64;
             let mut cancelled = false;
+            let mut reference_failed = false;
             for member in compared {
                 if session.cancel.is_cancelled() {
                     cancelled = true;
@@ -703,12 +765,28 @@ impl DuplicateManager {
                             ),
                         ));
                     }
-                    Ok(Err(failure)) => {
+                    Ok(Err((Side::Right, failure))) => {
                         bytes += failure.bytes_read;
                         failures.push((
                             member.candidate_id,
                             failure_row(member, failure.kind, failure.os_code, &failure.message),
                         ));
+                    }
+                    Ok(Err((Side::Left, failure))) => {
+                        // The reference broke, not this member: blame the
+                        // reference once and stop comparing against it.
+                        bytes += failure.bytes_read;
+                        failures.push((
+                            reference.candidate_id,
+                            failure_row(
+                                &reference,
+                                failure.kind,
+                                failure.os_code,
+                                &failure.message,
+                            ),
+                        ));
+                        reference_failed = true;
+                        break;
                     }
                 }
             }
@@ -721,8 +799,14 @@ impl DuplicateManager {
                 p.failure_count += failed;
             });
             self.publish(run_id, session, run, tracker, false);
-            if cancelled || exhausted {
-                return Ok(());
+            if cancelled {
+                return Ok(ClassOutcome::Cancelled);
+            }
+            if reference_failed {
+                return Ok(ClassOutcome::ReferenceFailed);
+            }
+            if exhausted {
+                return Ok(ClassOutcome::Done);
             }
             members = run.confirmed_members(size, hash, Some(last_id), page)?;
         }
@@ -957,6 +1041,32 @@ fn run_not_found() -> AppError {
     AppError::validation("DUPLICATE_RUN_NOT_FOUND", "No such duplicate run")
 }
 
+/// Ids of every ancestor directory of `node_id`, nearest first, excluding
+/// `node_id` itself. Bounded by `MAX_ANCESTRY_DEPTH` so a hostile scan
+/// database with a parent cycle cannot spin.
+fn ancestor_ids(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Vec<NodeId>> {
+    let sql = format!(
+        "WITH RECURSIVE up(id, hop) AS (
+            SELECT parent_id, 0 FROM nodes WHERE id = ?1
+            UNION ALL
+            SELECT n.parent_id, up.hop + 1 FROM nodes n
+            JOIN up ON n.id = up.id
+            WHERE up.hop < {}
+         )
+         SELECT id FROM up WHERE id IS NOT NULL",
+        crate::query::MAX_ANCESTRY_DEPTH
+    );
+    let mut stmt = db.connection().prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params![node_id.0], |r| {
+        r.get::<_, i64>(0).map(NodeId)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<String> {
     let path: Option<String> = db
         .connection()
@@ -978,7 +1088,8 @@ fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Strin
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::domain::ScanId;
+    use crate::duplicates::store::CandidateRow;
+    use crate::query::PageRequest;
 
     #[test]
     fn progress_is_throttled_to_the_configured_interval() {
@@ -1063,6 +1174,42 @@ mod tests {
             progress: Mutex::new(DuplicateProgress::default()),
             workers: 1,
         })
+    }
+
+    /// A run database holding `paths` as one hashed class (same size, same
+    /// hash), as if stages A-C already finished.
+    fn hashed_class_db(
+        manager: &DuplicateManager,
+        run_id: &DuplicateRunId,
+        config: &DuplicateRunConfig,
+        paths: &[std::path::PathBuf],
+    ) -> std::path::PathBuf {
+        let db_path = manager.dirs.duplicate_run_db(run_id).unwrap();
+        let mut run = DuplicateRunDb::create(&db_path, run_id, config, &[], 0).unwrap();
+        let rows: Vec<CandidateRow> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| CandidateRow {
+                scan_id: ScanId::new("s1"),
+                node_id: NodeId(i as i64 + 1),
+                size: std::fs::metadata(p).unwrap().len(),
+                display_path: p.to_string_lossy().into_owned(),
+                internal_path: p.to_string_lossy().into_owned(),
+                modified_at: None,
+                owner_sid: None,
+                identity_key: None,
+                network: false,
+            })
+            .collect();
+        run.insert_candidates(&rows).unwrap();
+        let ids: Vec<(i64, String)> = run
+            .pending_tasks(0, rows.len())
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.candidate_id, "cafe".repeat(16)))
+            .collect();
+        run.set_content_hashes(&ids).unwrap();
+        db_path // `run` drops here so execute() can reopen the file
     }
 
     /// Issue #65: `run_to_completion` upserts the terminal catalog row before
@@ -1243,5 +1390,166 @@ mod tests {
         assert_eq!(summary.run.state, DuplicateRunState::Failed);
         assert_eq!(summary.run.completed_at, Some(2));
         assert!(summary.run.failure.is_some());
+    }
+
+    /// Issue #88: a cancel landing during stage B, C, or partway through D
+    /// must not fall through to `build_groups(true)` -- only a run that
+    /// actually finished stage D may stamp its groups verified.
+    #[test]
+    fn a_cancelled_run_never_stamps_groups_verified_when_stage_d_did_not_run() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let path_a = tmp.path().join("a.bin");
+        let path_b = tmp.path().join("b.bin");
+        std::fs::write(&path_a, &content).unwrap();
+        std::fs::write(&path_b, &content).unwrap();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-88");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &[path_a, path_b]);
+
+        let session = live_session();
+        session.cancel.cancel();
+        manager
+            .execute(&run_id, &config, &[], &session, &db_path)
+            .unwrap();
+
+        let run = DuplicateRunDb::open_read_only(&db_path).unwrap();
+        let page = run
+            .list_groups(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            page.items.len(),
+            1,
+            "hash evidence collected before the cancel must be kept"
+        );
+        assert!(
+            !page.items[0].verified,
+            "a cancelled run must never stamp a group verified when stage D did not run"
+        );
+    }
+
+    /// Issue #88: `verify_stage` must report whether it actually drained
+    /// every confirmed class, so `execute` knows whether stage D finished.
+    #[test]
+    fn verify_stage_reports_whether_it_drained_the_confirmed_classes() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let path_a = tmp.path().join("a.bin");
+        let path_b = tmp.path().join("b.bin");
+        std::fs::write(&path_a, &content).unwrap();
+        std::fs::write(&path_b, &content).unwrap();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-88b");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &[path_a, path_b]);
+
+        let cancelled_session = live_session();
+        cancelled_session.cancel.cancel();
+        {
+            let mut run = DuplicateRunDb::open(&db_path).unwrap();
+            let mut tracker = ProgressTracker::new(250);
+            let drained = manager
+                .verify_stage(&run_id, &cancelled_session, &mut run, &mut tracker)
+                .unwrap();
+            assert!(!drained, "a pre-cancelled session must not report draining");
+        }
+
+        let session = live_session();
+        let mut run = DuplicateRunDb::open(&db_path).unwrap();
+        let mut tracker = ProgressTracker::new(250);
+        let drained = manager
+            .verify_stage(&run_id, &session, &mut run, &mut tracker)
+            .unwrap();
+        assert!(
+            drained,
+            "an uninterrupted stage D over identical files must report draining"
+        );
+    }
+
+    /// Issue #89: when the reference file itself is the one that changed, the
+    /// rest of the class must still be grouped and verified -- the failure
+    /// belongs to the reference, not to every healthy member compared
+    /// against it.
+    #[test]
+    fn a_changed_reference_is_blamed_itself_and_the_rest_of_the_class_still_groups() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let paths: Vec<_> = ["f0.bin", "f1.bin", "f2.bin"]
+            .iter()
+            .map(|name| {
+                let path = tmp.path().join(name);
+                std::fs::write(&path, &content).unwrap();
+                path
+            })
+            .collect();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-89");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &paths);
+
+        // Truncate the reference (candidate id 1, ordered first) after
+        // stages A-C ran -- as if it changed between hashing and verifying.
+        std::fs::write(&paths[0], b"short").unwrap();
+
+        let session = live_session();
+        manager
+            .execute(&run_id, &config, &[], &session, &db_path)
+            .unwrap();
+
+        let run = DuplicateRunDb::open_read_only(&db_path).unwrap();
+        let failures = run
+            .list_failures(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            failures.items.len(),
+            1,
+            "only the reference itself is blamed, not the healthy members"
+        );
+        assert_eq!(failures.items[0].display_path, paths[0].to_string_lossy());
+        assert_eq!(failures.items[0].kind, DuplicateFailureKind::Changed);
+        assert!(failures.items[0].message.contains("Size changed"));
+
+        let groups = run
+            .list_groups(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(groups.items.len(), 1);
+        assert_eq!(groups.items[0].member_count, 2);
+        assert!(groups.items[0].verified);
+
+        let files = run
+            .list_group_files(
+                groups.items[0].group_id,
+                PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert!(
+            !files
+                .items
+                .iter()
+                .any(|f| f.display_path == paths[0].to_string_lossy()),
+            "the changed reference must not appear in the surviving group"
+        );
     }
 }

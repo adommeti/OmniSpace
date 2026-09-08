@@ -10,9 +10,11 @@ import {
   scanCommands,
   settingsCommands,
   subscribe,
+  subscribeFileDrop,
   type AiEvent,
   type DuplicateEvent,
   type ElevationTask,
+  type FileDropEvent,
   type ImportExportProgress,
   type OperationEvent,
   type ScanEvent,
@@ -186,6 +188,19 @@ export function createTauriBackend(): OmniSpaceBackend {
       ]);
       void pending.then((fns) => {
         unlisten = () => fns.forEach((fn) => fn());
+        if (disposed) unlisten();
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
+    onFileDrop(listener: (event: FileDropEvent) => void) {
+      let disposed = false;
+      let unlisten: (() => void) | undefined;
+      const pending = subscribeFileDrop(listener);
+      void pending.then((fn) => {
+        unlisten = fn;
         if (disposed) unlisten();
       });
       return () => {
