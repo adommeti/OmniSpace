@@ -9,6 +9,33 @@
 
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
+/// What revalidation can actually prove on this build's platform, so the
+/// confirmation can say which check applies instead of implying the strong
+/// one everywhere (issue #10, ADR-010 decision 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Revalidation {
+    /// Existence, object type, size, modification time and the stable 24-byte
+    /// file identity: a byte-identical replacement is detected.
+    FileIdentity,
+    /// Existence, object type, size and modification time only.
+    SizeAndTime,
+}
+
+/// Which of the two [`Revalidation`] answers this platform can give.
+///
+/// One body compiled everywhere -- `cfg!` rather than `#[cfg]` -- so the test
+/// below sees both arms on every platform and the two builds cannot drift.
+pub fn revalidation_strength() -> Revalidation {
+    if cfg!(windows) {
+        Revalidation::FileIdentity
+    } else {
+        Revalidation::SizeAndTime
+    }
+}
+
 #[cfg(windows)]
 pub fn live_identity(path: &Path) -> Option<Vec<u8>> {
     use crate::scan::windows::path::WinPath;
@@ -65,5 +92,34 @@ mod tests {
     fn a_missing_path_has_no_identity() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(live_identity(&tmp.path().join("nope")).is_none());
+    }
+
+    /// The claim and the fact, in one assertion: the preview may only say
+    /// "file identity" on a platform that actually produces one.
+    #[test]
+    fn the_reported_strength_matches_what_the_platform_can_produce() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a.bin");
+        std::fs::write(&path, b"x").unwrap();
+        let expected = if live_identity(&path).is_some() {
+            Revalidation::FileIdentity
+        } else {
+            Revalidation::SizeAndTime
+        };
+        assert_eq!(revalidation_strength(), expected);
+    }
+
+    /// Wire name the TypeScript DTO reads. Twin: `Revalidation` in
+    /// src/lib/tauri/dto/operations.ts.
+    #[test]
+    fn strengths_serialize_camel_case() {
+        assert_eq!(
+            serde_json::to_string(&Revalidation::FileIdentity).expect("serialises"),
+            "\"fileIdentity\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Revalidation::SizeAndTime).expect("serialises"),
+            "\"sizeAndTime\""
+        );
     }
 }

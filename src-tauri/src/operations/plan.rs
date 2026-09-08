@@ -17,6 +17,8 @@ use crate::domain::{
 };
 use crate::error::{AppError, AppResult};
 
+use super::identity::Revalidation;
+
 /// Upper bound on one batch. Large enough for any realistic manual selection,
 /// small enough that the journal rows and the preview stay bounded.
 pub const MAX_ITEMS_PER_OPERATION: usize = 10_000;
@@ -297,6 +299,10 @@ pub struct OperationPreview {
     pub missing: u64,
     pub unsupported: u64,
     pub recoverability: Recoverability,
+    /// Which comparison runs immediately before each item is touched. Weaker
+    /// off Windows, and the confirmation says so rather than implying the
+    /// strong one (issue #10).
+    pub revalidation: Revalidation,
     /// Destination or sources live on a network target.
     pub network: bool,
     /// Safe, displayable notes. Never a reason to skip confirmation.

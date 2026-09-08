@@ -11,7 +11,8 @@
 //!
 //! * `plan`       — typed plans, item resolution, preview (all platforms);
 //! * `validate`   — revalidation immediately before mutation (all platforms);
-//! * `identity`   — stable file identity where the platform has one;
+//! * `identity`   — stable file identity where the platform has one, and the
+//!   revalidation strength report for the preview;
 //! * `fsops`      — the `FileMutator` seam and the `std::fs` backend;
 //! * `archive`    — ZIP creation;
 //! * `quarantine` — the SMB quarantine layout;
@@ -41,6 +42,7 @@ pub use api::{
     PreviewOperationRequest,
 };
 pub use fsops::{FileMutator, StdMutator};
+pub use identity::{revalidation_strength, Revalidation};
 pub use plan::{
     GroupKey, OperationItemRef, OperationPlan, OperationPreview, PlanGroup, PreviewItem,
     Recoverability, MAX_GROUP_REFS_PER_OPERATION, MAX_ITEMS_PER_OPERATION,

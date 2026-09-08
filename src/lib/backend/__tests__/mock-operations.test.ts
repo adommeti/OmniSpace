@@ -60,6 +60,9 @@ describe("mock operations engine", () => {
     expect(preview.itemCount).toBe(items.length);
     expect(preview.destination).toBe("D:\\out");
     expect(preview.recoverability).toBe("nothingRemoved");
+    // The mock impersonates the Windows product, so it reports the Windows
+    // revalidation strength (issue #10) rather than the dev machine's.
+    expect(preview.revalidation).toBe("fileIdentity");
     // A preview is a question: no journal entry exists yet.
     expect(await backend.listOperations()).toEqual([]);
     backend.dispose();

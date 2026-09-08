@@ -15,6 +15,7 @@ import type {
   PageRequest,
   PreviewItem,
   Recoverability,
+  Revalidation,
   VolumeKind,
 } from "@/lib/tauri";
 import {
@@ -80,6 +81,16 @@ const MAX_PREPARED = 8;
 const MAX_GROUP_REFS = 10_000;
 /** Rust twin: MAX_ITEMS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
 const MAX_ITEMS = 10_000;
+
+/**
+ * The mock impersonates the shipping Windows product -- drive letters,
+ * `C:\\`/UNC paths, a Recycle Bin, `platform: "windows"` in diagnostics -- so
+ * it reports the Windows answer, not the answer for the Mac or Linux box the
+ * dev build is running on. Rust twin: `revalidation_strength()` in
+ * src-tauri/src/operations/identity.rs, which yields `sizeAndTime` off
+ * Windows (issue #10).
+ */
+const MOCK_REVALIDATION: Revalidation = "fileIdentity";
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -584,6 +595,7 @@ export class MockOperationEngine {
       missing: 0,
       unsupported,
       recoverability: recoverabilityOf(plan.kind.kind),
+      revalidation: MOCK_REVALIDATION,
       network,
       warnings,
       items: items.slice(0, 200).map((i): PreviewItem => ({
