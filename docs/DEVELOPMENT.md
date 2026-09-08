@@ -123,7 +123,9 @@ Measured results, the machine they came from, and what they do **not** cover
 are in [`BENCHMARKS.md`](BENCHMARKS.md). Read that before quoting a number: the
 benchmarks run on macOS against an in-process synthetic generator, so no figure
 describes NTFS, Win32 enumeration or SMB. **Windows performance is
-unmeasured.**
+unmeasured.** `.github/workflows/windows-bench.yml` (manual dispatch or
+weekly) and the `bench_compare` example exist to produce and diff a Windows
+number once a run has been recorded — see BENCHMARKS.md "Regression tracking".
 
 All three benchmarks share one fixture definition — seed, batch size and cache
 path live in `src-tauri/src/fixtures/bench.rs`, so they describe the _same_

@@ -137,6 +137,14 @@ pull request, so a syntax error in it fails the PR rather than a tagged
 release. `docs/windows-release.md` covers what the release workflow produces
 and how to build the same thing by hand.
 
+A sixth workflow, `.github/workflows/windows-bench.yml`, never runs on pull
+requests either — it is manual dispatch or a weekly cron. It runs
+`query_bench` on `ghwindows01`, uploads the JSON report as a build artifact,
+and compares it against `docs/bench-baselines/windows-x64.json` when that
+file is committed. See `docs/BENCHMARKS.md` "Regression tracking" for what it
+does and does not measure, and how to promote a run's artifact into that
+baseline.
+
 ## Windows-specific code
 
 The Windows-only surface is roughly 1,099 lines, concentrated in:

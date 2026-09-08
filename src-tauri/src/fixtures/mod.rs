@@ -8,9 +8,11 @@
 //!
 //! [`bench`] holds the shared benchmark harness — the single seed, batch size
 //! and cache location that all three 2M-row benchmarks agree on, plus the
-//! sampling/percentile and reporting plumbing they share.
+//! sampling/percentile and reporting plumbing they share. [`bench_compare`]
+//! compares two of its reports and flags p50 regressions.
 
 pub mod bench;
+pub mod bench_compare;
 
 use crate::domain::{
     FileRecord, NodeId, ObjectType, ScanControl, ScanErrorRecord, ScanOptions, ScanPhase,
