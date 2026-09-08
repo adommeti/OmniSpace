@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::db::{AppDirs, CatalogDb};
@@ -103,10 +103,6 @@ impl ImportExportManager {
             sessions: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
         }
-    }
-
-    fn catalog(&self) -> MutexGuard<'_, CatalogDb> {
-        self.catalog.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn mint_job_id(&self) -> String {
@@ -207,7 +203,6 @@ impl ImportExportManager {
     ) -> AppResult<ExportOutcome> {
         let dest_display = destination.to_string_lossy().into_owned();
         self.run_job(JobKind::ExportPackage, move |manager, job_id, session| {
-            let catalog = manager.catalog();
             let mut on_progress = byte_progress_fn(
                 manager,
                 job_id,
@@ -217,7 +212,7 @@ impl ImportExportManager {
             );
             let bytes = super::export_scan(
                 &manager.dirs,
-                &catalog,
+                &manager.catalog,
                 &request.scan_id,
                 request.include_summary,
                 &destination,
@@ -235,7 +230,6 @@ impl ImportExportManager {
     /// freshly minted local scan id.
     pub fn import_package(self: &Arc<Self>, source: PathBuf) -> AppResult<ImportOutcome> {
         self.run_job(JobKind::ImportPackage, move |manager, job_id, session| {
-            let catalog = manager.catalog();
             let mut on_progress = byte_progress_fn(
                 manager,
                 job_id,
@@ -245,7 +239,7 @@ impl ImportExportManager {
             );
             let imported = super::import_package(
                 &manager.dirs,
-                &catalog,
+                &manager.catalog,
                 &source,
                 &session.cancel,
                 &mut on_progress,
@@ -401,6 +395,10 @@ fn row_progress_fn<'a>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::db::{CatalogScan, NewScan, ScanDb, ScanWriter};
+    use crate::domain::{
+        FileRecord, NodeId, ObjectType, ScanId, ScanProfile, ScanSource, ScanState, TargetKind,
+    };
     use crate::error::ErrorCategory;
     use crate::import_export::api::CollectingImportExportEvents;
     use crate::query::SqliteQueryService;
@@ -418,6 +416,221 @@ mod tests {
             Arc::clone(&events) as Arc<dyn ImportExportEventSink>;
         let mgr = Arc::new(ImportExportManager::new(dirs, catalog, query, sink));
         (mgr, events)
+    }
+
+    /// Same shape as [`manager`], but with an injectable sink so a test can
+    /// gate the job thread on a specific progress event.
+    fn manager_with_sink(
+        root: &std::path::Path,
+        sink: Arc<dyn ImportExportEventSink>,
+    ) -> Arc<ImportExportManager> {
+        let dirs = AppDirs::new(root);
+        dirs.ensure().unwrap();
+        let catalog = CatalogDb::open(dirs.catalog_db()).unwrap();
+        let catalog = Arc::new(Mutex::new(catalog));
+        let query: Arc<dyn QueryService> = Arc::new(SqliteQueryService::new(dirs.clone()));
+        Arc::new(ImportExportManager::new(dirs, catalog, query, sink))
+    }
+
+    /// Blocks the job thread on the first `Progress` event of `kind` until
+    /// the test releases it, so the manager can be inspected mid-job. State
+    /// events are emitted on the caller's thread (inside `run_job`) and are
+    /// never gated -- blocking there would deadlock the test.
+    struct GateOnFirstProgress {
+        kind: JobKind,
+        reached: std::sync::mpsc::Sender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl ImportExportEventSink for GateOnFirstProgress {
+        fn emit(&self, event: ImportExportEvent) {
+            if let ImportExportEvent::Progress(p) = &event {
+                if p.kind == self.kind {
+                    if let Some(rx) = self
+                        .release
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                    {
+                        let _ = self.reached.send(());
+                        let _ = rx.recv();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Builds and catalogues a one-file completed scan under `id`, mirroring
+    /// `package::tests::build_scan`.
+    fn seed_completed_scan(dirs: &AppDirs, catalog: &Mutex<CatalogDb>, id: &str) -> ScanId {
+        let scan_id = ScanId::new(id);
+        let db = ScanDb::create(
+            dirs.scan_db(&scan_id).unwrap(),
+            &NewScan {
+                scan_id: scan_id.clone(),
+                root_display_path: "D:\\Data".into(),
+                root_internal_path: "\\\\?\\D:\\Data".into(),
+                target_kind: TargetKind::LocalFolder,
+                profile: ScanProfile::Standard,
+                started_at: 1,
+                filesystem_type: None,
+                volume_identity: None,
+            },
+        )
+        .unwrap();
+        let mut writer = ScanWriter::new(db).unwrap();
+        writer
+            .write_records(&[FileRecord {
+                node_id: NodeId(1),
+                parent_id: None,
+                depth: 0,
+                name: "Data".into(),
+                display_path: "D:\\Data".into(),
+                object_type: ObjectType::Directory,
+                logical_size: 0,
+                allocated_size: None,
+                created_at: None,
+                modified_at: None,
+                attributes: None,
+                reparse_tag: None,
+                owner_sid: None,
+                file_identity: None,
+                hard_link_count: None,
+            }])
+            .unwrap();
+        writer.finalize(ScanState::Completed, 2).unwrap();
+
+        catalog
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upsert_scan(&CatalogScan {
+                scan_id: scan_id.clone(),
+                display_name: "Data".into(),
+                display_path: "D:\\Data".into(),
+                target_kind: TargetKind::LocalFolder,
+                profile: ScanProfile::Standard,
+                source: ScanSource::Local,
+                state: ScanState::Completed,
+                started_at: 1,
+                completed_at: Some(2),
+                file_count: 1,
+                folder_count: 1,
+                logical_bytes: 0,
+                allocated_bytes: None,
+                error_count: 0,
+                db_file: format!("scans/{id}.db"),
+                phase: None,
+                heartbeat_at: None,
+                paused_ms: 0,
+                failure: None,
+                stale_at: None,
+            })
+            .unwrap();
+        scan_id
+    }
+
+    #[test]
+    fn an_in_flight_package_export_does_not_hold_the_catalog_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink: Arc<dyn ImportExportEventSink> = Arc::new(GateOnFirstProgress {
+            kind: JobKind::ExportPackage,
+            reached: reached_tx,
+            release: Mutex::new(Some(release_rx)),
+        });
+        let mgr = manager_with_sink(tmp.path(), sink);
+        let scan_id = seed_completed_scan(&mgr.dirs, &mgr.catalog, "scan-1");
+
+        let dest = tmp.path().join("out.omniscan");
+        let mgr_bg = Arc::clone(&mgr);
+        let dest_bg = dest.clone();
+        let bg = std::thread::spawn(move || {
+            mgr_bg.export_package(
+                ExportScanRequest {
+                    scan_id,
+                    include_summary: true,
+                },
+                dest_bg,
+            )
+        });
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("export must reach its writing phase");
+
+        let guard = mgr.catalog.try_lock();
+        assert!(
+            guard.is_ok(),
+            "an export in its streaming phase must not hold the catalog: a scan \
+             heartbeat or scan list would block"
+        );
+        assert_eq!(guard.unwrap().list_scans().unwrap().len(), 1);
+
+        release_tx.send(()).unwrap();
+        bg.join().unwrap().unwrap();
+        assert!(mgr.sessions.lock().unwrap().is_empty());
+        assert!(dest.exists());
+    }
+
+    #[test]
+    fn an_in_flight_package_import_does_not_hold_the_catalog_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let sink: Arc<dyn ImportExportEventSink> = Arc::new(GateOnFirstProgress {
+            kind: JobKind::ImportPackage,
+            reached: reached_tx,
+            release: Mutex::new(Some(release_rx)),
+        });
+        let mgr = manager_with_sink(tmp.path(), sink);
+        let scan_id = seed_completed_scan(&mgr.dirs, &mgr.catalog, "scan-1");
+
+        let pkg = tmp.path().join("out.omniscan");
+        mgr.export_package(
+            ExportScanRequest {
+                scan_id,
+                include_summary: true,
+            },
+            pkg.clone(),
+        )
+        .unwrap();
+
+        let mgr_bg = Arc::clone(&mgr);
+        let pkg_bg = pkg.clone();
+        let bg = std::thread::spawn(move || mgr_bg.import_package(pkg_bg));
+
+        reached_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("import must reach its validating phase");
+
+        let guard = mgr.catalog.try_lock();
+        assert!(
+            guard.is_ok(),
+            "an import in its validating phase must not hold the catalog: a scan \
+             heartbeat or scan list would block"
+        );
+        drop(guard);
+
+        release_tx.send(()).unwrap();
+        let outcome = bg.join().unwrap().unwrap();
+
+        assert!(mgr
+            .catalog
+            .lock()
+            .unwrap()
+            .get_scan(&outcome.scan_id)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            mgr.catalog
+                .lock()
+                .unwrap()
+                .list_recent_imports(10)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -70,13 +70,13 @@ describe("ImportScanDialog", () => {
     backend.dispose();
   });
 
-  it("renders the backend's typed rejection message for a hostile or corrupt package", async () => {
+  it("renders the backend's typed rejection message for a corrupt or tampered package", async () => {
     const backend = mock();
     backend.importScan = vi.fn().mockRejectedValue(
       new AppErrorException({
-        code: "IMPORT_VALIDATION_FAILED",
+        code: "IMPORT_CHECKSUM_MISMATCH",
         category: "import",
-        message: "This package failed validation and was rejected.",
+        message: "This package failed checksum verification and may be corrupt or tampered with",
         retryable: false,
       }),
     );
@@ -84,7 +84,7 @@ describe("ImportScanDialog", () => {
     renderWithProviders(<ImportScanDialog open onOpenChange={() => undefined} />, backend);
 
     await user.click(screen.getByRole("button", { name: /choose a \.omniscan file/i }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/failed validation/i);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/checksum verification/i);
     backend.dispose();
   });
 });

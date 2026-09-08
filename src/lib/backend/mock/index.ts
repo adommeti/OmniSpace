@@ -173,12 +173,13 @@ function elevationError(error: unknown): AppError {
 
 /** Import/export refusals carry the same codes as the Rust service. */
 function importExportError(error: unknown): AppError {
-  const code = error instanceof Error ? error.message : "EXPORT_SCAN_NOT_FOUND";
+  const code = error instanceof Error ? error.message : "SCAN_NOT_FOUND";
   const messages: Record<string, string> = {
-    EXPORT_SCAN_NOT_FOUND: "That scan does not exist.",
-    IMPORT_INVALID_EXTENSION: "OmniSpace can only import a .omniscan file.",
-    IMPORT_VALIDATION_FAILED:
-      "This package failed validation and was rejected. It may be corrupted or was not produced by OmniSpace.",
+    SCAN_NOT_FOUND: "No scan with this id is catalogued",
+    IMPORT_SOURCE_NOT_FOUND: "That file could not be found",
+    IMPORT_SOURCE_WRONG_EXTENSION: "OmniSpace only imports .omniscan files",
+    IMPORT_CHECKSUM_MISMATCH:
+      "This package failed checksum verification and may be corrupt or tampered with",
   };
   const category = code.startsWith("IMPORT_") ? ("import" as const) : ("validation" as const);
   return {
