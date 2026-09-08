@@ -197,6 +197,83 @@ describe("mock duplicate engine", () => {
     expect(["completed", "completedWithErrors"]).toContain(seen.at(-1)?.state);
   });
 
+  it("refuses a folder together with the whole scan, like the Rust engine", async () => {
+    const b = backend();
+    const scanId = await finishedScanId(b);
+    await expect(
+      b.startDuplicateRun({
+        config: config(scanId, {
+          scopes: [
+            { scanId, nodeId: null },
+            { scanId, nodeId: 1 },
+          ],
+        }),
+      }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "OVERLAPPING_DUPLICATE_SCOPES",
+        message:
+          "Two selected scopes overlap; a folder cannot be analysed together with the scan or folder that contains it",
+      },
+    });
+    expect(await b.listDuplicateRuns()).toEqual([]);
+  });
+
+  it("refuses a folder together with an ancestor folder and accepts siblings", async () => {
+    const b = backend();
+    const scanId = await finishedScanId(b);
+    const root = await b.listChildren({
+      scanId,
+      parentId: 1,
+      sort: { key: "name", direction: "asc" },
+      page: { offset: 0, limit: MAX_PAGE_SIZE },
+    });
+    const dirs = root.items.filter((e) => e.node.objectType === "directory");
+    expect(dirs.length).toBeGreaterThanOrEqual(2);
+    const d1 = dirs[0]!;
+    const d3 = dirs[1]!;
+    const d1Children = await b.listChildren({
+      scanId,
+      parentId: d1.node.nodeId,
+      sort: { key: "name", direction: "asc" },
+      page: { offset: 0, limit: MAX_PAGE_SIZE },
+    });
+    const d2 = d1Children.items.find((e) => e.node.objectType === "directory");
+    expect(d2, "seed trees go deep enough to have a nested directory").toBeDefined();
+
+    await expect(
+      b.startDuplicateRun({
+        config: config(scanId, {
+          scopes: [
+            { scanId, nodeId: d1.node.nodeId },
+            { scanId, nodeId: d2!.node.nodeId },
+          ],
+        }),
+      }),
+    ).rejects.toMatchObject({ error: { code: "OVERLAPPING_DUPLICATE_SCOPES" } });
+
+    await expect(
+      b.startDuplicateRun({
+        config: config(scanId, {
+          scopes: [
+            { scanId, nodeId: d2!.node.nodeId },
+            { scanId, nodeId: d1.node.nodeId },
+          ],
+        }),
+      }),
+    ).rejects.toMatchObject({ error: { code: "OVERLAPPING_DUPLICATE_SCOPES" } });
+
+    const siblings = await b.startDuplicateRun({
+      config: config(scanId, {
+        scopes: [
+          { scanId, nodeId: d1.node.nodeId },
+          { scanId, nodeId: d3.node.nodeId },
+        ],
+      }),
+    });
+    expect(siblings.state).toBe("running");
+  });
+
   it("respects the minimum size before anything is read", async () => {
     const b = backend();
     const scanId = await finishedScanId(b);

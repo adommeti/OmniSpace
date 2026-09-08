@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::db::{AppDirs, CatalogDb, CatalogDuplicateRun};
 use crate::domain::{
     CancellationToken, DuplicateFailureKind, DuplicatePhase, DuplicateProgress, DuplicateRunId,
-    DuplicateRunState, NodeId,
+    DuplicateRunState, NodeId, ScanId,
 };
 use crate::error::{AppError, AppResult};
 use crate::scan::config::is_network_target;
@@ -378,6 +378,10 @@ impl DuplicateManager {
     /// that cannot be analysed before a run is registered.
     fn resolve_scopes(&self, config: &DuplicateRunConfig) -> AppResult<Vec<ScopeInput>> {
         let mut out = Vec::with_capacity(config.scopes.len());
+        // Folder scopes already accepted on this scan, with their ancestor
+        // chain, so a later folder can be checked against every earlier one
+        // without re-reading the scan database.
+        let mut subtrees: Vec<(ScanId, NodeId, Vec<NodeId>)> = Vec::new();
         for scope in &config.scopes {
             let row = {
                 let catalog = self.catalog();
@@ -399,6 +403,16 @@ impl DuplicateManager {
                 Some(node_id) => node_display_path(&db, node_id)?,
                 None => meta.root_display_path.clone(),
             };
+            if let Some(node_id) = scope.node_id {
+                let ancestors = ancestor_ids(&db, node_id)?;
+                if subtrees.iter().any(|(scan, other, other_ancestors)| {
+                    *scan == scope.scan_id
+                        && (ancestors.contains(other) || other_ancestors.contains(&node_id))
+                }) {
+                    return Err(super::config::overlapping_scopes());
+                }
+                subtrees.push((scope.scan_id.clone(), node_id, ancestors));
+            }
             out.push(ScopeInput {
                 scan_id: scope.scan_id.clone(),
                 node_id: scope.node_id,
@@ -1027,6 +1041,32 @@ fn run_not_found() -> AppError {
     AppError::validation("DUPLICATE_RUN_NOT_FOUND", "No such duplicate run")
 }
 
+/// Ids of every ancestor directory of `node_id`, nearest first, excluding
+/// `node_id` itself. Bounded by `MAX_ANCESTRY_DEPTH` so a hostile scan
+/// database with a parent cycle cannot spin.
+fn ancestor_ids(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Vec<NodeId>> {
+    let sql = format!(
+        "WITH RECURSIVE up(id, hop) AS (
+            SELECT parent_id, 0 FROM nodes WHERE id = ?1
+            UNION ALL
+            SELECT n.parent_id, up.hop + 1 FROM nodes n
+            JOIN up ON n.id = up.id
+            WHERE up.hop < {}
+         )
+         SELECT id FROM up WHERE id IS NOT NULL",
+        crate::query::MAX_ANCESTRY_DEPTH
+    );
+    let mut stmt = db.connection().prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params![node_id.0], |r| {
+        r.get::<_, i64>(0).map(NodeId)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<String> {
     let path: Option<String> = db
         .connection()
@@ -1048,7 +1088,6 @@ fn node_display_path(db: &crate::db::ScanDb, node_id: NodeId) -> AppResult<Strin
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::domain::ScanId;
     use crate::duplicates::store::CandidateRow;
     use crate::query::PageRequest;
 

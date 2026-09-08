@@ -29,6 +29,9 @@ export interface MockDuplicateCandidate {
 
 export interface MockDuplicateSource {
   candidates(scanId: string, nodeId: number | null, minSizeBytes: number): MockDuplicateCandidate[];
+  /** Ids of every ancestor directory of `nodeId`, root-first, including the
+   * node itself. Mirrors Rust `resolve_scopes`'s ancestor walk. */
+  ancestorIds(scanId: string, nodeId: number): number[];
 }
 
 /** Files per simulated tick, so a run takes a few frames like the real one. */
@@ -100,6 +103,34 @@ export class MockDuplicateEngine {
 
   start(config: DuplicateRunConfig): DuplicateRun {
     if (config.scopes.length === 0) throw new Error("NO_DUPLICATE_SCOPES");
+
+    // A folder cannot be analysed together with the whole scan or an
+    // ancestor folder that already contains it (issue #90; mirrors Rust
+    // `DuplicateRunConfig::validated` and `DuplicateManager::resolve_scopes`).
+    const seen: { scanId: string; nodeId: number | null }[] = [];
+    for (const scope of config.scopes) {
+      const nodeId = scope.nodeId ?? null;
+      if (seen.some((s) => s.scanId === scope.scanId && (s.nodeId === null || nodeId === null))) {
+        throw new Error("OVERLAPPING_DUPLICATE_SCOPES");
+      }
+      seen.push({ scanId: scope.scanId, nodeId });
+    }
+    const subtrees: { scanId: string; nodeId: number; chain: number[] }[] = [];
+    for (const scope of config.scopes) {
+      if (scope.nodeId === null || scope.nodeId === undefined) continue;
+      const nodeId = scope.nodeId;
+      const chain = this.source.ancestorIds(scope.scanId, nodeId);
+      if (
+        subtrees.some(
+          (s) =>
+            s.scanId === scope.scanId && (chain.includes(s.nodeId) || s.chain.includes(nodeId)),
+        )
+      ) {
+        throw new Error("OVERLAPPING_DUPLICATE_SCOPES");
+      }
+      subtrees.push({ scanId: scope.scanId, nodeId, chain });
+    }
+
     if (this.hasActiveRuns()) throw new Error("DUPLICATE_RUN_IN_PROGRESS");
 
     this.counter += 1;

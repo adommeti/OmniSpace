@@ -100,6 +100,8 @@ function duplicateError(error: unknown): AppError {
     DUPLICATE_RUN_ACTIVE: "Cancel the analysis before deleting it.",
     DUPLICATE_GROUP_NOT_FOUND: "No such duplicate group in this run.",
     NO_DUPLICATE_SCOPES: "Select at least one scan or folder to analyse.",
+    OVERLAPPING_DUPLICATE_SCOPES:
+      "Two selected scopes overlap; a folder cannot be analysed together with the scan or folder that contains it",
   };
   return {
     code,
@@ -323,6 +325,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     {
       candidates: (scanId, nodeId, minSizeBytes) =>
         query.duplicateCandidates(scanId, nodeId, minSizeBytes).map((c) => ({ ...c, scanId })),
+      ancestorIds: (scanId, nodeId) => query.nodeAncestry(scanId, nodeId).map((e) => e.node.nodeId),
     },
     now,
   );
