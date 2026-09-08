@@ -54,7 +54,16 @@ pub fn revalidation_strength() -> Revalidation {
 /// size or modification time (they carry none of the above), so a
 /// directory-only batch is judged on platform capability alone.
 pub fn preview_revalidation(items: &[ResolvedItem]) -> Revalidation {
-    let capability = revalidation_strength();
+    preview_revalidation_with(revalidation_strength(), items)
+}
+
+/// [`preview_revalidation`] with the platform capability taken as a
+/// parameter instead of read from `revalidation_strength()`, so the downgrade
+/// rule is provable on every platform rather than only on Windows: without
+/// this seam, `capability` is fixed to [`Revalidation::SizeAndTime`] on
+/// every non-Windows build and no test run there can ever observe the
+/// `FileIdentity` branch.
+fn preview_revalidation_with(capability: Revalidation, items: &[ResolvedItem]) -> Revalidation {
     let every_file_has_identity = items
         .iter()
         .filter(|item| item.object_type == ObjectType::File)
@@ -174,27 +183,47 @@ mod tests {
     }
 
     /// Every file item carries an identity: the preview can promise whatever
-    /// the platform is capable of.
+    /// the platform is capable of, and only that -- a weak capability still
+    /// downgrades even though every item is fine. Driving `capability`
+    /// explicitly (rather than through `revalidation_strength()`) means this
+    /// holds on every platform the tests run on, not only Windows.
     #[test]
-    fn preview_matches_platform_capability_when_every_file_has_identity() {
+    fn preview_matches_capability_when_every_file_has_identity() {
         let items = [
             item(ObjectType::File, Some(vec![1; 24])),
             item(ObjectType::File, Some(vec![2; 24])),
         ];
-        assert_eq!(preview_revalidation(&items), revalidation_strength());
+        assert_eq!(
+            preview_revalidation_with(Revalidation::FileIdentity, &items),
+            Revalidation::FileIdentity
+        );
+        assert_eq!(
+            preview_revalidation_with(Revalidation::SizeAndTime, &items),
+            Revalidation::SizeAndTime
+        );
     }
 
     /// A Quick-profile scan (or Custom with the identity toggle off) leaves
     /// `identity` empty on a file item even on a platform that can produce
     /// one: `revalidate` falls back to size and time for that item, so the
-    /// preview must say so rather than claim the platform's best case.
+    /// preview must say so rather than claim the platform's best case --
+    /// the downgrade must fire even when `capability` is the strong
+    /// `FileIdentity`, which is the one case a Windows-only test cannot
+    /// prove from a non-Windows run.
     #[test]
     fn preview_downgrades_when_a_file_item_has_no_identity() {
         let items = [
             item(ObjectType::File, Some(vec![1; 24])),
             item(ObjectType::File, None),
         ];
-        assert_eq!(preview_revalidation(&items), Revalidation::SizeAndTime);
+        assert_eq!(
+            preview_revalidation_with(Revalidation::FileIdentity, &items),
+            Revalidation::SizeAndTime
+        );
+        assert_eq!(
+            preview_revalidation_with(Revalidation::SizeAndTime, &items),
+            Revalidation::SizeAndTime
+        );
     }
 
     /// Directories never carry an identity -- `revalidate` never compares
@@ -205,6 +234,24 @@ mod tests {
         let items = [
             item(ObjectType::Directory, None),
             item(ObjectType::Directory, None),
+        ];
+        assert_eq!(
+            preview_revalidation_with(Revalidation::FileIdentity, &items),
+            Revalidation::FileIdentity
+        );
+        assert_eq!(
+            preview_revalidation_with(Revalidation::SizeAndTime, &items),
+            Revalidation::SizeAndTime
+        );
+    }
+
+    /// The public function delegates to the real platform capability -- the
+    /// one thing `preview_revalidation_with` cannot itself prove.
+    #[test]
+    fn preview_revalidation_delegates_to_platform_capability() {
+        let items = [
+            item(ObjectType::File, Some(vec![1; 24])),
+            item(ObjectType::File, Some(vec![2; 24])),
         ];
         assert_eq!(preview_revalidation(&items), revalidation_strength());
     }
