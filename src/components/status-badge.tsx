@@ -63,15 +63,17 @@ export function ScanStateBadge({ state, className }: { state: ScanState; classNa
   );
 }
 
+const IMPORTED_SNAPSHOT_EXPLANATION =
+  "A snapshot of another machine's filesystem. Every item is re-checked against this machine immediately before an operation touches it; anything not found there is reported and skipped.";
+
 export function ScanSourceBadge({ source }: { source: ScanSource }) {
   if (source !== "imported") return null;
   return (
-    <StatusBadge
-      tone="neutral"
-      icon={Download}
-      title="A snapshot of another machine's filesystem. Every item is re-checked against this machine immediately before an operation touches it; anything not found there is reported and skipped."
-    >
+    <StatusBadge tone="neutral" icon={Download} title={IMPORTED_SNAPSHOT_EXPLANATION}>
       Imported snapshot
+      {/* `title` only reaches mouse users -- this mirrors it for keyboard and
+          screen-reader users, who can't trigger a hover tooltip. */}
+      <span className="sr-only">: {IMPORTED_SNAPSHOT_EXPLANATION}</span>
     </StatusBadge>
   );
 }
