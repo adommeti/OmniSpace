@@ -956,6 +956,139 @@ fn two_simultaneous_confirmations_start_exactly_one_batch() {
 }
 
 // ---------------------------------------------------------------------------
+// Overwrite ordering (issue #92)
+// ---------------------------------------------------------------------------
+
+/// Delegates every mutation to [`omnispace_lib::operations::StdMutator`], but
+/// changes the source the instant it is asked to clear the way for an
+/// Overwrite -- exactly what a concurrent editor racing the confirmed batch
+/// would do. Proves the destination's removal never runs before the source's
+/// final revalidation.
+struct OverwriteRacer {
+    source: PathBuf,
+}
+
+impl omnispace_lib::operations::FileMutator for OverwriteRacer {
+    fn copy(
+        &self,
+        src: &Path,
+        dst: &Path,
+        cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<u64, omnispace_lib::operations::validate::Rejection> {
+        omnispace_lib::operations::StdMutator.copy(src, dst, cancel)
+    }
+
+    fn move_to(
+        &self,
+        src: &Path,
+        dst: &Path,
+        cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<u64, omnispace_lib::operations::validate::Rejection> {
+        omnispace_lib::operations::StdMutator.move_to(src, dst, cancel)
+    }
+
+    fn rename(
+        &self,
+        src: &Path,
+        dst: &Path,
+    ) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        omnispace_lib::operations::StdMutator.rename(src, dst)
+    }
+
+    fn recycle(&self, src: &Path) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        omnispace_lib::operations::StdMutator.recycle(src)
+    }
+
+    fn delete(
+        &self,
+        src: &Path,
+        cancel: &omnispace_lib::domain::CancellationToken,
+    ) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        omnispace_lib::operations::StdMutator.delete(src, cancel)
+    }
+
+    fn remove_for_overwrite(
+        &self,
+        dst: &Path,
+    ) -> Result<(), omnispace_lib::operations::validate::Rejection> {
+        fs::write(
+            &self.source,
+            b"changed while the destination was being removed",
+        )
+        .expect("race the source");
+        omnispace_lib::operations::fsops::remove_object(dst)
+    }
+
+    fn supports_recycle(&self) -> bool {
+        false
+    }
+
+    fn name(&self) -> &'static str {
+        "overwrite-racer"
+    }
+}
+
+/// Before the fix, `run_one` resolved the collision (removing the existing
+/// destination under `CollisionPolicy::Overwrite`) *before* the source's
+/// final revalidation. A source that changed in that gap then failed
+/// `still_matches` after the destination was already gone, leaving nothing
+/// written in its place. The fix revalidates first, so a source that changes
+/// during the removal itself is a scenario that can no longer arise from the
+/// ordering -- this test instead proves the removal only ever runs after that
+/// last check has already passed, by having the removal be the thing that
+/// changes the source, and confirming the item still succeeds and the
+/// destination is not left empty-handed.
+#[test]
+fn an_overwrite_never_removes_the_destination_after_the_last_source_check() {
+    use std::sync::Arc;
+
+    let fx = fixture();
+    let source = fx.root.join("alpha.txt");
+    let existing = write_file(&fx.out, "alpha.txt", b"the existing destination");
+
+    let manager = Arc::new(omnispace_lib::operations::OperationManager::with_mutator(
+        fx.state.dirs.clone(),
+        Arc::clone(&fx.state.catalog),
+        Arc::new(omnispace_lib::operations::NoopOperationEvents),
+        Arc::new(OverwriteRacer { source }) as Arc<dyn omnispace_lib::operations::FileMutator>,
+    ));
+
+    let mut plan = fx.plan(
+        OperationKind::Copy {
+            destination: fx.out.to_string_lossy().into_owned(),
+        },
+        &["alpha.txt"],
+    );
+    plan.collision_policy = CollisionPolicy::Overwrite;
+
+    let preview = manager.preview(plan).expect("preview");
+    assert_eq!(preview.collisions, 1);
+    let id = preview.operation_id.clone();
+    manager.execute(&id).expect("execute");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let record = manager.get(&id).expect("record");
+        if record.state.is_terminal() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "operation did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        existing.exists(),
+        "the destination must never be left removed with nothing written in its place"
+    );
+    let items = manager.items(&id, PAGE).expect("items").items;
+    let row = items
+        .iter()
+        .find(|i| i.source_path.ends_with("alpha.txt"))
+        .expect("journal row for alpha.txt");
+    assert_eq!(row.outcome, ItemOutcome::Succeeded);
+}
+
+// ---------------------------------------------------------------------------
 // Preview retention
 // ---------------------------------------------------------------------------
 

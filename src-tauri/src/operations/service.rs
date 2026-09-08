@@ -711,8 +711,8 @@ impl OperationManager {
         Ok(())
     }
 
-    /// One item: revalidate, look again, mutate. Returns the destination it
-    /// actually wrote and the bytes it moved.
+    /// One item: revalidate, look again, resolve the destination, mutate.
+    /// Returns the destination it actually wrote and the bytes it moved.
     fn run_one(
         &self,
         plan: &OperationPlan,
@@ -757,22 +757,30 @@ impl OperationManager {
             }
             OperationKind::Rename { .. } => {
                 let destination = item.destination.clone().ok_or_else(missing_destination)?;
-                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                // Last look at the source before anything destructive: an
+                // Overwrite removes the existing destination, and nothing
+                // may be removed on behalf of a source that has already
+                // changed (issue #92). No re-check after the removal -- a
+                // rejection there would leave the destination gone with
+                // nothing written.
                 validate::still_matches(&item.source, &facts)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
                 self.mutator.rename(&item.source, &destination)?;
                 Ok((Some(display_of(&destination)), item.size))
             }
             OperationKind::Copy { .. } => {
                 let destination = item.destination.clone().ok_or_else(missing_destination)?;
-                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                // See the comment on the Rename arm above (issue #92).
                 validate::still_matches(&item.source, &facts)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
                 let bytes = self.mutator.copy(&item.source, &destination, cancel)?;
                 Ok((Some(display_of(&destination)), bytes))
             }
             OperationKind::Move { .. } | OperationKind::Quarantine { .. } => {
                 let destination = item.destination.clone().ok_or_else(missing_destination)?;
-                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
+                // See the comment on the Rename arm above (issue #92).
                 validate::still_matches(&item.source, &facts)?;
+                let destination = self.resolve_collision(&destination, plan.collision_policy)?;
                 let bytes = self.mutator.move_to(&item.source, &destination, cancel)?;
                 Ok((Some(display_of(&destination)), bytes))
             }
@@ -797,7 +805,7 @@ impl OperationManager {
             }),
             CollisionPolicy::KeepBoth => Ok(fsops::unique_destination(destination)),
             CollisionPolicy::Overwrite => {
-                fsops::remove_object(destination)?;
+                self.mutator.remove_for_overwrite(destination)?;
                 Ok(destination.to_path_buf())
             }
         }
