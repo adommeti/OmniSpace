@@ -39,10 +39,21 @@ Specifically, nothing below measures:
   construction (one warmup run is discarded). First-open-after-boot latency is
   **not measured**.
 
-**Windows performance is unmeasured.** No job in CI and no run in this document
-produces a Windows performance figure. The Windows CI job compiles the
-platform-specific code; it does not benchmark it. Anyone who needs a Windows
-number has to go and measure it — do not extrapolate from this page.
+**Windows performance is still unmeasured as of this revision** — no run has
+been recorded. `.github/workflows/windows-bench.yml` (manual dispatch, or
+weekly) now produces one on `ghwindows01`, but until its report is committed as
+`docs/bench-baselines/windows-x64.json` and the [Windows environment
+block](#environment--windows-pending-first-run) below is filled in, every
+bullet above is unmeasured on Windows too. The Windows CI job (`Windows
+build`) compiles the platform-specific code; it does not benchmark it. Anyone
+who needs a number before that first run has to go and measure it — do not
+extrapolate from this page.
+
+That first run will narrow this list, but only partway: it puts the SQLite
+file on NTFS and runs the query set against it there, so "NTFS" narrows to
+"NTFS as a SQLite backing store" — not a claim about anything else on this
+list. Win32 enumeration, owner lookup, SMB, the WebView2/React side and cold
+cache stay unmeasured regardless of that run.
 
 Two further caveats about the shape of the data:
 
@@ -86,6 +97,9 @@ cargo test --release --test query_service two_million -- --ignored --nocapture
 
 # 2M records through the bounded pipeline, no SQLite at all.
 cargo test --release --test scan_pipeline -- --ignored --nocapture
+
+# Compare two OMNISPACE_BENCH_JSON reports; exits 1 on regression.
+cargo run --release --example bench_compare -- baseline.json candidate.json --threshold-pct 20
 ```
 
 `--release` is not optional. A debug build changes which queries are slowest,
@@ -100,6 +114,33 @@ not just how slow they are; the harness prints a loud warning if you forget.
 To force a rebuild of the fixture, delete `bench-2000001-s2026.db`. The seed is
 part of the filename on purpose: changing `BENCH_SEED` now misses the cache
 instead of silently reporting new-seed numbers measured against old-seed data.
+
+### Comparing two reports
+
+`bench_compare <baseline.json> <candidate.json> [--threshold-pct N]`
+(`src-tauri/examples/bench_compare.rs`, backed by
+`omnispace_lib::fixtures::bench_compare`) diffs two `OMNISPACE_BENCH_JSON`
+reports' p50s:
+
+- **Refuses to compare** (exit `2`) when `seed`, `batch_size`, `fixture_rows`,
+  `os` or `arch` differ, or when either report has `"profile": "debug"` —
+  these mean the two runs describe different databases or different kinds of
+  builds. `samples_per_measurement`, `cpus` and `rustc` differences are
+  printed as notes instead; they do not block the comparison.
+- **Direction depends on the unit**: a unit ending in `/s` (`rows/s`,
+  `batches/s`, `MiB/s`) is a rate, where a drop past the threshold is a
+  regression; everything else (`ms`, `s`, `ms/file`, `MiB`) is a cost, where a
+  rise past the threshold is a regression.
+- **A measurement with `n == 1` on either side never fails.** These are
+  single observations (a fixture build, an RSS reading), not a distribution —
+  see [Method](#method) below.
+- **A measurement missing from one side is reported, not treated as a
+  failure.** `query_bench` only emits the fixture-build measurements when it
+  rebuilds the database, so a run that reuses an existing fixture legitimately
+  lacks them.
+- **Exit codes**: `0` nothing regressed, `1` at least one measurement's p50
+  regressed beyond the threshold (default 20%), `2` usage error, a file could
+  not be read or parsed, or the two reports are not comparable.
 
 ### Method
 
@@ -143,6 +184,25 @@ page. It is also embedded in the JSON report.
 Caveat on the machine: this is a developer laptop, not an idle benchmark rig.
 Other builds were running on it during the session. The p95 figures absorb some
 of that noise, which is part of why the two widest gaps are as wide as they are.
+
+### Environment — Windows (pending first run)
+
+|            |                                                              |
+| ---------- | ------------------------------------------------------------ |
+| Machine    | pending                                                      |
+| OS         | pending                                                      |
+| Arch       | `x86_64`                                                     |
+| Toolchain  | pending                                                      |
+| Profile    | `release`                                                    |
+| Fixture    | 2,000,001 rows (80,000 directories + 1,920,000 files + root) |
+| Seed       | 2026                                                         |
+| Batch size | 2,000 (the `ScanResourceConfig` shipped default)             |
+| Samples    | pending                                                      |
+| Date       | pending                                                      |
+| Storage    | pending                                                      |
+
+Filled in from the JSON artifact of the first `Windows benchmark` run; see
+[Regression tracking](#regression-tracking).
 
 ---
 
@@ -338,28 +398,48 @@ and a unit. That is the format a dedicated benchmark job would diff between
 commits, as TEST_STRATEGY.md §5 asks for ("Use regression thresholds or
 dedicated benchmark jobs").
 
-Nothing compares two reports yet. There is no benchmark job in CI, and no
-threshold is enforced anywhere — this document and the JSON are the whole of it
-today.
+`omnispace_lib::fixtures::bench_compare` (CLI: `bench_compare`, see
+[Comparing two reports](#comparing-two-reports)) diffs two of these reports
+and flags any p50 that regressed beyond a threshold — 20% by default, only on
+sampled measurements (`n > 1`; a single observation like a fixture build or an
+RSS reading is reported, never failed).
 
-When comparing two reports, check the environment block first. A run with a
-different `seed`, `batch_size` or `fixture_rows` is not comparable, and a run
-with `"profile": "debug"` is not meaningful at all.
+`.github/workflows/windows-bench.yml` runs `query_bench` on `ghwindows01` —
+manual dispatch, or a weekly cron — uploads `bench-report/windows-x64.json` as
+a build artifact, and compares it against `docs/bench-baselines/windows-x64.json`
+when that file is committed; otherwise it prints a notice that no baseline
+exists yet and succeeds. That runner is shared with the `Windows build` CI job
+and the `Windows Release` workflow, and each workflow's concurrency group only
+serialises against itself — so a benchmark run overlapping a PR build or a
+release bundle shares the CPU with it and its numbers are noisy. Re-dispatch
+rather than trust a single red run on a shared runner.
+
+**To promote a run to the baseline**: download that run's `bench-report`
+artifact, open `windows-x64.json` and sanity-check the environment block
+(`profile: "release"`, `fixture_rows: 2000001`, `seed: 2026`, `batch_size:
+2000`), commit it to `docs/bench-baselines/windows-x64.json`, and fill in the
+[Windows environment block](#environment--windows-pending-first-run) above —
+all in the same PR.
+
+When comparing two reports, check the environment block first — this is now
+what `compare_reports` enforces. A run with a different `seed`, `batch_size`,
+`fixture_rows`, `os` or `arch` is refused as not comparable, and a run with
+`"profile": "debug"` is refused as not meaningful.
 
 ---
 
 ## Coverage against TEST_STRATEGY.md §5
 
-| Required metric                | Status                                                                                |
-| ------------------------------ | ------------------------------------------------------------------------------------- |
-| records/sec by storage type    | **Partial.** One storage type (local NVMe) and one synthetic source. No NTFS, no SMB. |
-| DB batches/sec                 | Measured — 21.6 batches/s at the shipped batch size.                                  |
-| peak bounded-channel occupancy | Measured and _asserted_ by the pipeline test.                                         |
-| memory                         | Measured — process RSS, 425.9 MiB. Excludes WebView2.                                 |
-| common query p50/p95           | Measured — 15 query shapes, 20 samples each.                                          |
-| React initial visible rows     | **Not measured.** No UI runs in any benchmark here.                                   |
-| duplicate MB/s                 | **Partial and synthetic** — single page-cached file, not an end-to-end run.           |
-| owner enrichment ops/sec       | **Partial** — engine overhead only, mock enricher, no Win32 call.                     |
+| Required metric                | Status                                                                                                                                |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
+| records/sec by storage type    | **Partial.** One storage type (local NVMe) and one synthetic source. No NTFS, no SMB. Windows/NTFS run pending (`windows-bench.yml`). |
+| DB batches/sec                 | Measured — 21.6 batches/s at the shipped batch size.                                                                                  |
+| peak bounded-channel occupancy | Measured and _asserted_ by the pipeline test.                                                                                         |
+| memory                         | Measured — process RSS, 425.9 MiB. Excludes WebView2.                                                                                 |
+| common query p50/p95           | Measured — 15 query shapes, 20 samples each.                                                                                          |
+| React initial visible rows     | **Not measured.** No UI runs in any benchmark here.                                                                                   |
+| duplicate MB/s                 | **Partial and synthetic** — single page-cached file, not an end-to-end run.                                                           |
+| owner enrichment ops/sec       | **Partial** — engine overhead only, mock enricher, no Win32 call.                                                                     |
 
 ---
 
@@ -371,3 +451,5 @@ with `"profile": "debug"` is not meaningful at all.
 - `docs/adr/ADR-004` — `ScanResourceConfig` bounds, including the 2,000 batch size
 - `docs/adr/ADR-006` — owner enrichment design
 - `src-tauri/src/fixtures/bench.rs` — the shared harness (seed, batch size, sampling, reporting)
+- `src-tauri/src/fixtures/bench_compare.rs` / `src-tauri/examples/bench_compare.rs` — report comparison
+- `.github/workflows/windows-bench.yml` — the Windows benchmark workflow

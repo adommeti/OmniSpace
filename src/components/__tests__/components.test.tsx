@@ -7,12 +7,30 @@ import { MetricCard } from "../metric-card";
 import { ProgressRow } from "../progress-row";
 import { ResponsiveDrawer } from "../responsive-drawer";
 import { EmptyState, ErrorState, PermissionState } from "../states";
-import { ScanStateBadge } from "../status-badge";
+import { ScanSourceBadge, ScanStateBadge } from "../status-badge";
 
 describe("StatusBadge", () => {
   it("maps scan states to labels", () => {
     render(<ScanStateBadge state="completedWithErrors" />);
     expect(screen.getByText("Completed with errors")).toBeInTheDocument();
+  });
+});
+
+describe("ScanSourceBadge", () => {
+  it("exposes the per-item revalidation explanation to assistive tech, not only via title", () => {
+    render(<ScanSourceBadge source="imported" />);
+    expect(screen.getByText("Imported snapshot")).toBeInTheDocument();
+    // The explanation must be reachable without hovering a title tooltip
+    // (keyboard and touch users can't trigger it, and screen readers announce
+    // it inconsistently) -- see the sr-only text alongside the visible label.
+    expect(
+      screen.getByText(/re-checked against this machine immediately before an operation/i),
+    ).toBeInTheDocument();
+  });
+
+  it("renders nothing for a local scan", () => {
+    const { container } = render(<ScanSourceBadge source="local" />);
+    expect(container).toBeEmptyDOMElement();
   });
 });
 

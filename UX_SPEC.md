@@ -270,7 +270,7 @@ Selection:
 - the bottom action bar (§12) shows "N selected across M groups · size · Clear" and the operations;
 - selecting every copy in a group shows an inline note under the group and a preview warning; nothing blocks.
 
-Imported snapshots appear in the scope picker (an analysis only reads); file operations on their members stay disabled until the location is rescanned (ADR-012).
+Imported snapshots appear in the scope picker (an analysis only reads); file operations are also offered on their members, and each path is revalidated against the live filesystem at operation time (FR-904), so items that are not on this machine are reported and skipped (ADR-012).
 
 No default "delete duplicates" one-click action.
 
@@ -313,8 +313,7 @@ selection is non-empty, pinned to the bottom of the view:
 - summary first: "N selected across M groups · size" (the groups clause only where groups exist);
 - Clear;
 - then the operation buttons in the danger hierarchy below;
-- announced once on first appearance through a polite live region that starts empty;
-- for an imported snapshot the buttons are replaced by the explanation, which ends "You can still find duplicates in it."
+- announced once on first appearance through a polite live region that starts empty.
 
 No top or sticky-header toolbar remains.
 
@@ -328,7 +327,8 @@ Show:
 - destination;
 - changed/missing items;
 - collisions;
-- recoverability.
+- recoverability;
+- which check runs immediately before each item changes (file identity, size and time; or size and modification time only).
 
 Danger hierarchy:
 

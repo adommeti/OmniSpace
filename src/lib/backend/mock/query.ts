@@ -9,6 +9,7 @@ import type {
   FileRecord,
   NodeEntry,
   NodeFilter,
+  ObjectType,
   OwnerBreakdownRequest,
   OwnerStat,
   Page,
@@ -1036,7 +1037,9 @@ export class MockQueryEngine {
     name: string;
     size: number;
     isDirectory: boolean;
+    objectType: ObjectType;
     relative: string;
+    hasIdentity: boolean;
   }[] {
     const { summary, tree } = this.open(scanId);
     const byId = new Map(tree.nodes.map((n) => [n.record.nodeId, n]));
@@ -1055,7 +1058,9 @@ export class MockQueryEngine {
           name: node.record.name,
           size: node.record.logicalSize,
           isDirectory: !isFile(node),
+          objectType: node.record.objectType,
           relative,
+          hasIdentity: node.record.fileIdentity != null,
         },
       ];
     });

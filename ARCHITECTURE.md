@@ -519,7 +519,7 @@ Types:
 Flow:
 
 1. select items;
-2. request preview;
+2. request preview — items are resolved against the scan databases and duplicate-group membership against the run store; the client sends run and group ids, never counts;
 3. validate destination/collisions;
 4. show UI confirmation;
 5. execute Rust service;
@@ -595,7 +595,7 @@ Security:
 - validate SQLite header/schema;
 - validate checksums;
 - atomically install into imports directory;
-- imported scans are offline snapshots.
+- imported scans are snapshots; their paths are revalidated per item (FR-904) before any operation.
 
 ## 19. AI architecture
 

@@ -339,8 +339,9 @@ the record, never the files.
 - **Archiving never removes originals.**
 - **Collisions default to Skip.** Overwrite is never chosen automatically.
 - Operations are limited to 10,000 items per batch, one batch at a time.
-- File operations are unavailable for imported scans, which are snapshots of
-  another machine.
+- File operations may be started on an imported scan too. Each path is
+  checked against this machine first; anything that lived on the origin
+  machine and is not here is reported as missing and skipped.
 
 > **There is no undo.** Recoverability is stated before you commit, and
 > recovering is a manual step outside the application. There is also **no
@@ -404,11 +405,14 @@ so very broad questions return a declared subset rather than a silent one.
 
 Export a scan as a self-contained `.omniscan` package: a compressed archive
 holding the scan database, a manifest and per-entry checksums. Another machine
-can import it as a **read-only snapshot**.
+can import it as a **snapshot**.
 
-Imported scans are marked as imported, keep their origin in the manifest, and
-have file operations disabled — they describe another machine's filesystem.
-Importing never merges into an existing scan; it always creates a new one.
+Imported scans are marked as imported and keep their origin in the manifest.
+File operations may be started on their members, but every path is a snapshot
+of another machine's filesystem, so each one is checked against this machine
+before anything touches it — anything not found here is reported as missing
+and skipped. Importing never merges into an existing scan; it always creates a
+new one.
 
 Imports are validated aggressively because the file arrives from outside the
 machine: entry-count and decompressed-size caps, a filename allowlist,

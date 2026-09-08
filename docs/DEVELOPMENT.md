@@ -123,7 +123,9 @@ Measured results, the machine they came from, and what they do **not** cover
 are in [`BENCHMARKS.md`](BENCHMARKS.md). Read that before quoting a number: the
 benchmarks run on macOS against an in-process synthetic generator, so no figure
 describes NTFS, Win32 enumeration or SMB. **Windows performance is
-unmeasured.**
+unmeasured.** `.github/workflows/windows-bench.yml` (manual dispatch or
+weekly) and the `bench_compare` example exist to produce and diff a Windows
+number once a run has been recorded — see BENCHMARKS.md "Regression tracking".
 
 All three benchmarks share one fixture definition — seed, batch size and cache
 path live in `src-tauri/src/fixtures/bench.rs`, so they describe the _same_
@@ -251,12 +253,14 @@ src-tauri/           Rust core (see src-tauri/src/lib.rs for the module map)
   src/fixtures/      deterministic synthetic scan trees (tests, benchmarks)
   src/commands/      thin Tauri commands (57 across 11 families)
   helper/            the privileged helper crate (separate workspace member)
+  helper/tests/      uac_fixture.rs — Windows-only, env-gated runner fixture assertion
   examples/          query_bench (2M-row fixture + timings + query plans)
   tests/             integration tests; windows_scanner.rs is Windows-only
   windows/           the application manifest embedded into the Windows binary
 docs/adr/            architecture decision records (ADR-001 … ADR-017)
 scripts/windows/     release packaging, checksums, install/uninstall smoke tests
-.github/workflows/   ci.yml (4 jobs, self-hosted) + windows-release.yml
+.github/workflows/   ci.yml (4 jobs, self-hosted), windows-release.yml,
+                     rerun-lost-runner.yml, runner-watchdog.yml
 .github/runner-setup/ one-time provisioning for the self-hosted runners
 ```
 

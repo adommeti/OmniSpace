@@ -41,6 +41,9 @@ export type ItemIssue =
 export type Recoverability =
   "nothingRemoved" | "osRecycleBin" | "movedElsewhere" | "notRecoverable";
 
+/** Which comparison revalidation runs right before each item is touched. */
+export type Revalidation = "fileIdentity" | "sizeAndTime";
+
 export const ACTIVE_OPERATION_STATES = [
   "ready",
   "running",
@@ -67,13 +70,18 @@ export interface OperationItemRef {
 }
 
 /**
- * One duplicate group the selection touches. Mirrors Rust `PlanGroup`: the
- * group's total member count plus the selected refs that belong to it.
+ * One duplicate group the selection touches. Mirrors Rust `PlanGroup`: which
+ * run's group and the selected refs in it; membership is read server-side.
  */
 export interface OperationPlanGroup {
+  runId: string;
   groupId: number;
-  memberCount: number;
   items: OperationItemRef[];
+}
+
+/** Key a group's true member count is looked up by. Rust twin: `GroupKey`. */
+export function planGroupKey(group: Pick<OperationPlanGroup, "runId" | "groupId">): string {
+  return `${group.runId}:${group.groupId}`;
 }
 
 export interface OperationPlan {
@@ -92,20 +100,25 @@ function refKey(ref: OperationItemRef): string {
 
 /**
  * How many distinct duplicate groups in `plan.groups` have every member
- * inside `plan.items`. Same rule as Rust `OperationPlan::fully_selected_groups`:
- * a group's refs that are not in the plan's items are simply ignored, and an
- * empty group never counts. `memberCount` is taken on trust, which is fine
- * because the result only ever produces a warning. Two groups sharing the
- * same `groupId` count once.
+ * inside `plan.items`, using the true member counts the caller already read
+ * from the run store. Same rule as Rust
+ * `OperationPlan::fully_selected_groups`: a group's refs that are not in the
+ * plan's items are simply ignored, and a group whose key is missing from
+ * `memberCounts` (or whose count is 0) never counts. Two groups sharing the
+ * same `(runId, groupId)` count once.
  */
-export function fullySelectedGroups(plan: Pick<OperationPlan, "items" | "groups">): number {
+export function fullySelectedGroups(
+  plan: Pick<OperationPlan, "items" | "groups">,
+  memberCounts: ReadonlyMap<string, number>,
+): number {
   const selected = new Set(plan.items.map(refKey));
   const qualifying = (plan.groups ?? []).filter((group) => {
-    if (group.memberCount <= 0) return false;
+    const count = memberCounts.get(planGroupKey(group)) ?? 0;
+    if (count <= 0) return false;
     const inPlan = new Set(group.items.filter((i) => selected.has(refKey(i))).map(refKey));
-    return inPlan.size >= group.memberCount;
+    return inPlan.size >= count;
   });
-  return new Set(qualifying.map((group) => group.groupId)).size;
+  return new Set(qualifying.map(planGroupKey)).size;
 }
 
 /**
@@ -141,6 +154,7 @@ export interface OperationPreview {
   missing: number;
   unsupported: number;
   recoverability: Recoverability;
+  revalidation: Revalidation;
   network: boolean;
   warnings: string[];
   /** A bounded sample, not the batch. */

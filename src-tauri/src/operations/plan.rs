@@ -5,16 +5,19 @@
 //! says is re-checked against the live filesystem immediately before every
 //! mutation (see [`super::validate`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::db::{AppDirs, CatalogDb, ScanDb};
 use crate::domain::{
-    CollisionPolicy, ItemIssue, NodeId, ObjectType, OperationId, OperationKind, ScanId,
+    CollisionPolicy, DuplicateRunId, ItemIssue, NodeId, ObjectType, OperationId, OperationKind,
+    ScanId,
 };
 use crate::error::{AppError, AppResult};
+
+use super::identity::Revalidation;
 
 /// Upper bound on one batch. Large enough for any realistic manual selection,
 /// small enough that the journal rows and the preview stay bounded.
@@ -40,15 +43,22 @@ pub struct OperationItemRef {
 
 /// One duplicate group the selection touches (duplicates view only).
 ///
-/// Carries the group's total member count and the selected refs that belong
-/// to it, so the preview can say "every copy in k group(s) is selected".
+/// Carries which run's group this is and the selected refs that belong to
+/// it, so the preview can say "every copy in k group(s) is selected". The
+/// group's true member count is never sent by the client: the service reads
+/// it from the run store (see [`super::service::OperationManager`]) after
+/// resolving this plan's items.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanGroup {
+    pub run_id: DuplicateRunId,
     pub group_id: i64,
-    pub member_count: u64,
     pub items: Vec<OperationItemRef>,
 }
+
+/// Identifies one duplicate group within its run: the key the service reads
+/// true member counts by, and the key `fully_selected_groups` dedupes on.
+pub type GroupKey = (DuplicateRunId, i64);
 
 /// A complete, typed request. Everything the service needs to preview and then
 /// execute the same operation twice over.
@@ -69,24 +79,30 @@ pub struct OperationPlan {
 
 impl OperationPlan {
     /// How many distinct duplicate groups in `self.groups` have every member
-    /// inside `self.items`.
+    /// inside `self.items`, using the true member counts the service already
+    /// read from the run store.
     ///
     /// A group's refs that are not in `self.items` are simply ignored, so a
-    /// stale selection cannot make a group look more complete than it is.
-    /// `member_count` itself is taken on trust — a client could send a wrong
-    /// one — which is acceptable because the result only ever produces a
-    /// warning, never a refusal. Two groups sharing the same `group_id` count
-    /// once. TS twin: `fullySelectedGroups` in
+    /// stale selection cannot make a group look more complete than it is. A
+    /// group whose key is absent from `member_counts`, or whose count is 0,
+    /// never counts — `member_counts` is expected to hold every key this
+    /// plan names (the service refuses the preview otherwise; see
+    /// `OperationManager::group_member_counts`), so a missing key here is a
+    /// caller bug, not a client lie. Two groups sharing the same
+    /// `(run_id, group_id)` count once. TS twin: `fullySelectedGroups` in
     /// `src/lib/tauri/dto/operations.ts`.
-    pub fn fully_selected_groups(&self) -> u64 {
+    pub fn fully_selected_groups(&self, member_counts: &BTreeMap<GroupKey, u64>) -> u64 {
         fn key(i: &OperationItemRef) -> (&str, i64) {
             (i.scan_id.as_str(), i.node_id.0)
         }
         let selected: BTreeSet<(&str, i64)> = self.items.iter().map(key).collect();
         self.groups
             .iter()
-            .filter(|g| g.member_count > 0)
-            .filter(|g| {
+            .filter_map(|g| {
+                let count = *member_counts.get(&(g.run_id.clone(), g.group_id))?;
+                if count == 0 {
+                    return None;
+                }
                 let in_plan = g
                     .items
                     .iter()
@@ -94,10 +110,9 @@ impl OperationPlan {
                     .filter(|k| selected.contains(k))
                     .collect::<BTreeSet<_>>()
                     .len() as u64;
-                in_plan >= g.member_count
+                (in_plan >= count).then(|| (g.run_id.clone(), g.group_id))
             })
-            .map(|g| g.group_id)
-            .collect::<BTreeSet<i64>>()
+            .collect::<BTreeSet<GroupKey>>()
             .len() as u64
     }
 
@@ -124,6 +139,9 @@ impl OperationPlan {
                     "At most {MAX_GROUP_REFS_PER_OPERATION} duplicate group members in one operation"
                 ),
             ));
+        }
+        for group in &self.groups {
+            crate::db::paths::validate_duplicate_run_id(&group.run_id)?;
         }
         let mut seen = BTreeSet::new();
         for item in &self.items {
@@ -281,6 +299,10 @@ pub struct OperationPreview {
     pub missing: u64,
     pub unsupported: u64,
     pub recoverability: Recoverability,
+    /// Which comparison runs immediately before each item is touched. Weaker
+    /// off Windows, and the confirmation says so rather than implying the
+    /// strong one (issue #10).
+    pub revalidation: Revalidation,
     /// Destination or sources live on a network target.
     pub network: bool,
     /// Safe, displayable notes. Never a reason to skip confirmation.
@@ -523,66 +545,104 @@ mod tests {
             .collect()
     }
 
+    fn run(id: &str) -> DuplicateRunId {
+        DuplicateRunId::new(id)
+    }
+
     #[test]
     fn counts_groups_whose_every_member_is_in_the_plan() {
         let mut plan = plan(OperationKind::PermanentDelete, 4); // scan-1, nodes 1..=4
         plan.groups = vec![
             // every member selected
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 10,
-                member_count: 2,
                 items: refs("scan-1", &[1, 2]),
             },
             // two of three selected
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 11,
-                member_count: 3,
                 items: refs("scan-1", &[3, 4]),
             },
             // claims two selected, but node 9 is not in the plan: not fully selected
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 12,
-                member_count: 2,
                 items: refs("scan-1", &[4, 9]),
             },
             // degenerate group is never "fully selected"
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 13,
-                member_count: 0,
                 items: Vec::new(),
             },
             // same node ids, but a different scan: never matches this plan's items
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 14,
-                member_count: 2,
                 items: refs("scan-2", &[1, 2]),
             },
             // the same ref listed twice does not inflate the count past 1
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 15,
-                member_count: 2,
                 items: refs("scan-1", &[1, 1]),
             },
         ];
-        assert_eq!(plan.fully_selected_groups(), 1);
+        let counts: BTreeMap<GroupKey, u64> = BTreeMap::from([
+            ((run("run-1"), 10), 2),
+            ((run("run-1"), 11), 3),
+            ((run("run-1"), 12), 2),
+            ((run("run-1"), 13), 0),
+            ((run("run-1"), 14), 2),
+            ((run("run-1"), 15), 2),
+        ]);
+        assert_eq!(plan.fully_selected_groups(&counts), 1);
 
         plan.groups.clear();
-        assert_eq!(plan.fully_selected_groups(), 0);
+        assert_eq!(plan.fully_selected_groups(&counts), 0);
 
         // Two entries under the same group_id, both fully selected: counted once.
         plan.groups = vec![
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 20,
-                member_count: 1,
                 items: refs("scan-1", &[1]),
             },
             PlanGroup {
+                run_id: run("run-1"),
                 group_id: 20,
-                member_count: 1,
                 items: refs("scan-1", &[2]),
             },
         ];
-        assert_eq!(plan.fully_selected_groups(), 1);
+        let one_each: BTreeMap<GroupKey, u64> = BTreeMap::from([((run("run-1"), 20), 1)]);
+        assert_eq!(plan.fully_selected_groups(&one_each), 1);
+
+        // Same group_id under two different runs: each run counts separately.
+        plan.groups = vec![
+            PlanGroup {
+                run_id: run("run-1"),
+                group_id: 20,
+                items: refs("scan-1", &[1]),
+            },
+            PlanGroup {
+                run_id: run("run-2"),
+                group_id: 20,
+                items: refs("scan-1", &[2]),
+            },
+        ];
+        let per_run: BTreeMap<GroupKey, u64> =
+            BTreeMap::from([((run("run-1"), 20), 1), ((run("run-2"), 20), 1)]);
+        assert_eq!(plan.fully_selected_groups(&per_run), 2);
+
+        // A group whose key is absent from the counts never counts.
+        plan.groups = vec![PlanGroup {
+            run_id: run("run-3"),
+            group_id: 30,
+            items: refs("scan-1", &[1]),
+        }];
+        assert_eq!(plan.fully_selected_groups(&BTreeMap::new()), 0);
     }
 
     #[test]
@@ -590,8 +650,8 @@ mod tests {
         let mut too_many_groups = plan(OperationKind::Recycle, 1);
         too_many_groups.groups = (0..=MAX_GROUP_REFS_PER_OPERATION as i64)
             .map(|i| PlanGroup {
+                run_id: run("run-1"),
                 group_id: i,
-                member_count: 1,
                 items: Vec::new(),
             })
             .collect();
@@ -603,8 +663,8 @@ mod tests {
         let ids: Vec<i64> = (1..=MAX_GROUP_REFS_PER_OPERATION as i64 + 1).collect();
         let mut too_many_refs = plan(OperationKind::Recycle, 1);
         too_many_refs.groups = vec![PlanGroup {
+            run_id: run("run-1"),
             group_id: 1,
-            member_count: ids.len() as u64,
             items: refs("scan-1", &ids),
         }];
         let err = too_many_refs.validated().unwrap_err();
@@ -617,11 +677,22 @@ mod tests {
         let ok_ids: Vec<i64> = (1..=MAX_GROUP_REFS_PER_OPERATION as i64).collect();
         let mut within_cap = plan(OperationKind::Recycle, 1);
         within_cap.groups = vec![PlanGroup {
+            run_id: run("run-1"),
             group_id: 1,
-            member_count: ok_ids.len() as u64,
             items: refs("scan-1", &ok_ids),
         }];
         assert!(within_cap.validated().is_ok());
+    }
+
+    #[test]
+    fn a_group_with_a_malformed_run_id_is_refused() {
+        let mut p = plan(OperationKind::Recycle, 1);
+        p.groups = vec![PlanGroup {
+            run_id: run("../x"),
+            group_id: 1,
+            items: refs("scan-1", &[1]),
+        }];
+        assert_eq!(p.validated().unwrap_err().code, "INVALID_DUPLICATE_RUN_ID");
     }
 
     #[test]

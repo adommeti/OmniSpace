@@ -277,6 +277,14 @@ export class MockDuplicateEngine {
     return paged(this.require(runId).failures, page);
   }
 
+  /** The group's true member count. Rust twin: `DuplicateRunDb::group_member_count`. */
+  groupMemberCount(runId: string, groupId: number): number {
+    const state = this.require(runId);
+    const group = state.groups.find((g) => g.groupId === groupId);
+    if (!group) throw new Error("DUPLICATE_GROUP_NOT_FOUND");
+    return group.memberCount;
+  }
+
   dispose(): void {
     this.listeners.clear();
   }

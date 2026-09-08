@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { createMockBackend } from "@/lib/backend";
+import { MockOperationEngine } from "@/lib/backend/mock/operations";
+import type { MockOperationSource } from "@/lib/backend/mock/operations";
 import { memoryStorage } from "@/lib/backend/mock/storage";
-import type { OperationItemRef, OperationPlan } from "@/lib/tauri";
+import type { OperationItemRef, OperationPlan, ScanOptions } from "@/lib/tauri";
 
 const NOW = new Date("2026-08-16T10:00:00Z");
 
@@ -60,9 +62,89 @@ describe("mock operations engine", () => {
     expect(preview.itemCount).toBe(items.length);
     expect(preview.destination).toBe("D:\\out");
     expect(preview.recoverability).toBe("nothingRemoved");
+    // The mock impersonates the Windows product, so it reports the Windows
+    // revalidation strength (issue #10) rather than the dev machine's.
+    expect(preview.revalidation).toBe("fileIdentity");
     // A preview is a question: no journal entry exists yet.
     expect(await backend.listOperations()).toEqual([]);
     backend.dispose();
+  });
+
+  it("downgrades the revalidation strength for a Quick-profile scan (issue #10)", async () => {
+    const backend = mock();
+    const quickOptions: ScanOptions = {
+      profile: "quick",
+      collectOwner: false,
+      collectAllocatedSize: false,
+      collectReparseMetadata: false,
+      collectFileIdentity: false,
+      reparsePolicy: "never",
+      performancePreset: "balanced",
+      exclusions: [],
+    };
+    const started = await backend.startScans({
+      targets: [{ displayPath: "C:\\", targetKind: "localVolume", saveLocation: false }],
+      options: quickOptions,
+    });
+    const [scan] = started.started;
+    if (!scan) throw new Error("expected a scan to start");
+    for (let i = 0; i < 200; i += 1) {
+      if ((await backend.getScan(scan.scanId)).state !== "running") break;
+      backend.tick(1);
+    }
+    expect((await backend.getScan(scan.scanId)).state).toBe("completed");
+
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 5 });
+    const files = largest.items.filter((n) => n.node.objectType === "file");
+    expect(files.length).toBeGreaterThan(0);
+    const items = files.map((n) => ({ scanId: scan.scanId, nodeId: n.node.nodeId }));
+
+    const preview = await backend.previewOperation(plan(items));
+    // A Quick-profile scan records no file identity, so `revalidate` falls
+    // back to size and time for every item even on Windows: the preview must
+    // say so rather than claim the platform's best case (issue #10).
+    expect(preview.revalidation).toBe("sizeAndTime");
+    backend.dispose();
+  });
+
+  it("excludes reparse points from the file-identity check, like Rust's ObjectType::File filter (issue #10)", () => {
+    // A junction has no recorded identity in the mock (query.ts always seeds
+    // one with `fileIdentity: null`), but it is not `ObjectType::File`:
+    // Rust's `preview_revalidation` never looks at it, so it must not drag
+    // the preview down to `sizeAndTime` either.
+    const nodes = [
+      {
+        nodeId: 1,
+        displayPath: "C:\\a\\file.bin",
+        name: "file.bin",
+        size: 10,
+        isDirectory: false,
+        objectType: "file" as const,
+        relative: "file.bin",
+        hasIdentity: true,
+      },
+      {
+        nodeId: 2,
+        displayPath: "C:\\a\\junction",
+        name: "junction",
+        size: 0,
+        isDirectory: false,
+        objectType: "reparsePoint" as const,
+        relative: "junction",
+        hasIdentity: false,
+      },
+    ];
+    const source: MockOperationSource = {
+      nodesByIds: () => nodes,
+      markScansStale: () => {},
+      driveKind: () => "fixed",
+      groupMemberCount: () => 0,
+    };
+    const engine = new MockOperationEngine(source, () => NOW);
+    const preview = engine.preview(
+      plan(nodes.map((n) => ({ scanId: "scan-1", nodeId: n.nodeId }))),
+    );
+    expect(preview.revalidation).toBe("fileIdentity");
   });
 
   it("refuses to run a plan that was never previewed, and refuses a second run", async () => {

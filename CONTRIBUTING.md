@@ -98,7 +98,10 @@ CI runs four jobs, defined in `.github/workflows/ci.yml`:
   `cargo test --workspace`, a clippy and test pass over the helper with
   `--features elevated-writes` (the only place that configuration is ever
   compiled — it is never shipped, ADR-015 decision 5), the Windows scanner
-  integration suite, and a full Tauri build without a bundle.
+  integration suite, the UAC split-token fixture assertion (env-gated on the
+  `OMNISPACE_SPLIT_TOKEN_RUNNER` repository variable, SKIP by default — see
+  `.github/runner-setup/README.md` and issue #29), and a full Tauri build
+  without a bundle.
 
 Neither the Frontend job nor either Rust matrix run compiles Windows-only
 code (the NSIS hook parse above reads a script, not Rust), so a fully green
@@ -136,6 +139,20 @@ the Rust (Linux) job parses the NSIS uninstall hook with `makensis` on every
 pull request, so a syntax error in it fails the PR rather than a tagged
 release. `docs/windows-release.md` covers what the release workflow produces
 and how to build the same thing by hand.
+
+A sixth workflow, `.github/workflows/windows-bench.yml`, never runs on pull
+requests either — it is manual dispatch or a weekly cron. It runs
+`query_bench` on `ghwindows01`, uploads the JSON report as a build artifact,
+and compares it against `docs/bench-baselines/windows-x64.json` when that
+file is committed. See `docs/BENCHMARKS.md` "Regression tracking" for what it
+does and does not measure, and how to promote a run's artifact into that
+baseline.
+
+Two more workflows, `.github/workflows/rerun-lost-runner.yml` and
+`.github/workflows/runner-watchdog.yml`, are operational rather than a gate —
+they never run tests, they watch the self-hosted runners themselves and
+retry or report on them. See
+`.github/runner-setup/README.md#recovery`.
 
 ## Windows-specific code
 

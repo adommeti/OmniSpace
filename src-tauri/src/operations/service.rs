@@ -17,7 +17,7 @@
 //! on a shared filesystem; running two batches concurrently would make the
 //! collision and revalidation answers depend on the interleaving.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,9 +25,10 @@ use std::time::Instant;
 
 use crate::db::{AppDirs, CatalogDb, CatalogOperation, CatalogOperationItem, OperationItemResult};
 use crate::domain::{
-    CancellationToken, CollisionPolicy, ItemIssue, ItemOutcome, ObjectType, OperationId,
-    OperationKind, OperationProgress, OperationState, ScanId,
+    CancellationToken, CollisionPolicy, DuplicateRunId, ItemIssue, ItemOutcome, ObjectType,
+    OperationId, OperationKind, OperationProgress, OperationState, ScanId,
 };
+use crate::duplicates::DuplicateManager;
 use crate::error::{AppError, AppResult};
 use crate::locations::VolumeKind;
 use crate::query::{Page, PageRequest};
@@ -39,8 +40,8 @@ use super::api::{
 use super::archive::ArchiveBuilder;
 use super::fsops::{self, FileMutator};
 use super::plan::{
-    resolve_items, OperationPlan, OperationPreview, PreviewItem, Recoverability, ResolvedItem,
-    MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
+    resolve_items, GroupKey, OperationPlan, OperationPreview, PreviewItem, Recoverability,
+    ResolvedItem, MAX_ITEMS_PER_OPERATION, PREVIEW_SAMPLE,
 };
 use super::quarantine;
 use super::recycle::{self, RecycleBin};
@@ -110,6 +111,7 @@ impl Session {
 pub struct OperationManager {
     dirs: AppDirs,
     catalog: Arc<Mutex<CatalogDb>>,
+    duplicates: Arc<DuplicateManager>,
     events: Arc<dyn OperationEventSink>,
     mutator: Arc<dyn FileMutator>,
     prepared: Mutex<VecDeque<Prepared>>,
@@ -129,20 +131,23 @@ impl OperationManager {
     pub fn new(
         dirs: AppDirs,
         catalog: Arc<Mutex<CatalogDb>>,
+        duplicates: Arc<DuplicateManager>,
         events: Arc<dyn OperationEventSink>,
     ) -> Self {
-        Self::with_mutator(dirs, catalog, events, super::default_mutator())
+        Self::with_mutator(dirs, catalog, duplicates, events, super::default_mutator())
     }
 
     pub fn with_mutator(
         dirs: AppDirs,
         catalog: Arc<Mutex<CatalogDb>>,
+        duplicates: Arc<DuplicateManager>,
         events: Arc<dyn OperationEventSink>,
         mutator: Arc<dyn FileMutator>,
     ) -> Self {
         Self {
             dirs,
             catalog,
+            duplicates,
             events,
             mutator,
             prepared: Mutex::new(VecDeque::new()),
@@ -182,10 +187,13 @@ impl OperationManager {
             let catalog = self.catalog();
             resolve_items(&self.dirs, &catalog, &plan)?
         };
+        // catalog guard dropped above; see group_member_counts for why that
+        // ordering matters.
+        let member_counts = self.group_member_counts(&plan)?;
         let operation_id =
             super::plan::new_operation_id(self.counter.fetch_add(1, Ordering::SeqCst), now);
         assign_destinations(&plan, &mut items, now, &recycle::platform_drive_kind)?;
-        let preview = self.describe(&operation_id, &plan, &items);
+        let preview = self.describe(&operation_id, &plan, &items, &member_counts);
 
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
         expire_prepared(&mut prepared, now);
@@ -222,11 +230,43 @@ impl OperationManager {
         prepared.retain(|p| p.operation_id != *operation_id);
     }
 
+    /// True member count for every (run, group) the plan names, from the run
+    /// databases. An unknown run or group refuses the preview: a plan naming
+    /// a group that does not exist is a stale or hostile client, not a
+    /// warning to drop quietly.
+    ///
+    /// LOCK ORDER: `DuplicateManager::open_results` takes the catalog mutex --
+    /// the same `Arc<Mutex<CatalogDb>>` this manager locks in `catalog()` --
+    /// and `std::sync::Mutex` is not re-entrant. Callers must hold no catalog
+    /// guard; `preview_at` drops its guard at the end of the `resolve_items`
+    /// block before calling here.
+    /// `file_operations::preview_reads_group_membership_from_the_run_store`
+    /// runs both managers over one catalog and would deadlock if this moved.
+    fn group_member_counts(&self, plan: &OperationPlan) -> AppResult<BTreeMap<GroupKey, u64>> {
+        let mut by_run: BTreeMap<&DuplicateRunId, BTreeSet<i64>> = BTreeMap::new();
+        for group in &plan.groups {
+            by_run
+                .entry(&group.run_id)
+                .or_default()
+                .insert(group.group_id);
+        }
+        let mut counts = BTreeMap::new();
+        for (run_id, group_ids) in by_run {
+            let db = self.duplicates.open_results(run_id)?;
+            for group_id in group_ids {
+                let count = db.group_member_count(group_id)?;
+                counts.insert((run_id.clone(), group_id), count);
+            }
+        }
+        Ok(counts)
+    }
+
     fn describe(
         &self,
         operation_id: &OperationId,
         plan: &OperationPlan,
         items: &[ResolvedItem],
+        member_counts: &BTreeMap<GroupKey, u64>,
     ) -> OperationPreview {
         let mut collisions = 0;
         let mut missing = 0;
@@ -312,7 +352,7 @@ impl OperationManager {
                 "{unsupported} item(s) cannot take part in this operation"
             ));
         }
-        let every_copy = plan.fully_selected_groups();
+        let every_copy = plan.fully_selected_groups(member_counts);
         if plan.kind.removes_originals() && every_copy > 0 {
             warnings.push(every_copy_selected_warning(every_copy));
         }
@@ -330,6 +370,7 @@ impl OperationManager {
             missing,
             unsupported,
             recoverability: recoverability(&plan.kind, self.mutator.supports_recycle()),
+            revalidation: super::identity::preview_revalidation(items),
             network,
             warnings,
             items: items
@@ -1212,7 +1253,16 @@ mod tests {
         let catalog = Arc::new(Mutex::new(
             CatalogDb::open(dirs.catalog_db()).expect("catalog"),
         ));
-        (tmp, Arc::new(OperationManager::new(dirs, catalog, events)))
+        let duplicates = Arc::new(crate::duplicates::DuplicateManager::new(
+            crate::duplicates::DuplicateResourceConfig::default(),
+            dirs.clone(),
+            Arc::clone(&catalog),
+            Arc::new(crate::duplicates::NoopDuplicateEvents),
+        ));
+        (
+            tmp,
+            Arc::new(OperationManager::new(dirs, catalog, duplicates, events)),
+        )
     }
 
     /// Issue #80: `get`/`list` overlay Running while a session exists, but

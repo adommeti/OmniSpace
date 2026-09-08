@@ -118,6 +118,7 @@ export type {
   PreviewItem,
   QuarantineRootEntry,
   Recoverability,
+  Revalidation,
 } from "./dto/operations";
 export {
   ACTIVE_OPERATION_STATES,
@@ -127,6 +128,7 @@ export {
   everyCopySelectedWarning,
   fullySelectedGroups,
   isActiveOperation,
+  planGroupKey,
   removesOriginals,
 } from "./dto/operations";
 export type {

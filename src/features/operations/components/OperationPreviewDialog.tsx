@@ -19,6 +19,17 @@ const RECOVERABILITY_TEXT = {
   notRecoverable: "This cannot be undone by OmniSpace or by Windows.",
 } as const;
 
+/**
+ * What revalidation can prove on the backend's platform (issue #10). The
+ * weaker case is stated, not hidden: the user is about to authorise a change
+ * and is entitled to know what "we checked" means here.
+ */
+const REVALIDATION_TEXT = {
+  fileIdentity: "Each file is re-checked by file identity, size and time right before it changes.",
+  sizeAndTime:
+    "Each file is re-checked by size and modification time only right before it changes; a byte-identical replacement would not be detected.",
+} as const;
+
 const TONE_TO_SEVERITY: Record<string, ConfirmSeverity> = {
   neutral: "neutral",
   caution: "neutral",
@@ -122,6 +133,8 @@ export function OperationPreviewDialog({
             </>
           )}
         </dl>
+
+        <p className="text-muted-foreground text-xs">{REVALIDATION_TEXT[preview.revalidation]}</p>
 
         {preview.warnings.length > 0 && (
           <ul className="flex flex-col gap-1.5" aria-label="Warnings">

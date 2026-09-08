@@ -262,6 +262,25 @@ Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' `
 Ok 'enabled for Windows and for git'
 
 # ---------------------------------------------------------------------------
+# Service recovery. The runner's Windows Service Control Manager entry has no
+# failure actions configured out of the box, so a crash or a runner that loses
+# contact with GitHub just stays stopped. `sc.exe failure` sets three restart
+# actions with a one-minute delay each and a counter that resets after a day;
+# `failureflag` makes a non-zero exit count as a failure too, not just a crash
+# -- without it only a crash triggers the actions above.
+# ---------------------------------------------------------------------------
+if ($svc) {
+  Say 'Service recovery (restart after a crash or a lost connection)'
+  & sc.exe failure $svc.Name reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+  if ($LASTEXITCODE -ne 0) { Die "sc.exe failure failed (exit $LASTEXITCODE)" }
+  & sc.exe failureflag $svc.Name 1 | Out-Null
+  if ($LASTEXITCODE -ne 0) { Die "sc.exe failureflag failed (exit $LASTEXITCODE)" }
+  Ok 'restart 60s after each of three failures; counter resets after a day'
+} else {
+  Note 'no actions.runner.* service; run config.cmd --runasservice first, then re-run this script'
+}
+
+# ---------------------------------------------------------------------------
 # Persistent build cache. `actions/checkout` runs `git clean -ffdx` on a
 # workspace it finds already there, so an in-workspace target/ does not survive
 # to the next run; parked here it does, and the build goes incremental.
@@ -309,6 +328,12 @@ if ((Test-Path $vswhere) -and (& $vswhere -latest -products '*' -requires Micros
   Ok "MSVC $(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion)"
 } else {
   $fail += 'the MSVC C++ workload is not installed; cargo will fail at link time'
+}
+
+if ($svc) {
+  $q = (& sc.exe qfailure $svc.Name) -join "`n"
+  if ($q -notmatch 'RESTART') { $fail += 'service recovery actions are not set' }
+  else { Ok 'service recovery: restart' }
 }
 
 if ($fail) {

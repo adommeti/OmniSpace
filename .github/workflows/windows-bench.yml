@@ -1,0 +1,143 @@
+# Windows performance numbers, on a schedule instead of every pull request.
+#
+# TEST_STRATEGY.md §5 says "do not write brittle absolute speed assertions on
+# shared CI. Use regression thresholds or dedicated benchmark jobs." — this is
+# that dedicated job. It runs on one self-hosted machine, competes for the same
+# runner as `Windows build` and `Windows Release`, and a bad reading blocks
+# nothing: it is manual dispatch or a weekly cron, never a pull-request check.
+#
+# What it does NOT measure: `query_bench` still drives the in-process synthetic
+# fixture generator (`omnispace_lib::fixtures`), not a real directory tree —
+# there is no Win32 enumeration, no owner lookup, no SMB round trip here. What
+# is new relative to every other benchmark number in this repo is that the
+# SQLite database now lives on NTFS instead of ext4/APFS, so this narrows
+# "NTFS" to "NTFS as a SQLite backing store", nothing more. See
+# `docs/BENCHMARKS.md` for what is and is not covered.
+name: Windows benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      fixture_files:
+        description: Files in the synthetic fixture (query_bench's positional arg; 1920000 files = the 2,000,001-row fixture in docs/BENCHMARKS.md)
+        type: string
+        default: "1920000"
+      threshold_pct:
+        description: p50 regression threshold (percent) for bench_compare
+        type: string
+        default: "20"
+  schedule:
+    # Sunday 03:00 UTC -- the runner is otherwise idle.
+    - cron: "0 3 * * 0"
+
+# One at a time against itself. `Windows build` and `Windows Release` have
+# their own groups on the same machine, so this does not serialise against
+# them -- a benchmark run overlapping a PR build shares the CPU and is noisy;
+# see docs/BENCHMARKS.md "Regression tracking".
+concurrency:
+  group: windows-bench
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  bench:
+    name: query_bench on NTFS
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- toolchain (copied from ci.yml's `windows` job) --------------------
+      - name: Resolve pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(grep -E '^[[:space:]]*channel[[:space:]]*=' rust-toolchain.toml \
+            | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$channel" ]; then
+            echo "rust-toolchain.toml has no channel entry" >&2
+            exit 1
+          fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
+      # Same reasoning as ci.yml: a Git Bash `$HOME` is an MSYS path
+      # (/c/Users/...), and cargo is a native Windows binary that would treat
+      # it as a relative directory.
+      - name: Park the Rust build cache outside the workspace
+        shell: pwsh
+        run: |
+          $dir = "$env:USERPROFILE\.cache\omnispace\cargo-target"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "CARGO_TARGET_DIR=$dir"
+      - name: Confirm the pinned toolchain is the one running
+        shell: bash
+        run: |
+          expected='${{ steps.rust-toolchain.outputs.channel }}'
+          actual=$(rustc --version | cut -d' ' -f2)
+          if [ "$actual" != "$expected" ]; then
+            echo "rust-toolchain.toml pins $expected but rustc is $actual" >&2
+            exit 1
+          fi
+          echo "rustc $actual (pinned $expected)"
+
+      # Same "park outside the workspace" reasoning as CARGO_TARGET_DIR, and
+      # for the same `git clean -ffdx` risk (see ci.yml). Parking it here also
+      # means it is REUSED between runs on a fresh checkout, so the four
+      # fixture-build measurements (ingest throughput, RSS after build, etc.)
+      # only appear the first time this workflow runs on a given runner --
+      # bench_compare reports them as missing on later runs, not as failed.
+      - name: Keep the fixture database outside the workspace
+        shell: pwsh
+        run: |
+          $dir = "$env:USERPROFILE\.cache\omnispace\bench-fixtures"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "OMNISPACE_BENCH_DIR=$dir"
+
+      # `--release` reuses the same release artifacts query_bench already
+      # built instead of paying for a second, debug, compile of the whole
+      # library just to run bench_compare.
+      #
+      # Paths below are relative (`../bench-report/...`), not
+      # `${{ github.workspace }}/...`, on purpose: Git Bash rewrites
+      # unix-absolute paths before handing them to a native Windows binary,
+      # but a relative path passes through untouched.
+      - name: Run query_bench and write the JSON report
+        shell: bash
+        working-directory: src-tauri
+        env:
+          OMNISPACE_BENCH_JSON: ../bench-report/windows-x64.json
+        run: |
+          mkdir -p ../bench-report
+          files='${{ inputs.fixture_files || '1920000' }}'
+          cargo run --release --example query_bench -- "$files"
+          test -s ../bench-report/windows-x64.json
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: bench-windows-x64-${{ github.sha }}
+          path: bench-report/
+          if-no-files-found: error
+          retention-days: 90
+
+      # No baseline committed yet -> print a notice and succeed; see
+      # docs/BENCHMARKS.md "Regression tracking" for how to promote this run's
+      # artifact into that baseline.
+      - name: Compare against the committed baseline
+        shell: bash
+        working-directory: src-tauri
+        run: |
+          baseline=../docs/bench-baselines/windows-x64.json
+          if [ ! -f "$baseline" ]; then
+            echo "No Windows baseline is committed yet ($baseline)." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Download this run's bench-report artifact, review it, and commit it to that path to make the next run a comparison." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          threshold='${{ inputs.threshold_pct || '20' }}'
+          cargo run --release --example bench_compare -- "$baseline" ../bench-report/windows-x64.json --threshold-pct "$threshold"

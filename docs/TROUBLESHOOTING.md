@@ -177,11 +177,13 @@ then size and modification time, immediately before it is touched. A file
 modified between the scan and the operation is skipped rather than acted on
 with stale information. Re-scan and retry.
 
-### File operations are unavailable for a scan
+### An operation on an imported scan skipped everything
 
-Imported scans are offline snapshots of another machine's filesystem, so
-file operations are disabled for them. Duplicate analysis still works — it
-only reads. Rescan the location to lift the block.
+An imported scan records the origin machine's paths, and they are not
+re-rooted to this one. On a different machine, every item in it revalidates
+as missing and is skipped — the preview says so before anything runs. To act
+on the files themselves, rescan the location on this machine and operate on
+that scan instead.
 
 ### I need to undo an operation
 

@@ -80,16 +80,16 @@ describe("selection functions", () => {
     expect(isFullySelected(sel, 1)).toBe(true);
     expect(isFullySelected(sel, 7)).toBe(false);
     expect(isFullySelected(sel, 99)).toBe(false);
-    expect(toPlanGroups(sel)).toEqual([
+    expect(toPlanGroups(sel, "run-1")).toEqual([
       {
+        runId: "run-1",
         groupId: 1,
-        memberCount: 2,
         items: [
           { scanId: "s", nodeId: 1 },
           { scanId: "s", nodeId: 2 },
         ],
       },
-      { groupId: 7, memberCount: 4, items: [{ scanId: "s", nodeId: 3 }] },
+      { runId: "run-1", groupId: 7, items: [{ scanId: "s", nodeId: 3 }] },
     ]);
   });
 

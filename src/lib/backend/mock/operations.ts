@@ -2,6 +2,7 @@ import type {
   CollisionPolicy,
   ItemIssue,
   ItemOutcome,
+  ObjectType,
   OperationCapabilities,
   OperationEvent,
   OperationItemRecord,
@@ -15,12 +16,14 @@ import type {
   PageRequest,
   PreviewItem,
   Recoverability,
+  Revalidation,
   VolumeKind,
 } from "@/lib/tauri";
 import {
   AppErrorException,
   everyCopySelectedWarning,
   fullySelectedGroups,
+  planGroupKey,
   removesOriginals,
 } from "@/lib/tauri";
 import { isSameOrInside, recycleBinFor, shareOf } from "@/lib/validation/paths";
@@ -36,11 +39,15 @@ export interface MockOperationSource {
     name: string;
     size: number;
     isDirectory: boolean;
+    objectType: ObjectType;
     relative: string;
+    hasIdentity: boolean;
   }[];
   markScansStale(scanIds: string[], at: number): void;
   /** Drive-type answer for one letter, mirroring `recycle::platform_drive_kind`. */
   driveKind(letter: string): VolumeKind;
+  /** Throws Error(code) like the duplicates engine: DUPLICATE_RUN_NOT_FOUND | DUPLICATE_GROUP_NOT_FOUND. */
+  groupMemberCount(runId: string, groupId: number): number;
 }
 
 interface ResolvedItem {
@@ -50,7 +57,9 @@ interface ResolvedItem {
   name: string;
   size: number;
   isDirectory: boolean;
+  objectType: ObjectType;
   relative: string;
+  hasIdentity: boolean;
   destinationPath: string | null;
   issue: ItemIssue | null;
 }
@@ -77,6 +86,37 @@ const MAX_PREPARED = 8;
 const MAX_GROUP_REFS = 10_000;
 /** Rust twin: MAX_ITEMS_PER_OPERATION in src-tauri/src/operations/plan.rs. */
 const MAX_ITEMS = 10_000;
+
+/**
+ * The mock impersonates the shipping Windows product -- drive letters,
+ * `C:\\`/UNC paths, a Recycle Bin, `platform: "windows"` in diagnostics -- so
+ * it reports the Windows answer, not the answer for the Mac or Linux box the
+ * dev build is running on. Rust twin: `revalidation_strength()` in
+ * src-tauri/src/operations/identity.rs, which yields `sizeAndTime` off
+ * Windows (issue #10).
+ */
+const PLATFORM_REVALIDATION: Revalidation = "fileIdentity";
+
+/**
+ * What this specific preview can promise, not just what the platform is
+ * capable of: a Quick-profile scan (or Custom with the identity toggle off)
+ * leaves a file node without `fileIdentity`, and the real revalidation
+ * compares identity only when the scan row also recorded one. Filtered on
+ * `objectType === "file"`, not `!isDirectory`: a reparse point (junction)
+ * always carries `hasIdentity: false` in the mock seed, and counting it here
+ * would downgrade the preview even though `revalidate` never checks its
+ * identity. Rust twin: `preview_revalidation` in
+ * src-tauri/src/operations/identity.rs, which filters on
+ * `ObjectType::File`.
+ */
+function previewRevalidation(items: ResolvedItem[]): Revalidation {
+  const everyFileHasIdentity = items
+    .filter((i) => i.objectType === "file")
+    .every((i) => i.hasIdentity);
+  return PLATFORM_REVALIDATION === "fileIdentity" && everyFileHasIdentity
+    ? "fileIdentity"
+    : "sizeAndTime";
+}
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -194,6 +234,14 @@ export class MockOperationEngine {
         `At most ${MAX_GROUP_REFS} duplicate group members in one operation`,
       );
     }
+    for (const group of groups) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(group.runId)) {
+        refuse(
+          "INVALID_DUPLICATE_RUN_ID",
+          "Run id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
+        );
+      }
+    }
     const seen = new Set<string>();
     for (const item of plan.items) {
       const key = `${item.scanId}:${item.nodeId}`;
@@ -260,17 +308,20 @@ export class MockOperationEngine {
           name: node.name,
           size: node.size,
           isDirectory: node.isDirectory,
+          objectType: node.objectType,
           relative: node.relative,
+          hasIdentity: node.hasIdentity,
           destinationPath,
           issue,
         });
       }
     }
     if (items.length === 0) throw new Error("NODE_NOT_FOUND");
+    const memberCounts = this.groupMemberCounts(plan);
 
     this.counter += 1;
     const operationId = `op-${now.toString(16)}-${this.counter}`;
-    const preview = this.describe(operationId, plan, items);
+    const preview = this.describe(operationId, plan, items, memberCounts);
     this.prepared.push({ operationId, plan, items, preview });
     while (this.prepared.length > MAX_PREPARED) this.prepared.shift();
     return preview;
@@ -498,10 +549,34 @@ export class MockOperationEngine {
     }
   }
 
+  /**
+   * True member count for every (run, group) the plan names. Rust twin:
+   * `OperationManager::group_member_counts` in src-tauri/src/operations/service.rs.
+   */
+  private groupMemberCounts(plan: OperationPlan): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const group of plan.groups ?? []) {
+      const key = planGroupKey(group);
+      if (counts.has(key)) continue;
+      try {
+        counts.set(key, this.source.groupMemberCount(group.runId, group.groupId));
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (code === "DUPLICATE_RUN_NOT_FOUND") refuse(code, "No such duplicate run");
+        if (code === "DUPLICATE_GROUP_NOT_FOUND") {
+          refuse(code, "No such duplicate group in this run");
+        }
+        throw error;
+      }
+    }
+    return counts;
+  }
+
   private describe(
     operationId: string,
     plan: OperationPlan,
     items: ResolvedItem[],
+    memberCounts: ReadonlyMap<string, number>,
   ): OperationPreview {
     const collisions = items.filter((i) => i.issue === "collision").length;
     const unsupported = items.filter((i) => i.issue === "unsupported").length;
@@ -530,7 +605,7 @@ export class MockOperationEngine {
     if (unsupported > 0) {
       warnings.push(`${unsupported} item(s) cannot take part in this operation`);
     }
-    const everyCopy = fullySelectedGroups(plan);
+    const everyCopy = fullySelectedGroups(plan, memberCounts);
     if (removesOriginals(plan.kind.kind) && everyCopy > 0) {
       warnings.push(everyCopySelectedWarning(everyCopy));
     }
@@ -548,6 +623,7 @@ export class MockOperationEngine {
       missing: 0,
       unsupported,
       recoverability: recoverabilityOf(plan.kind.kind),
+      revalidation: previewRevalidation(items),
       network,
       warnings,
       items: items.slice(0, 200).map((i): PreviewItem => ({

@@ -185,31 +185,6 @@ describe("selection action bar", () => {
     backend.dispose();
   });
 
-  it("keeps the summary but swaps the actions for the explanation when blocked", async () => {
-    const backend = mock();
-    renderWithProviders(
-      <SelectionOperations
-        items={[{ scanId: "scan-imported-01", nodeId: 1 }]}
-        initiatedBy="test"
-        disabledReason="it's an offline snapshot"
-      />,
-      backend,
-    );
-    const bar = screen.getByRole("region", { name: "Selection actions" });
-    expect(within(bar).getByText("1 selected")).toBeVisible();
-    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
-    // The announcer is the only live region here -- the explanation itself
-    // is plain text, since the announcer already covers the appearance.
-    expect(within(bar).getAllByRole("status")).toHaveLength(1);
-    expect(within(bar).getByText(/offline snapshot/i)).toBeInTheDocument();
-    // A blocked selection gets a different announcement -- there is nothing
-    // to act on, so "available" would be misleading.
-    expect(await within(bar).findByRole("status")).toHaveTextContent(
-      "Selection actions unavailable for this selection.",
-    );
-    backend.dispose();
-  });
-
   it("stays mounted, with Clear enabled and actions disabled, when the selection is off the current page", () => {
     const backend = mock();
     const onClear = vi.fn();
@@ -227,7 +202,7 @@ describe("selection action bar", () => {
     backend.dispose();
   });
 
-  it("announces the bar's appearance exactly once, even as the selection and blocked state change underneath it", async () => {
+  it("announces the bar's appearance exactly once, even as the selection changes underneath it", async () => {
     const backend = mock();
     const { rerender } = renderBar(
       <SelectionOperations
@@ -247,7 +222,6 @@ describe("selection action bar", () => {
           { scanId: "scan-completed-01", nodeId: 2 },
         ]}
         initiatedBy="test"
-        disabledReason="it's an offline snapshot"
       />,
     );
     rerender(
