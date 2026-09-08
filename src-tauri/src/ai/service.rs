@@ -87,7 +87,9 @@ pub struct AiService {
     provider: Arc<dyn AiProvider>,
     cache: Mutex<Option<ModelCache>>,
     /// Cancellation handle for the in-flight provider call, so the UI can stop
-    /// a slow "test connection" instead of waiting out the timeout.
+    /// a slow "test connection" or a pending answer while it waits for the
+    /// provider's headers or its next frame, instead of waiting out the
+    /// timeout.
     current: Mutex<Option<CancelToken>>,
 }
 

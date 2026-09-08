@@ -173,6 +173,8 @@ export {
   isChipView,
   MASKED_API_KEY,
   MAX_API_KEY_LENGTH,
+  MAX_HISTORY_TURN_LENGTH,
+  MAX_HISTORY_TURNS,
   MAX_QUESTION_LENGTH,
   secretStorageLabel,
 } from "./dto/ai";
