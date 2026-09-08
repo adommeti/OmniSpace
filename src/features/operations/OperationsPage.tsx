@@ -70,6 +70,11 @@ export function OperationsPage() {
               operation={operation}
               cancelPending={cancel.isPending}
               onCancel={(id) => cancel.mutate(id)}
+              cancelError={
+                cancel.isError && cancel.variables === operation.operationId
+                  ? toAppError(cancel.error)
+                  : null
+              }
             />
           ))}
         </div>
@@ -84,6 +89,11 @@ export function OperationsPage() {
           operations={operations}
           deletePending={remove.isPending}
           onDelete={(id) => remove.mutate(id)}
+          deleteError={
+            remove.isError && remove.variables !== undefined
+              ? { operationId: remove.variables, error: toAppError(remove.error) }
+              : null
+          }
         />
       )}
     </div>

@@ -6,7 +6,7 @@ import { StatusBadge, type StatusTone } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { formatBytes } from "@/lib/formatting/bytes";
 import { formatCount } from "@/lib/formatting/number";
-import type { DuplicatePhase, DuplicateRun, DuplicateRunState } from "@/lib/tauri";
+import type { AppError, DuplicatePhase, DuplicateRun, DuplicateRunState } from "@/lib/tauri";
 import { isActiveDuplicateRun } from "@/lib/tauri";
 
 const PHASE_LABELS: Record<DuplicatePhase, string> = {
@@ -38,6 +38,7 @@ interface RunProgressProps {
   onCancel: () => void;
   onDelete: () => void;
   busy: boolean;
+  actionError?: AppError | null;
 }
 
 /**
@@ -45,7 +46,13 @@ interface RunProgressProps {
  * "Recoverable" is deliberate wording: the app reports what could be freed, it
  * does not propose deleting anything.
  */
-export function RunProgress({ run, onCancel, onDelete, busy }: RunProgressProps) {
+export function RunProgress({
+  run,
+  onCancel,
+  onDelete,
+  busy,
+  actionError = null,
+}: RunProgressProps) {
   const active = isActiveDuplicateRun(run);
   const label = STATE_LABELS[run.state];
   const percent =
@@ -89,6 +96,12 @@ export function RunProgress({ run, onCancel, onDelete, busy }: RunProgressProps)
       {run.failure && (
         <p role="alert" className="text-destructive text-xs">
           {run.failure.message}
+        </p>
+      )}
+
+      {actionError && (
+        <p role="alert" className="text-destructive text-xs">
+          {actionError.message}
         </p>
       )}
 

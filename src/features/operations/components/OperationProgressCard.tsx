@@ -5,7 +5,7 @@ import { ProgressRow } from "@/components/progress-row";
 import { Button } from "@/components/ui/button";
 import { formatBytes } from "@/lib/formatting/bytes";
 import { formatCount } from "@/lib/formatting/number";
-import type { OperationRecord } from "@/lib/tauri";
+import type { AppError, OperationRecord } from "@/lib/tauri";
 import { OPERATION_LABELS, isActiveOperation } from "@/lib/tauri";
 
 import { OperationStateBadge } from "./OperationStateBadge";
@@ -14,6 +14,7 @@ interface OperationProgressCardProps {
   operation: OperationRecord;
   onCancel?: (operationId: string) => void;
   cancelPending?: boolean;
+  cancelError?: AppError | null;
 }
 
 /** Live view of one batch: what it is doing and what it has decided so far. */
@@ -21,6 +22,7 @@ export function OperationProgressCard({
   operation,
   onCancel,
   cancelPending = false,
+  cancelError = null,
 }: OperationProgressCardProps) {
   const active = isActiveOperation(operation.state);
   const percent =
@@ -51,6 +53,12 @@ export function OperationProgressCard({
           </Button>
         )}
       </div>
+
+      {cancelError && (
+        <p role="alert" className="text-destructive text-xs">
+          {cancelError.message}
+        </p>
+      )}
 
       <ProgressRow
         label={`${OPERATION_LABELS[operation.kind.kind]} progress`}

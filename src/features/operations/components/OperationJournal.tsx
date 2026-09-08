@@ -6,8 +6,8 @@ import { Button } from "@/components/ui/button";
 import { formatBytes } from "@/lib/formatting/bytes";
 import { formatDateTime } from "@/lib/formatting/date";
 import { formatCount } from "@/lib/formatting/number";
-import type { OperationRecord } from "@/lib/tauri";
-import { OPERATION_LABELS } from "@/lib/tauri";
+import type { AppError, OperationRecord } from "@/lib/tauri";
+import { OPERATION_LABELS, isActiveOperation } from "@/lib/tauri";
 
 import { OperationItemsTable } from "./OperationItemsTable";
 import { OperationStateBadge } from "./OperationStateBadge";
@@ -16,6 +16,7 @@ interface OperationJournalProps {
   operations: readonly OperationRecord[];
   onDelete?: (operationId: string) => void;
   deletePending?: boolean;
+  deleteError?: { operationId: string; error: AppError } | null;
 }
 
 /**
@@ -26,6 +27,7 @@ export function OperationJournal({
   operations,
   onDelete,
   deletePending = false,
+  deleteError = null,
 }: OperationJournalProps) {
   const [expanded, setExpanded] = useState<string | null>(null);
 
@@ -112,7 +114,7 @@ export function OperationJournal({
                     </div>
                   </td>
                   <td className="px-1">
-                    {onDelete && (
+                    {onDelete && !isActiveOperation(operation.state) && (
                       <Button
                         variant="ghost"
                         size="icon"
@@ -126,6 +128,15 @@ export function OperationJournal({
                     )}
                   </td>
                 </tr>
+                {deleteError?.operationId === operation.operationId && (
+                  <tr>
+                    <td colSpan={8} className="px-3 py-2">
+                      <p role="alert" className="text-destructive text-xs">
+                        {deleteError.error.message}
+                      </p>
+                    </td>
+                  </tr>
+                )}
                 {open && (
                   <tr>
                     <td colSpan={8} className="bg-muted/30 px-3 py-3">
