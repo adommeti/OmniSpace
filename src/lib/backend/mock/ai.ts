@@ -18,6 +18,11 @@ import { AppErrorException, MAX_HISTORY_TURN_LENGTH, MAX_QUESTION_LENGTH } from 
  * rules — same error codes, same validation, same "status never carries the
  * key" guarantee.
  *
+ * Validation runs in the same order as `commands::ai::chat` + `AiService::ask`:
+ * question length and history length are refused before `started` (no
+ * event), then switch, empty question, credentials — each with a `failed`
+ * event.
+ *
  * The key lives in a module-private variable for the lifetime of the engine and
  * is never handed to `KeyValueStorage`: the mock must not be the reason a
  * secret ends up in `localStorage` (PRD FR-1102).
@@ -280,8 +285,14 @@ export class MockAiEngine {
   chat(request: AiChatRequest, emit: (event: AiEvent) => void): AnalystAnswer {
     const requestId = request.requestId;
 
-    // Mirrors commands::ai::chat: refused before `started`, so no event is
-    // published.
+    // Mirrors `commands::ai::chat`: these two are refused before `started`, so
+    // nothing is published on the event channel for them. Length is counted in
+    // code points on the untrimmed question, like Rust's `chars().count()`.
+    if (Array.from(request.question).length > MAX_QUESTION_LENGTH) {
+      throw new AppErrorException(
+        validationError("AI_QUESTION_TOO_LONG", "That question is too long to send."),
+      );
+    }
     if (
       (request.history ?? []).some(
         (turn) => Array.from(turn.content).length > MAX_HISTORY_TURN_LENGTH,
@@ -299,15 +310,13 @@ export class MockAiEngine {
       throw new AppErrorException(error);
     };
 
+    // Mirrors `AiService::ask`: switch, then empty question, then credentials.
+    if (!this.#enabled) {
+      return fail(aiError("AI_DISABLED", "The AI analyst is switched off in Settings."));
+    }
     const question = request.question.trim();
     if (!question) {
       return fail(aiError("AI_EMPTY_QUESTION", "Ask a question first."));
-    }
-    if (question.length > MAX_QUESTION_LENGTH) {
-      return fail(validationError("AI_QUESTION_TOO_LONG", "That question is too long to send."));
-    }
-    if (!this.#enabled) {
-      return fail(aiError("AI_DISABLED", "The AI analyst is switched off in Settings."));
     }
     try {
       this.#requireConfigured();

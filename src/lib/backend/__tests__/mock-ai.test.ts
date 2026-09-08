@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { AppErrorException, MAX_HISTORY_TURN_LENGTH } from "@/lib/tauri";
+import { AppErrorException, MAX_HISTORY_TURN_LENGTH, MAX_QUESTION_LENGTH } from "@/lib/tauri";
 
 import { createMockBackend } from "../mock";
 import { memoryStorage } from "../mock/storage";
@@ -211,9 +211,60 @@ describe("mock backend: AI analyst", () => {
 
     await expect(
       backend.sendAiChat({ requestId: "r5", question: "anything", scanId }),
-    ).rejects.toBeInstanceOf(AppErrorException);
+    ).rejects.toMatchObject({ error: { code: "AI_DISABLED" } });
     off();
-    expect(events.at(-1)!.kind).toBe("failed");
+    expect(events.map((e) => e.kind)).toEqual(["started", "failed"]);
+  });
+
+  it("rejects an over-long question before `started`, emitting nothing, like the Rust command", async () => {
+    const { backend, scanId } = await analyst();
+    const { events, off } = collect(backend);
+    await expect(
+      backend.sendAiChat({
+        requestId: "r8",
+        question: "x".repeat(MAX_QUESTION_LENGTH + 1),
+        scanId,
+      }),
+    ).rejects.toMatchObject({ error: { code: "AI_QUESTION_TOO_LONG", category: "validation" } });
+    off();
+    expect(events).toHaveLength(0);
+  });
+
+  it("counts the question in code points, untrimmed, like `chars().count()`", async () => {
+    const { backend, scanId } = await analyst();
+    // 3 000 astral characters are 6 000 UTF-16 units but only 3 000 chars: accepted by Rust.
+    await expect(
+      backend.sendAiChat({ requestId: "r9", question: "😀".repeat(3_000), scanId }),
+    ).resolves.toBeDefined();
+    // Trailing whitespace counts: 4 000 chars plus one space is refused.
+    await expect(
+      backend.sendAiChat({
+        requestId: "r10",
+        question: `${"x".repeat(MAX_QUESTION_LENGTH)} `,
+        scanId,
+      }),
+    ).rejects.toMatchObject({ error: { code: "AI_QUESTION_TOO_LONG" } });
+  });
+
+  it("checks the switch before the empty question, like the Rust analyst", async () => {
+    const { backend, scanId } = await analyst();
+    await backend.updateAiSettings({ enabled: false });
+    const { events, off } = collect(backend);
+    await expect(
+      backend.sendAiChat({ requestId: "r11", question: "   ", scanId }),
+    ).rejects.toMatchObject({ error: { code: "AI_DISABLED" } });
+    off();
+    expect(events.map((e) => e.kind)).toEqual(["started", "failed"]);
+  });
+
+  it("refuses an empty question after `started`, then `failed`", async () => {
+    const { backend, scanId } = await analyst();
+    const { events, off } = collect(backend);
+    await expect(
+      backend.sendAiChat({ requestId: "r12", question: "   ", scanId }),
+    ).rejects.toMatchObject({ error: { code: "AI_EMPTY_QUESTION" } });
+    off();
+    expect(events.map((e) => e.kind)).toEqual(["started", "failed"]);
   });
 
   it("rejects an oversized history turn with the Rust code and emits nothing", async () => {
