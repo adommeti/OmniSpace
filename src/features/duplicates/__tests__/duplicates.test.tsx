@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import {
+  AppErrorException,
   DEFAULT_DUPLICATE_CONFIG,
   isActiveDuplicateRun,
   MAX_PAGE_SIZE,
@@ -381,5 +382,51 @@ describe("duplicates workspace", () => {
       timeout: 4000,
     });
     expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+  });
+
+  it("shows why Cancel was refused", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    await startWithNoMinimum(user, setup);
+    await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
+    backend.cancelDuplicateRun = vi.fn().mockRejectedValue(
+      new AppErrorException({
+        code: "DUPLICATE_RUN_NOT_FOUND",
+        category: "validation",
+        message: "That duplicate analysis does not exist.",
+        retryable: false,
+      }),
+    );
+    const status = await screen.findByRole("region", { name: /running/i });
+    await user.click(within(status).getByRole("button", { name: "Cancel" }));
+    expect(
+      await within(status).findByText("That duplicate analysis does not exist."),
+    ).toHaveAttribute("role", "alert");
+  });
+
+  it("shows why Delete analysis was refused and keeps the run on screen", async () => {
+    const { backend } = recording(mock());
+    const user = userEvent.setup();
+    renderApp(backend, "#/duplicates");
+    const setup = await screen.findByRole("region", { name: "New analysis" });
+    await startWithNoMinimum(user, setup);
+    await waitFor(async () => expect((await backend.listDuplicateRuns()).length).toBe(1));
+    await finishRun(backend);
+    backend.deleteDuplicateRun = vi.fn().mockRejectedValue(
+      new AppErrorException({
+        code: "DUPLICATE_RUN_ACTIVE",
+        category: "validation",
+        message: "Cancel the analysis before deleting it.",
+        retryable: false,
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "Delete analysis" }));
+    expect(await screen.findByText("Cancel the analysis before deleting it.")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.getByRole("button", { name: "Delete analysis" })).toBeEnabled();
   });
 });

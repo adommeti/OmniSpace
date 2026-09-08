@@ -290,6 +290,70 @@ describe("file operations", () => {
     backend.dispose();
   });
 
+  it("shows why Stop was refused, next to the running batch", async () => {
+    const backend = mock();
+    const items = await selection(backend, 3);
+    const preview = await backend.previewOperation({
+      kind: { kind: "copy", destination: "D:\\out" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test selection",
+    });
+    await backend.executeOperation(preview.operationId); // tickMs: null => stays running until ticked
+    backend.cancelOperation = vi.fn().mockRejectedValue(
+      new AppErrorException({
+        code: "OPERATION_NOT_RUNNING",
+        category: "validation",
+        message: "That operation is not running.",
+        retryable: false,
+      }),
+    );
+    const user = userEvent.setup();
+    renderApp(backend, "#/operations");
+    const card = await screen.findByRole("region", { name: /copy progress/i });
+    // The running row offers no Remove: the OPERATION_RUNNING path is not reachable from the UI.
+    const journal = await screen.findByRole("table", { name: /file operation journal/i });
+    expect(within(journal).queryByRole("button", { name: /remove journal entry/i })).toBeNull();
+    await user.click(within(card).getByRole("button", { name: /stop/i }));
+    expect(await within(card).findByRole("alert")).toHaveTextContent(/not running/i);
+    expect(backend.cancelOperation).toHaveBeenCalledWith(preview.operationId);
+    backend.dispose();
+  });
+
+  it("shows why a journal entry could not be removed, on that row", async () => {
+    const backend = mock();
+    const items = await selection(backend, 3);
+    const preview = await backend.previewOperation({
+      kind: { kind: "copy", destination: "D:\\out" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test selection",
+    });
+    await backend.executeOperation(preview.operationId);
+    for (let i = 0; i < 200; i += 1) {
+      const record = await backend.getOperation(preview.operationId);
+      if (record.state !== "running") break;
+      backend.tick(5);
+    }
+    backend.deleteOperation = vi.fn().mockRejectedValue(
+      new AppErrorException({
+        code: "OPERATION_NOT_FOUND",
+        category: "validation",
+        message: "That operation is not in the journal.",
+        retryable: false,
+      }),
+    );
+    const user = userEvent.setup();
+    renderApp(backend, "#/operations");
+    const journal = await screen.findByRole("table", { name: /file operation journal/i });
+    await user.click(
+      within(journal).getByRole("button", { name: /remove journal entry for copy/i }),
+    );
+    expect(await within(journal).findByRole("alert")).toHaveTextContent(/not in the journal/i);
+    expect(within(journal).getByText("Copy")).toBeVisible(); // row stays
+    backend.dispose();
+  });
+
   it("says when a move left both the copy and the original behind", async () => {
     const backend = mock();
     const message = "Copied to D:\\out\\a.bin but the original at C:\\a.bin could not be removed";
