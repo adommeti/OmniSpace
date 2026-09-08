@@ -197,6 +197,12 @@ impl<F: PrivilegedFs> Executor<F> {
             Ok(resolved) => resolved,
             Err(result) => return result,
         };
+        if source.is_same_object(&self.root) {
+            return refused(
+                RefusalCode::OutsideRoot,
+                "the elevated root itself is never a target",
+            );
+        }
         let destination = match self.admit(dest_dir) {
             Ok(resolved) => resolved,
             Err(result) => return result,
@@ -427,6 +433,50 @@ mod tests {
             },
         ] {
             assert_eq!(refusal(&executor.run(&op)), RefusalCode::OutsideRoot);
+        }
+    }
+
+    /// The same identity refusal for the two verbs that take a destination.
+    /// `is_within_root` admits the root by design, so containment alone would
+    /// let `move` or `copy` be asked of the pinned directory itself.
+    #[cfg(feature = "elevated-writes")]
+    #[test]
+    fn the_root_itself_is_never_moved_or_copied() {
+        let executor = write_executor();
+        for op in [
+            Op::Move {
+                path: r"C:\Users\bob".into(),
+                dest_dir: r"C:\Users\bob\docs".into(),
+                dest_name: "x".into(),
+            },
+            Op::Copy {
+                path: r"C:\Users\bob".into(),
+                dest_dir: r"C:\Users\bob\docs".into(),
+                dest_name: "x".into(),
+            },
+        ] {
+            assert_eq!(refusal(&executor.run(&op)), RefusalCode::OutsideRoot);
+        }
+    }
+
+    /// The root as *destination* is the ordinary case and stays admitted.
+    #[cfg(feature = "elevated-writes")]
+    #[test]
+    fn the_root_is_a_legitimate_destination_directory() {
+        let executor = write_executor();
+        for op in [
+            Op::Move {
+                path: r"C:\Users\bob\a.txt".into(),
+                dest_dir: r"C:\Users\bob".into(),
+                dest_name: "b.txt".into(),
+            },
+            Op::Copy {
+                path: r"C:\Users\bob\a.txt".into(),
+                dest_dir: r"C:\Users\bob".into(),
+                dest_name: "b.txt".into(),
+            },
+        ] {
+            assert_eq!(executor.run(&op), OpResult::Done);
         }
     }
 

@@ -361,13 +361,19 @@ pub fn helper_command_line(
     caller_created: u64,
 ) -> Result<String, &'static str> {
     let args = helper_arguments(pipe_name, root, op_class, caller_pid, caller_created)?;
-    // Only the root can contain a space, and it was refused above if it
-    // contained a quote, so quoting every argument uniformly is safe and needs
-    // no escaping pass.
+    // Only the root can contain a space, and a quote inside it was refused
+    // above, so wrapping in `"` is enough — with one exception. The CRT argv
+    // rule the helper's `std::env::args()` applies treats an odd run of
+    // backslashes before `"` as a literal quote, so a run that ends the
+    // value is doubled before the closing quote (`C:\Program Files\` ->
+    // `"C:\Program Files\\"`). Interior backslashes need nothing.
     Ok(args
         .iter()
         .map(|arg| match arg.split_once('=') {
-            Some((name, value)) if value.contains(' ') => format!("{name}=\"{value}\""),
+            Some((name, value)) if value.contains(' ') => {
+                let trailing = value.len() - value.trim_end_matches('\\').len();
+                format!("{name}=\"{value}{}\"", "\\".repeat(trailing))
+            }
             _ => arg.clone(),
         })
         .collect::<Vec<_>>()
@@ -936,5 +942,37 @@ mod tests {
         assert!(line.contains(r#"--root="C:\Program Files\data""#), "{line}");
         assert!(line.contains("--caller-pid=1"), "{line}");
         assert!(!line.contains(r#""--caller-pid"#), "{line}");
+    }
+
+    /// The CRT argv rule: an odd run of backslashes before `"` is a literal
+    /// quote, not a delimiter. A quoted root that ends in `\` therefore needs
+    /// that run doubled, or the helper decodes `C:\Program Files"`.
+    #[test]
+    fn a_quoted_root_ending_in_a_backslash_escapes_it_before_the_closing_quote() {
+        let line =
+            helper_command_line(&new_pipe_name(), r"C:\Program Files\", "enumerate", 1, 2).unwrap();
+        assert!(line.ends_with(r#"--root="C:\Program Files\\""#), "{line}");
+        let two = helper_command_line(&new_pipe_name(), r"C:\Program Files\\", "enumerate", 1, 2)
+            .unwrap();
+        assert!(two.ends_with(r#"--root="C:\Program Files\\\\""#), "{two}");
+    }
+
+    #[test]
+    fn a_root_without_a_trailing_backslash_is_quoted_unchanged() {
+        let line = helper_command_line(
+            &new_pipe_name(),
+            r"C:\Program Files\data",
+            "enumerate",
+            1,
+            2,
+        )
+        .unwrap();
+        assert!(
+            line.ends_with(r#"--root="C:\Program Files\data""#),
+            "{line}"
+        );
+        // Unquoted values are not touched: no space, no quote, no escaping.
+        let bare = helper_command_line(&new_pipe_name(), r"D:\data\", "enumerate", 1, 2).unwrap();
+        assert!(bare.ends_with(r"--root=D:\data\"), "{bare}");
     }
 }

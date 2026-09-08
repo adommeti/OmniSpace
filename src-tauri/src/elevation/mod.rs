@@ -235,6 +235,9 @@ impl ElevationService {
     /// [`ELEVATION_STATE_CHANNEL`]. Returns `Ok` for every outcome the user can
     /// cause — including declining — and `Err` only when no task could be
     /// created at all.
+    ///
+    /// Scan existence is checked by `commands::elevation::start` before this
+    /// is called; this service holds no catalog.
     pub fn start(&self, scan_id: ScanId, root: String, now_ms: i64) -> AppResult<ElevationTask> {
         let capabilities = self.capabilities();
         if !capabilities.supported {

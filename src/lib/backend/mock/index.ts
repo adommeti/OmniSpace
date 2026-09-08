@@ -184,25 +184,35 @@ function operationError(error: unknown): AppError {
   };
 }
 
-/** Elevation refusals carry the same codes as the Rust elevation service. */
+/** Elevation refusals carry the same codes, categories and messages as the Rust elevation service. */
 function elevationError(error: unknown): AppError {
-  const code = error instanceof Error ? error.message : "ELEVATION_NOT_SUPPORTED";
-  const messages: Record<string, string> = {
-    ELEVATION_NOT_SUPPORTED: "This build cannot request administrator rights.",
-    ELEVATION_SCAN_NOT_FOUND: "That scan does not exist.",
-    ELEVATION_ROOT_REQUIRED: "Choose the folder the elevated scan may read.",
-    ELEVATION_ALREADY_ACTIVE:
-      "One elevated task at a time; wait for it to finish or cancel it first.",
-    ELEVATION_TASK_NOT_FOUND: "That elevated task is not in the list.",
-    ELEVATION_TASK_NOT_ACTIVE: "That elevated task has already finished.",
+  const code = error instanceof Error ? error.message : "ELEVATION_UNAVAILABLE";
+  const refusals: Record<string, Pick<AppError, "category" | "message">> = {
+    ELEVATION_UNAVAILABLE: {
+      category: "internal",
+      message: "Elevated tasks are not available in this build.",
+    },
+    ELEVATION_SCAN_NOT_FOUND: { category: "validation", message: "That scan does not exist." },
+    ELEVATION_ROOT_REQUIRED: {
+      category: "validation",
+      message: "An elevated task needs the folder it is for.",
+    },
+    ELEVATION_TASK_ACTIVE: {
+      category: "validation",
+      message: "Another elevated task is already waiting for consent.",
+    },
+    ELEVATION_TASK_NOT_FOUND: { category: "validation", message: "No such elevated task." },
+    ELEVATION_PROMPT_NOT_CANCELLABLE: {
+      category: "validation",
+      message: "The Windows consent prompt can only be answered by the user.",
+    },
+    SCAN_DB_NOT_FOUND: { category: "database", message: "The scan database does not exist" },
   };
-  return {
-    code,
-    // Refusing to elevate is a permission answer, not a validation failure.
-    category: code === "ELEVATION_SCAN_NOT_FOUND" ? "validation" : "permission",
-    message: messages[code] ?? "The elevated scan could not be started.",
-    retryable: false,
+  const refusal = refusals[code] ?? {
+    category: "internal" as const,
+    message: "The elevated scan could not be started.",
   };
+  return { code, ...refusal, retryable: false };
 }
 
 /** Import/export refusals carry the same codes as the Rust service. */

@@ -21,9 +21,10 @@ const ENTRIES_PER_TICK = 400;
 /** Ticks a simulated elevated read takes before it completes. */
 const TICKS_TO_COMPLETE = 3;
 
-const UNSUPPORTED_REASON =
-  "Elevated scanning is a Windows feature. This platform has no per-task elevation prompt, " +
-  "so denied folders stay denied.";
+// Verbatim copy of NON_WINDOWS_REASON in src-tauri/src/elevation/capability.rs.
+const NON_WINDOWS_REASON =
+  "Elevation is a Windows mechanism (UAC + a privileged helper). This platform has no " +
+  "supported equivalent, so OmniSpace refuses rather than approximating one.";
 
 const MOCK_HELPER_PATH = "C:\\Users\\me\\AppData\\Local\\OmniSpace\\omnispace-helper.exe";
 
@@ -58,7 +59,7 @@ export class MockElevationEngine {
     if (!this.supported) {
       return {
         supported: false,
-        reason: UNSUPPORTED_REASON,
+        reason: NON_WINDOWS_REASON,
         signed: false,
         writeVerbsEnabled: false,
         helperPath: null,
@@ -77,7 +78,10 @@ export class MockElevationEngine {
   }
 
   deniedPaths(scanId: string, limit: number): ElevationDeniedPath[] {
-    if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    // The Rust command opens the scan's own database to answer this, so an
+    // unknown scan surfaces the query service's SCAN_DB_NOT_FOUND, not an
+    // elevation-specific code.
+    if (!this.source.hasScan(scanId)) throw new Error("SCAN_DB_NOT_FOUND");
     return this.source.deniedPaths(scanId, Math.max(0, limit));
   }
 
@@ -87,10 +91,12 @@ export class MockElevationEngine {
    * `declined` — it does not throw.
    */
   start(scanId: string, root: string): ElevationTask {
-    if (!this.supported) throw new Error("ELEVATION_NOT_SUPPORTED");
+    // Order mirrors commands::elevation::start in the Rust backend: scan
+    // lookup, then capability, then root, then the active-task ceiling.
     if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    if (!this.supported) throw new Error("ELEVATION_UNAVAILABLE");
     if (root.trim().length === 0) throw new Error("ELEVATION_ROOT_REQUIRED");
-    if (this.activeTask()) throw new Error("ELEVATION_ALREADY_ACTIVE");
+    if (this.activeTask()) throw new Error("ELEVATION_TASK_ACTIVE");
 
     this.counter += 1;
     const startedAt = this.now().getTime();
@@ -120,13 +126,15 @@ export class MockElevationEngine {
   cancel(taskId: string): ElevationTask {
     const task = this.tasks.get(taskId);
     if (!task) throw new Error("ELEVATION_TASK_NOT_FOUND");
+    // A task that has already finished is left exactly as it is: no event,
+    // no state flip, and no error. Cancelling is a no-op past that point,
+    // not a retroactive edit of how the task ended.
     if (task.state !== "requesting" && task.state !== "running") {
-      throw new Error("ELEVATION_TASK_NOT_ACTIVE");
+      return { ...task };
     }
-    // Stopping a task is the user's choice, like answering "No", and nothing
-    // about it is an error. The real service refuses to cancel a task still in
-    // `requesting` (the UAC prompt is on the secure desktop); the mock has no
-    // prompt to leave on screen, so it lets that through.
+    // Mirrors ElevationService::cancel: the prompt on the secure desktop can
+    // only be answered by the user.
+    if (task.state === "requesting") throw new Error("ELEVATION_PROMPT_NOT_CANCELLABLE");
     const cancelled: ElevationTask = {
       ...task,
       state: "cancelled",
