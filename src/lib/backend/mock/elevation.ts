@@ -87,8 +87,10 @@ export class MockElevationEngine {
    * `declined` — it does not throw.
    */
   start(scanId: string, root: string): ElevationTask {
-    if (!this.supported) throw new Error("ELEVATION_NOT_SUPPORTED");
+    // Order mirrors commands::elevation::start in the Rust backend: scan
+    // lookup, then capability, then root, then the active-task ceiling.
     if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    if (!this.supported) throw new Error("ELEVATION_NOT_SUPPORTED");
     if (root.trim().length === 0) throw new Error("ELEVATION_ROOT_REQUIRED");
     if (this.activeTask()) throw new Error("ELEVATION_ALREADY_ACTIVE");
 
