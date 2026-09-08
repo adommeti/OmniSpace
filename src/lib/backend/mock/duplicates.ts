@@ -5,10 +5,18 @@ import type {
   DuplicateGroup,
   DuplicateRun,
   DuplicateRunConfig,
+  DuplicateScope,
   Page,
   PageRequest,
 } from "@/lib/tauri";
-import { MAX_PAGE_SIZE } from "@/lib/tauri";
+import { MAX_DUPLICATE_SCOPES, MAX_PAGE_SIZE } from "@/lib/tauri";
+
+/** Mirrors `is_opaque_id` in src-tauri/src/db/paths.rs. */
+const OPAQUE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isOpaqueId(id: string): boolean {
+  return OPAQUE_ID.test(id);
+}
 
 /**
  * Simulated duplicate engine for browser preview, macOS/Linux development and
@@ -29,6 +37,9 @@ export interface MockDuplicateCandidate {
 
 export interface MockDuplicateSource {
   candidates(scanId: string, nodeId: number | null, minSizeBytes: number): MockDuplicateCandidate[];
+  /** Ids of every ancestor directory of `nodeId`, root-first, including the
+   * node itself. Mirrors Rust `resolve_scopes`'s ancestor walk. */
+  ancestorIds(scanId: string, nodeId: number): number[];
 }
 
 /** Files per simulated tick, so a run takes a few frames like the real one. */
@@ -99,7 +110,43 @@ export class MockDuplicateEngine {
   }
 
   start(config: DuplicateRunConfig): DuplicateRun {
+    // Refusals here follow the same order as Rust `DuplicateRunConfig::validated`
+    // and `DuplicateManager::resolve_scopes`, so the two engines never disagree
+    // on which problem a bad config gets reported for (issues #90, #91).
     if (config.scopes.length === 0) throw new Error("NO_DUPLICATE_SCOPES");
+    if (config.scopes.length > MAX_DUPLICATE_SCOPES) throw new Error("TOO_MANY_DUPLICATE_SCOPES");
+
+    const seen: DuplicateScope[] = [];
+    for (const scope of config.scopes) {
+      const nodeId = scope.nodeId ?? null;
+      if (!isOpaqueId(scope.scanId)) throw new Error("INVALID_SCAN_ID");
+      if (seen.some((s) => s.scanId === scope.scanId && s.nodeId === nodeId)) {
+        throw new Error("DUPLICATE_SCOPE_REPEATED");
+      }
+      // A folder cannot be analysed together with the whole scan that
+      // contains it. Folder-vs-ancestor-folder overlap needs the mock's
+      // node tree and is checked below, once every scan id is known valid.
+      if (seen.some((s) => s.scanId === scope.scanId && (s.nodeId === null || nodeId === null))) {
+        throw new Error("OVERLAPPING_DUPLICATE_SCOPES");
+      }
+      seen.push({ scanId: scope.scanId, nodeId });
+    }
+    const subtrees: { scanId: string; nodeId: number; chain: number[] }[] = [];
+    for (const scope of config.scopes) {
+      if (scope.nodeId === null || scope.nodeId === undefined) continue;
+      const nodeId = scope.nodeId;
+      const chain = this.source.ancestorIds(scope.scanId, nodeId);
+      if (
+        subtrees.some(
+          (s) =>
+            s.scanId === scope.scanId && (chain.includes(s.nodeId) || s.chain.includes(nodeId)),
+        )
+      ) {
+        throw new Error("OVERLAPPING_DUPLICATE_SCOPES");
+      }
+      subtrees.push({ scanId: scope.scanId, nodeId, chain });
+    }
+
     if (this.hasActiveRuns()) throw new Error("DUPLICATE_RUN_IN_PROGRESS");
 
     this.counter += 1;

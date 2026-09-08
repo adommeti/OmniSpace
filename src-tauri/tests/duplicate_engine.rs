@@ -50,8 +50,9 @@ fn modified_ms(path: &Path) -> i64 {
     .expect("mtime fits i64")
 }
 
-/// Index a real directory into a scan database and catalog it as finished.
-fn index_tree(state: &AppState, scan_id: &str, root: &Path) -> ScanId {
+/// Write already-built records into a fresh scan database rooted at `root`,
+/// finalize it, and catalog it as finished.
+fn index_records(state: &AppState, scan_id: &str, root: &Path, records: Vec<FileRecord>) -> ScanId {
     let scan_id = ScanId::new(scan_id);
     let root_path = root.to_string_lossy().into_owned();
     let db = ScanDb::create(
@@ -71,6 +72,46 @@ fn index_tree(state: &AppState, scan_id: &str, root: &Path) -> ScanId {
     )
     .expect("create scan db");
 
+    let mut writer = ScanWriter::new(db).expect("writer");
+    writer.write_records(&records).expect("write records");
+    let db = writer
+        .finalize(ScanState::Completed, 2)
+        .expect("finalize scan");
+    let meta = db.metadata().expect("scan metadata");
+
+    state
+        .catalog
+        .lock()
+        .expect("catalog lock")
+        .upsert_scan(&CatalogScan {
+            scan_id: scan_id.clone(),
+            display_name: scan_id.to_string(),
+            display_path: meta.root_display_path.clone(),
+            target_kind: TargetKind::LocalFolder,
+            profile: ScanProfile::Standard,
+            source: ScanSource::Local,
+            state: ScanState::Completed,
+            started_at: 1,
+            completed_at: Some(2),
+            file_count: meta.file_count,
+            folder_count: meta.folder_count,
+            logical_bytes: meta.logical_bytes,
+            allocated_bytes: Some(meta.allocated_bytes),
+            error_count: 0,
+            db_file: format!("scans/{scan_id}.db"),
+            phase: None,
+            heartbeat_at: None,
+            paused_ms: 0,
+            failure: None,
+            stale_at: None,
+        })
+        .expect("catalog row");
+    scan_id
+}
+
+/// Index a real directory into a scan database and catalog it as finished.
+fn index_tree(state: &AppState, scan_id: &str, root: &Path) -> ScanId {
+    let root_path = root.to_string_lossy().into_owned();
     let mut records = vec![FileRecord {
         node_id: NodeId(1),
         parent_id: None,
@@ -123,41 +164,7 @@ fn index_tree(state: &AppState, scan_id: &str, root: &Path) -> ScanId {
         next_id += 1;
     }
 
-    let mut writer = ScanWriter::new(db).expect("writer");
-    writer.write_records(&records).expect("write records");
-    let db = writer
-        .finalize(ScanState::Completed, 2)
-        .expect("finalize scan");
-    let meta = db.metadata().expect("scan metadata");
-
-    state
-        .catalog
-        .lock()
-        .expect("catalog lock")
-        .upsert_scan(&CatalogScan {
-            scan_id: scan_id.clone(),
-            display_name: scan_id.to_string(),
-            display_path: meta.root_display_path.clone(),
-            target_kind: TargetKind::LocalFolder,
-            profile: ScanProfile::Standard,
-            source: ScanSource::Local,
-            state: ScanState::Completed,
-            started_at: 1,
-            completed_at: Some(2),
-            file_count: meta.file_count,
-            folder_count: meta.folder_count,
-            logical_bytes: meta.logical_bytes,
-            allocated_bytes: Some(meta.allocated_bytes),
-            error_count: 0,
-            db_file: format!("scans/{scan_id}.db"),
-            phase: None,
-            heartbeat_at: None,
-            paused_ms: 0,
-            failure: None,
-            stale_at: None,
-        })
-        .expect("catalog row");
-    scan_id
+    index_records(state, scan_id, root, records)
 }
 
 fn scope(scan_id: &ScanId) -> DuplicateScope {
@@ -509,6 +516,145 @@ fn unknown_scans_and_ids_are_refused_before_any_file_is_opened() {
     );
     assert!(fx.state.duplicates.list().expect("list").is_empty());
     let _ = Arc::clone(&fx.state.duplicates);
+}
+
+fn dir_record(node_id: i64, parent_id: Option<i64>, depth: u32, path: &Path) -> FileRecord {
+    FileRecord {
+        node_id: NodeId(node_id),
+        parent_id: parent_id.map(NodeId),
+        depth,
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        display_path: path.to_string_lossy().into_owned(),
+        object_type: ObjectType::Directory,
+        logical_size: 0,
+        allocated_size: None,
+        created_at: None,
+        modified_at: None,
+        attributes: None,
+        reparse_tag: None,
+        owner_sid: Some("S-1-5-21-fixture".into()),
+        file_identity: None,
+        hard_link_count: None,
+    }
+}
+
+/// Issue #90: a folder cannot be analysed together with the whole scan or an
+/// ancestor folder that already contains it, and none of that overlap
+/// checking may register a catalog row or a session for the refused run.
+#[test]
+fn overlapping_scopes_on_one_scan_are_refused_before_a_run_is_registered() {
+    let fx = fixture();
+
+    // Whole scan vs. a folder on it, either order: refused, nothing
+    // registered.
+    let whole_and_folder = DuplicateRunConfig {
+        scopes: vec![
+            scope(&fx.scan_a),
+            DuplicateScope {
+                scan_id: fx.scan_a.clone(),
+                node_id: Some(NodeId(1)),
+            },
+        ],
+        ..DuplicateRunConfig::default()
+    };
+    assert_eq!(
+        fx.state
+            .duplicates
+            .start(whole_and_folder)
+            .unwrap_err()
+            .code,
+        "OVERLAPPING_DUPLICATE_SCOPES"
+    );
+    assert!(fx.state.duplicates.list().expect("list").is_empty());
+
+    // A nested tree: root(1) -> a(2) -> a/b(3); root(1) -> c(4). No files
+    // needed -- the overlap check runs before any candidate is read.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("root-nested");
+    fs::create_dir_all(&root).expect("root");
+    let dir_a = root.join("a");
+    let dir_b = dir_a.join("b");
+    let dir_c = root.join("c");
+    fs::create_dir_all(&dir_b).expect("a/b");
+    fs::create_dir_all(&dir_c).expect("c");
+    let records = vec![
+        dir_record(1, None, 0, &root),
+        dir_record(2, Some(1), 1, &dir_a),
+        dir_record(3, Some(2), 2, &dir_b),
+        dir_record(4, Some(1), 1, &dir_c),
+    ];
+    let scan_nested = index_records(&fx.state, "scan-nested", &root, records);
+
+    let folder_then_child = DuplicateRunConfig {
+        scopes: vec![
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(2)),
+            },
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(3)),
+            },
+        ],
+        ..DuplicateRunConfig::default()
+    };
+    assert_eq!(
+        fx.state
+            .duplicates
+            .start(folder_then_child)
+            .unwrap_err()
+            .code,
+        "OVERLAPPING_DUPLICATE_SCOPES"
+    );
+    assert!(fx.state.duplicates.list().expect("list").is_empty());
+
+    let child_then_folder = DuplicateRunConfig {
+        scopes: vec![
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(3)),
+            },
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(2)),
+            },
+        ],
+        ..DuplicateRunConfig::default()
+    };
+    assert_eq!(
+        fx.state
+            .duplicates
+            .start(child_then_folder)
+            .unwrap_err()
+            .code,
+        "OVERLAPPING_DUPLICATE_SCOPES"
+    );
+    assert!(fx.state.duplicates.list().expect("list").is_empty());
+
+    // Siblings never overlap and the run proceeds normally.
+    let siblings = DuplicateRunConfig {
+        scopes: vec![
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(2)),
+            },
+            DuplicateScope {
+                scan_id: scan_nested.clone(),
+                node_id: Some(NodeId(4)),
+            },
+        ],
+        ..DuplicateRunConfig::default()
+    };
+    let started = fx.state.duplicates.start(siblings).expect("start run");
+    let run_id = started.run.run_id.clone();
+    let state = wait_for_terminal(&fx.state, &run_id);
+    assert_eq!(state, DuplicateRunState::Completed);
+    let groups =
+        omnispace_lib::commands::duplicates::groups(&fx.state, &run_id, PAGE).expect("groups page");
+    assert!(groups.items.is_empty());
 }
 
 #[test]

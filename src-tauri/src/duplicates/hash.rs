@@ -74,6 +74,18 @@ pub struct Cancelled {
 
 pub type HashResult = Result<Result<HashOutcome, HashFailure>, Cancelled>;
 
+/// Which file of a stage-D pair failed. `Left` is the reference the class is
+/// compared against; `Right` is the member being checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// `Ok(Ok((equal, bytes_read)))` on a completed comparison, `Ok(Err((side,
+/// failure)))` naming which file broke, or `Err(cancelled)`.
+pub type CompareResult = Result<Result<(bool, u64), (Side, HashFailure)>, Cancelled>;
+
 /// Stage B: digest the first and last `block` bytes. Two files that differ
 /// anywhere in those windows are proven different without reading the middle.
 ///
@@ -126,17 +138,17 @@ pub fn bytes_equal(
     right_expected: Expected,
     buffer_bytes: usize,
     cancel: &CancellationToken,
-) -> Result<Result<(bool, u64), HashFailure>, Cancelled> {
+) -> CompareResult {
     let mut read = 0u64;
     // Each file is validated against what the scan recorded for *it*: two
     // copies of the same bytes are equal in size but not in modification time.
     let (mut a, meta_a) = match open_validated(left, left_expected, read) {
         Ok(v) => v,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return Ok(Err((Side::Left, e))),
     };
     let (mut b, meta_b) = match open_validated(right, right_expected, read) {
         Ok(v) => v,
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return Ok(Err((Side::Right, e))),
     };
     let cap = buffer_bytes.clamp(4 * 1024, 8 * 1024 * 1024);
     let mut buf_a = vec![0u8; cap];
@@ -147,11 +159,11 @@ pub fn bytes_equal(
         }
         let na = match a.read(&mut buf_a) {
             Ok(n) => n,
-            Err(e) => return Ok(Err(HashFailure::io(&e, read))),
+            Err(e) => return Ok(Err((Side::Left, HashFailure::io(&e, read)))),
         };
         let nb = match read_exactly(&mut b, &mut buf_b[..na]) {
             Ok(n) => n,
-            Err(e) => return Ok(Err(HashFailure::io(&e, read))),
+            Err(e) => return Ok(Err((Side::Right, HashFailure::io(&e, read)))),
         };
         read += (na + nb) as u64;
         if na != nb || buf_a[..na] != buf_b[..nb] {
@@ -161,9 +173,12 @@ pub fn bytes_equal(
             break true;
         }
     };
-    for (file, before, expected) in [(&a, meta_a, left_expected), (&b, meta_b, right_expected)] {
+    for (file, before, expected, side) in [
+        (&a, meta_a, left_expected, Side::Left),
+        (&b, meta_b, right_expected, Side::Right),
+    ] {
         if let Err(failure) = revalidate(file, before, expected, read) {
-            return Ok(Err(failure));
+            return Ok(Err((side, failure)));
         }
     }
     Ok(Ok((equal, read)))
@@ -541,9 +556,51 @@ mod tests {
             size: 10_000,
             modified_at: Some(0),
         };
-        let failure = bytes_equal(&a, stale, &b, expected(&b), 4096, &token)
+        let (side, failure) = bytes_equal(&a, stale, &b, expected(&b), 4096, &token)
             .unwrap()
             .unwrap_err();
+        assert_eq!(side, Side::Left);
+        assert_eq!(failure.kind, DuplicateFailureKind::Changed);
+    }
+
+    #[test]
+    fn byte_comparison_names_the_side_that_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = write(tmp.path(), "a.bin", &vec![7u8; 10_000]);
+        let b = write(tmp.path(), "b.bin", &vec![7u8; 10_000]);
+        let missing = tmp.path().join("gone.bin");
+        let token = CancellationToken::new();
+
+        // A missing reference is blamed on the left side, not the member.
+        let (side, failure) = bytes_equal(&missing, expected(&a), &b, expected(&b), 4096, &token)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(side, Side::Left);
+        assert_eq!(failure.kind, DuplicateFailureKind::Missing);
+
+        // A missing member is blamed on the right side.
+        let (side, failure) = bytes_equal(&a, expected(&a), &missing, expected(&b), 4096, &token)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(side, Side::Right);
+        assert_eq!(failure.kind, DuplicateFailureKind::Missing);
+
+        // A stale expectation for the right side is named Right.
+        let stale = Expected {
+            size: 10_000,
+            modified_at: Some(0),
+        };
+        let (side, failure) = bytes_equal(&a, expected(&a), &b, stale, 4096, &token)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(side, Side::Right);
+        assert_eq!(failure.kind, DuplicateFailureKind::Changed);
+
+        // And for the left side, named Left.
+        let (side, failure) = bytes_equal(&a, stale, &b, expected(&b), 4096, &token)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(side, Side::Left);
         assert_eq!(failure.kind, DuplicateFailureKind::Changed);
     }
 

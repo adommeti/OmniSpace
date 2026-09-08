@@ -29,6 +29,7 @@ import {
   AppErrorException,
   DEFAULT_APP_SETTINGS,
   MAX_DENIED_PATHS,
+  MAX_DUPLICATE_SCOPES,
   PERFORMANCE_LIMITS,
 } from "@/lib/tauri";
 import { parseWindowsPath, shareOf, validateExclusion } from "@/lib/validation/paths";
@@ -92,6 +93,10 @@ function validationError(code: string, message: string, path?: string): AppError
 
 /** Duplicate-run refusals carry the same codes as the Rust engine. */
 function duplicateError(error: unknown): AppError {
+  // An error surfaced from the query engine (unknown scan/node) already
+  // carries its own code and message; pass it through unchanged rather than
+  // reporting it under the generic fallback below.
+  if (error instanceof AppErrorException) return error.error;
   const code = error instanceof Error ? error.message : "DUPLICATE_RUN_NOT_FOUND";
   const messages: Record<string, string> = {
     DUPLICATE_RUN_NOT_FOUND: "That duplicate analysis does not exist.",
@@ -100,6 +105,11 @@ function duplicateError(error: unknown): AppError {
     DUPLICATE_RUN_ACTIVE: "Cancel the analysis before deleting it.",
     DUPLICATE_GROUP_NOT_FOUND: "No such duplicate group in this run.",
     NO_DUPLICATE_SCOPES: "Select at least one scan or folder to analyse.",
+    OVERLAPPING_DUPLICATE_SCOPES:
+      "Two selected scopes overlap; a folder cannot be analysed together with the scan or folder that contains it",
+    TOO_MANY_DUPLICATE_SCOPES: `At most ${MAX_DUPLICATE_SCOPES} scopes per run`,
+    DUPLICATE_SCOPE_REPEATED: "The same scope was selected twice",
+    INVALID_SCAN_ID: "Scan id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
   };
   return {
     code,
@@ -323,6 +333,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     {
       candidates: (scanId, nodeId, minSizeBytes) =>
         query.duplicateCandidates(scanId, nodeId, minSizeBytes).map((c) => ({ ...c, scanId })),
+      ancestorIds: (scanId, nodeId) => query.nodeAncestry(scanId, nodeId).map((e) => e.node.nodeId),
     },
     now,
   );

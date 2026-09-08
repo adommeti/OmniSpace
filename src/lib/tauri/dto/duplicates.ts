@@ -44,6 +44,9 @@ export const DEFAULT_DUPLICATE_CONFIG: Omit<DuplicateRunConfig, "scopes"> = {
   performancePreset: "balanced",
 };
 
+/** Mirrors `MAX_SCOPES_PER_RUN` in src-tauri/src/duplicates/config.rs. */
+export const MAX_DUPLICATE_SCOPES = 32;
+
 /** Live counters. Every field is monotonic within a run. */
 export interface DuplicateProgress {
   candidateFiles: number;
