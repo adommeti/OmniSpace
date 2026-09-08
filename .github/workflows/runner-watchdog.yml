@@ -29,7 +29,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
       - name: File an issue for each runner that is offline with work queued for it
         env:
           RUNNER_ADMIN_TOKEN: ${{ secrets.RUNNER_ADMIN_TOKEN }}
@@ -63,12 +62,15 @@ jobs:
           done
           queued=$(printf '%s' "$queued_raw" | jq -s '.')
 
-          # `contains` on arrays is subset containment, which is exactly the
-          # `runs-on` label-matching rule: a runner must carry every label the
-          # job asks for, in any order.
+          # GitHub's `runs-on` label matching is whole-label and
+          # case-insensitive; `contains` on arrays is substring and
+          # case-sensitive, so labels are downcased before the subset check
+          # to match that rule exactly.
           decision=$(jq -n --argjson runners "$runners" --argjson queued "$queued" '
+            def down: map(ascii_downcase);
             [ $queued[] as $j
-              | ($runners | map(select(.labels | contains($j.labels)))) as $m
+              | ($j.labels | down) as $jl
+              | ($runners | map(select((.labels | down) as $rl | $jl - $rl | length == 0))) as $m
               | if ($m | length) == 0 then {kind: "unmatched", job: $j}
                 elif ($m | all(.status != "online")) then ($m[] | {kind: "offline", runner: .name, job: $j})
                 else empty end
@@ -85,7 +87,7 @@ jobs:
             marker="<!-- runner-watchdog jobs=$job_names -->"
 
             existing=$(gh issue list --repo "$GH_REPO" --label runner-offline --state open \
-              --search "\"Runner offline: $name\" in:title" --json number,title,body \
+              --json number,title,body \
               --jq '[.[] | select(.title == "Runner offline: '"$name"'")]')
             existing_count=$(printf '%s' "$existing" | jq 'length')
 
