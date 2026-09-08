@@ -14,6 +14,7 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -34,12 +35,12 @@ use omnispace_lib::ErrorCategory;
 // Sandbox helpers
 // ---------------------------------------------------------------------------
 
-fn setup() -> (tempfile::TempDir, AppDirs, CatalogDb) {
+fn setup() -> (tempfile::TempDir, AppDirs, Mutex<CatalogDb>) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dirs = AppDirs::new(tmp.path().join("app"));
     dirs.ensure().expect("ensure layout");
     let catalog = CatalogDb::open(dirs.catalog_db()).expect("open catalog");
-    (tmp, dirs, catalog)
+    (tmp, dirs, Mutex::new(catalog))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -761,6 +762,8 @@ fn round_tripping_a_completed_scan_reproduces_its_summary_under_a_new_id() {
         .unwrap();
 
     catalog
+        .lock()
+        .unwrap()
         .upsert_scan(&catalog_row(
             &scan_id,
             ScanState::Completed,
@@ -785,7 +788,7 @@ fn round_tripping_a_completed_scan_reproduces_its_summary_under_a_new_id() {
 
     // Simulate a fresh machine: the local database and catalog row are gone.
     fs::remove_file(dirs.scan_db(&scan_id).unwrap()).unwrap();
-    assert!(catalog.remove_scan(&scan_id).unwrap());
+    assert!(catalog.lock().unwrap().remove_scan(&scan_id).unwrap());
 
     let imported = import_package(&dirs, &catalog, &package_path, &cancel, &mut |_, _| {}).unwrap();
 
@@ -803,7 +806,12 @@ fn round_tripping_a_completed_scan_reproduces_its_summary_under_a_new_id() {
         "a completed scan round-trips as non-partial"
     );
 
-    let row = catalog.get_scan(&imported.scan_id).unwrap().unwrap();
+    let row = catalog
+        .lock()
+        .unwrap()
+        .get_scan(&imported.scan_id)
+        .unwrap()
+        .unwrap();
     assert_eq!(row.source, ScanSource::Imported);
     assert_eq!(row.file_count, original_meta.file_count);
     assert_eq!(row.folder_count, original_meta.folder_count);
@@ -817,7 +825,7 @@ fn round_tripping_a_completed_scan_reproduces_its_summary_under_a_new_id() {
     assert_eq!(installed_meta.file_count, original_meta.file_count);
     assert_eq!(installed_meta.logical_bytes, original_meta.logical_bytes);
 
-    let recent = catalog.list_recent_imports(10).unwrap();
+    let recent = catalog.lock().unwrap().list_recent_imports(10).unwrap();
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].scan_id, Some(imported.scan_id));
 }
@@ -869,6 +877,8 @@ fn a_scan_still_sitting_in_the_wal_survives_export_and_reimport() {
     );
 
     catalog
+        .lock()
+        .unwrap()
         .upsert_scan(&catalog_row(
             &scan_id,
             ScanState::Completed,
@@ -893,7 +903,7 @@ fn a_scan_still_sitting_in_the_wal_survives_export_and_reimport() {
     drop(finalized);
 
     fs::remove_file(&scan_db_path).unwrap();
-    assert!(catalog.remove_scan(&scan_id).unwrap());
+    assert!(catalog.lock().unwrap().remove_scan(&scan_id).unwrap());
 
     let imported = import_package(&dirs, &catalog, &package_path, &cancel, &mut |_, _| {}).unwrap();
     assert_eq!(imported.file_count, original_meta.file_count);
@@ -936,6 +946,8 @@ fn a_cancelled_export_leaves_no_file_at_the_destination() {
         .unwrap();
     writer.finalize(ScanState::Completed, 2).unwrap();
     catalog
+        .lock()
+        .unwrap()
         .upsert_scan(&catalog_row(&scan_id, ScanState::Completed, 0, 1, 0))
         .unwrap();
 
@@ -990,7 +1002,12 @@ fn a_failed_import_leaves_nothing_installed_or_staged() {
         let leftover: Vec<_> = fs::read_dir(&staging_root).unwrap().collect();
         assert!(leftover.is_empty(), "staging directory was not cleaned up");
     }
-    assert!(catalog.list_recent_imports(10).unwrap().is_empty());
+    assert!(catalog
+        .lock()
+        .unwrap()
+        .list_recent_imports(10)
+        .unwrap()
+        .is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,7 +1103,12 @@ fn a_package_whose_database_is_structurally_damaged_is_rejected_before_installat
     // Nothing was installed and nothing was registered: a rejected package
     // must not leave a scan the user can open.
     assert!(
-        catalog.list_scans().expect("list scans").is_empty(),
+        catalog
+            .lock()
+            .unwrap()
+            .list_scans()
+            .expect("list scans")
+            .is_empty(),
         "a rejected package registered a scan anyway"
     );
 }
