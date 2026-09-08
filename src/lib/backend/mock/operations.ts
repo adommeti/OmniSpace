@@ -21,6 +21,7 @@ import {
   AppErrorException,
   everyCopySelectedWarning,
   fullySelectedGroups,
+  planGroupKey,
   removesOriginals,
 } from "@/lib/tauri";
 import { isSameOrInside, recycleBinFor, shareOf } from "@/lib/validation/paths";
@@ -41,6 +42,8 @@ export interface MockOperationSource {
   markScansStale(scanIds: string[], at: number): void;
   /** Drive-type answer for one letter, mirroring `recycle::platform_drive_kind`. */
   driveKind(letter: string): VolumeKind;
+  /** Throws Error(code) like the duplicates engine: DUPLICATE_RUN_NOT_FOUND | DUPLICATE_GROUP_NOT_FOUND. */
+  groupMemberCount(runId: string, groupId: number): number;
 }
 
 interface ResolvedItem {
@@ -194,6 +197,14 @@ export class MockOperationEngine {
         `At most ${MAX_GROUP_REFS} duplicate group members in one operation`,
       );
     }
+    for (const group of groups) {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(group.runId)) {
+        refuse(
+          "INVALID_DUPLICATE_RUN_ID",
+          "Run id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
+        );
+      }
+    }
     const seen = new Set<string>();
     for (const item of plan.items) {
       const key = `${item.scanId}:${item.nodeId}`;
@@ -267,10 +278,11 @@ export class MockOperationEngine {
       }
     }
     if (items.length === 0) throw new Error("NODE_NOT_FOUND");
+    const memberCounts = this.groupMemberCounts(plan);
 
     this.counter += 1;
     const operationId = `op-${now.toString(16)}-${this.counter}`;
-    const preview = this.describe(operationId, plan, items);
+    const preview = this.describe(operationId, plan, items, memberCounts);
     this.prepared.push({ operationId, plan, items, preview });
     while (this.prepared.length > MAX_PREPARED) this.prepared.shift();
     return preview;
@@ -498,10 +510,34 @@ export class MockOperationEngine {
     }
   }
 
+  /**
+   * True member count for every (run, group) the plan names. Rust twin:
+   * `OperationManager::group_member_counts` in src-tauri/src/operations/service.rs.
+   */
+  private groupMemberCounts(plan: OperationPlan): Map<string, number> {
+    const counts = new Map<string, number>();
+    for (const group of plan.groups ?? []) {
+      const key = planGroupKey(group);
+      if (counts.has(key)) continue;
+      try {
+        counts.set(key, this.source.groupMemberCount(group.runId, group.groupId));
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        if (code === "DUPLICATE_RUN_NOT_FOUND") refuse(code, "No such duplicate run");
+        if (code === "DUPLICATE_GROUP_NOT_FOUND") {
+          refuse(code, "No such duplicate group in this run");
+        }
+        throw error;
+      }
+    }
+    return counts;
+  }
+
   private describe(
     operationId: string,
     plan: OperationPlan,
     items: ResolvedItem[],
+    memberCounts: ReadonlyMap<string, number>,
   ): OperationPreview {
     const collisions = items.filter((i) => i.issue === "collision").length;
     const unsupported = items.filter((i) => i.issue === "unsupported").length;
@@ -530,7 +566,7 @@ export class MockOperationEngine {
     if (unsupported > 0) {
       warnings.push(`${unsupported} item(s) cannot take part in this operation`);
     }
-    const everyCopy = fullySelectedGroups(plan);
+    const everyCopy = fullySelectedGroups(plan, memberCounts);
     if (removesOriginals(plan.kind.kind) && everyCopy > 0) {
       warnings.push(everyCopySelectedWarning(everyCopy));
     }

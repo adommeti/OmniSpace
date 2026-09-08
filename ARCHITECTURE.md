@@ -519,7 +519,7 @@ Types:
 Flow:
 
 1. select items;
-2. request preview;
+2. request preview — items are resolved against the scan databases and duplicate-group membership against the run store; the client sends run and group ids, never counts;
 3. validate destination/collisions;
 4. show UI confirmation;
 5. execute Rust service;

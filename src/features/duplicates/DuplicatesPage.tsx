@@ -51,7 +51,10 @@ export function DuplicatesPage() {
   const { selection, toggle, clear } = useDuplicateSelection(selectedRunId);
   const summary = useMemo(() => summarize(selection), [selection]);
   const items = useMemo(() => toItems(selection), [selection]);
-  const planGroups = useMemo(() => toPlanGroups(selection), [selection]);
+  const planGroups = useMemo(
+    () => (selectedRunId === null ? [] : toPlanGroups(selection, selectedRunId)),
+    [selection, selectedRunId],
+  );
   // Imported scans are read-only for file operations (ADR-012); a duplicate
   // run only reads, so the selection is offered but its actions are blocked.
   const importedScanIds = useMemo(
