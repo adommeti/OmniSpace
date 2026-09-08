@@ -32,6 +32,7 @@ function Progress({ value, tone = "default", className, ...props }: ProgressProp
       {...props}
     >
       <div
+        data-slot="progress-indicator"
         className={cn(
           "h-full rounded-full transition-[width]",
           toneClass[tone],
