@@ -265,15 +265,79 @@ render their value as text with the coloured bar marked `aria-hidden`. Treemap
 tiles carry name and size in their accessible name. Duplicate-group tables are
 plain data tables with `<th scope="col">`.
 
+## Windows high-contrast (forced colours)
+
+Chromium's `forced-colors: active` mode (what Windows high-contrast themes
+trigger, including under WebView2) drops `box-shadow` entirely and forces
+`color`, `background-color` and `border-color` on every element to one of a
+handful of system keywords (`Canvas`, `CanvasText`, `GrayText`, `ButtonFace`,
+`ButtonText`, `Highlight`, `HighlightText`). Author-specified system-colour
+keywords are still honoured — that is the only lever this app has.
+
+`globals.css` has one `@media (forced-colors: active)` block, appended after
+the reduced-motion block and deliberately **unlayered**: Tailwind v4 emits
+utilities inside a cascade layer, and an unlayered author rule beats a layered
+one regardless of specificity, so `outline-none`, `bg-primary/10` and similar
+utilities lose to this block without touching a single component. It does
+four things:
+
+- Remaps every painted design token (`--background`, `--primary`, `--border`,
+  …) in both `:root` and `.dark` to a system colour, so every component that
+  already reads those tokens repaints correctly for free.
+- Gives every `:focus-visible` element a real `outline` — the box-shadow rings
+  used across `ui/*` (`focus-visible:ring-[3px]`) are invisible under forced
+  colours, so this is the only surviving focus indicator.
+- Repaints selection state (`aria-selected`, `aria-current="page"`,
+  `aria-pressed`, and the hand-rolled `aria-checked` segmented controls) as
+  `Highlight`/`HighlightText`, since those states are plain background tints
+  (`bg-primary/10`, `bg-secondary`) that forced colours would otherwise erase.
+- Gives the progress fill and the switch thumb/track an explicit colour with
+  `forced-color-adjust: none`, since both are background-colour-only with no
+  border and would otherwise render as an invisible white-on-white bar.
+
+`forced-color-adjust: none` appears only on those four narrow targets, never
+on a container or the app shell — it is an **inherited** property, so putting
+it on `:root`, `body`, `#root` or a page wrapper would opt the whole subtree
+out of the user's chosen high-contrast palette, which defeats the point of
+the mode. Everywhere it is used, the design tokens are re-scoped inside the
+same rule so that descendant Tailwind utilities (`bg-primary/25` size bars,
+`text-muted-foreground`, …) resolve to system colours instead of leaking
+brand `oklch()` back into a high-contrast page.
+
+Nothing in the automated suite can exercise this: jsdom has no forced-colors
+media query, no layout, and axe's `color-contrast` rule is disabled here (see
+above) for the same reason. `src/components/__tests__/forced-colors.test.ts`
+is a text-level regression test — it reads `globals.css` and asserts the
+block exists, maps every painted token to a system colour, leaks no brand
+colour, and never opts out a whole subtree — but it cannot render the page.
+The real verification was visual: on 2026-09-08, every route was loaded in
+Chromium under `page.emulateMedia({ forcedColors: 'active' })`. Selected
+rows and tree nodes filled solid `Highlight` with `HighlightText` text where
+they had previously been a nearly-invisible white tint; a keyboard-focused
+button or row showed a `Highlight` outline where the box-shadow ring had been
+fully dropped; the progress bar kept a visible `CanvasText`-bordered track
+with a `Highlight` fill instead of vanishing (white fill on a white,
+borderless track); and the settings switch showed a `CanvasText` thumb and a
+`Highlight` fill when checked, instead of two identical `Canvas` rectangles.
+`StatusBadge` needed no change — it already keeps a solid border and system
+text colour under forced colours, so it was left alone.
+
+This does not verify real Windows high-contrast: Chromium's emulated palette
+(measured today: `Canvas` #fff, `CanvasText` #000, `Highlight`
+`rgba(5,0,73,0.8)`, `HighlightText` #fff) is one theme among several, actual
+Windows themes are usually dark, and none of the values above are hardcoded
+anywhere in the app or its tests — only the system-colour _keywords_ are.
+
 ## What this does not cover
 
 - **Real assistive technology.** Nothing here was tested with NVDA, JAWS or
   Narrator. axe checks that the markup permits a correct announcement; it cannot
   tell you what a screen reader actually says.
 - **Windows.** Every measurement was taken on macOS Chromium. The app ships on
-  WebView2, which is Chromium — so the layout and ARIA results should transfer —
-  but Windows high-contrast mode, Narrator, and OS-level text scaling are
-  entirely unverified.
+  WebView2, which is Chromium — so the layout and ARIA results should transfer.
+  Forced-colors (high-contrast) handling is now implemented and checked under
+  Chromium's forced-colors emulation (see above); real Windows high-contrast
+  themes, Narrator, and OS-level text scaling remain unverified.
 - **Real user testing.** No one who depends on assistive technology has used
   this build.
 - **Physical DPI.** Scaling was emulated as CSS-pixel viewports, which is what

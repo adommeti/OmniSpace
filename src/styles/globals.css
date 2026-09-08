@@ -211,3 +211,147 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Windows high-contrast ("forced colours", #37). In this mode Chromium drops every
+   box-shadow and forces color / background-color / border-color to system colours, so the
+   box-shadow focus rings behind `outline-none`, the tinted selection rows, the progress
+   fill and the switch thumb all vanish. Author-specified system-colour keywords (Canvas,
+   CanvasText, Highlight, ...) are honoured, which is what every rule below relies on. This
+   block is deliberately unlayered, like the prefers-reduced-motion block above it: Tailwind
+   v4 emits utilities inside a cascade layer, and an unlayered author rule beats a layered
+   one regardless of specificity, so no component needs an `!important` or a class change.
+   forced-color-adjust: none is used surgically -- only where a rule needs a colour Chromium
+   would otherwise strip (selection fill, progress fill, switch fill) -- never on a
+   container, or the whole subtree loses the user's chosen palette. See
+   docs/ACCESSIBILITY.md for what was measured. */
+@media (forced-colors: active) {
+  :root,
+  .dark {
+    --background: Canvas;
+    --foreground: CanvasText;
+    --card: Canvas;
+    --card-foreground: CanvasText;
+    --popover: Canvas;
+    --popover-foreground: CanvasText;
+    --primary: Highlight;
+    --primary-foreground: HighlightText;
+    --secondary: ButtonFace;
+    --secondary-foreground: ButtonText;
+    --muted: Canvas;
+    --muted-foreground: CanvasText;
+    --accent: ButtonFace;
+    --accent-foreground: ButtonText;
+    --destructive: CanvasText;
+    --destructive-foreground: Canvas;
+    --border: CanvasText;
+    --input: CanvasText;
+    --ring: Highlight;
+    --sidebar: Canvas;
+    --sidebar-foreground: CanvasText;
+    --sidebar-primary: Highlight;
+    --sidebar-primary-foreground: HighlightText;
+    --sidebar-accent: ButtonFace;
+    --sidebar-accent-foreground: ButtonText;
+    --sidebar-border: CanvasText;
+    --sidebar-ring: Highlight;
+    --elevated: Canvas;
+    --success: CanvasText;
+    --success-foreground: CanvasText;
+    --warning: CanvasText;
+    --warning-foreground: CanvasText;
+    --info: CanvasText;
+    --info-foreground: CanvasText;
+  }
+
+  /* GrayText reads as "disabled" to Windows high-contrast users -- spend it only here, not
+     on --muted-foreground (which is also used for plain secondary text, not just disabled
+     controls). */
+  button:disabled,
+  [aria-disabled="true"] {
+    color: GrayText;
+  }
+
+  /* Every focus ring in ui/* and the explorer is a box-shadow ring behind `outline-none`;
+     both are dropped under forced-colors, so every focusable element gets a real outline. */
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  /* Rows, tree items and the grid sit inside a clipping scroll container; draw the ring
+     inside the element instead of letting the container clip it. */
+  [role="row"]:focus-visible,
+  [role="treeitem"]:focus-visible,
+  [role="grid"]:focus-visible {
+    outline-offset: -2px;
+  }
+
+  [aria-selected="true"],
+  [aria-current="page"],
+  [aria-pressed="true"],
+  [role="radiogroup"]:not([data-slot="radio-group"]) [role="radio"][aria-checked="true"] {
+    /* Selected / current / pressed states are background tints in normal mode, which forced
+       colours would otherwise erase entirely (bg-primary/10, bg-secondary, ...). Selection is
+       expressed as aria-selected (grid rows, tree items, tabs), aria-current="page" (nav
+       rail), aria-pressed (toggle buttons) or aria-checked on the hand-rolled segmented
+       controls that are not the shadcn RadioGroup (which already gets Radix data-state
+       handling via the token remap above). */
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+    /* forced-color-adjust is inherited, so without re-scoping these tokens, descendant
+       Tailwind utilities (bg-primary/25 size bars, text-muted-foreground, ...) would keep
+       resolving to brand oklch instead of a system colour -- the exact failure this issue
+       is about. */
+    --foreground: HighlightText;
+    --muted-foreground: HighlightText;
+    --secondary-foreground: HighlightText;
+    --primary: HighlightText;
+    --warning: HighlightText;
+    --warning-foreground: HighlightText;
+    --info: HighlightText;
+    --chart-3: HighlightText;
+    --destructive: HighlightText;
+  }
+  [aria-selected="true"] *,
+  [aria-current="page"] *,
+  [aria-pressed="true"] * {
+    color: HighlightText;
+  }
+  [aria-selected="true"] [data-slot="checkbox"] {
+    border-color: HighlightText;
+  }
+
+  [data-slot="progress"] {
+    forced-color-adjust: none;
+    border: 1px solid CanvasText;
+    background-color: Canvas;
+  }
+  [data-slot="progress-indicator"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  [data-slot="switch-thumb"] {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+  [data-slot="switch"][data-state="checked"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    border-color: Highlight;
+    /* Progress (above) and switch (here): both fills are background-colour only with no
+       border between fill and track/thumb, so each needs an explicit colour -- the track
+       gets a CanvasText boundary, and the switch thumb and track otherwise both compute
+       Canvas, making on/off invisible. */
+  }
+  [data-slot="switch"][data-state="checked"] [data-slot="switch-thumb"] {
+    background-color: HighlightText;
+  }
+
+  /* role="alert" and role="status" both flatten to CanvasText text; a border keeps the
+     error state visually distinct without relying on colour alone. */
+  [role="alert"] {
+    border-left: 3px solid CanvasText;
+    padding-left: 0.5rem;
+  }
+}
