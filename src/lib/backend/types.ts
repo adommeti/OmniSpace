@@ -24,6 +24,7 @@ import type {
   ExportReportRequest,
   ExportScanRequest,
   ExtensionStat,
+  FileDropEvent,
   ImportExportProgress,
   ImportOutcome,
   LocationValidation,
@@ -205,6 +206,12 @@ export interface OmniSpaceBackend {
   cancelImportExport(jobId: string): Promise<void>;
   /** Bounded stream of import/export job progress and phase transitions. */
   onImportExportEvent(listener: (event: ImportExportProgress) => void): Unsubscribe;
+  /**
+   * Native file drag/drop over the window (`tauri://drag-*`). The dialog
+   * picks the `.omniscan` path from the dropped list; the backend still
+   * validates it hard through the same `importScan` path as browse.
+   */
+  onFileDrop(listener: (event: FileDropEvent) => void): Unsubscribe;
 
   // ---- AI provider (Phase 12) ---------------------------------------------
   // Configuration only: the key goes in via `setAiApiKey` and never comes back

@@ -9,6 +9,7 @@ import type {
   ExportDiagnosticsRequest,
   ExportReportRequest,
   ExportScanRequest,
+  FileDropEvent,
   LocationAccess,
   LocationValidation,
   OperationItemRef,
@@ -79,6 +80,8 @@ export interface MockBackend extends OmniSpaceBackend {
   tick(steps?: number): void;
   /** Pretend the target of `scanId` went offline mid-scan (tests/dev tooling). */
   simulateDisconnect(scanId: string): void;
+  /** Pretend the user dropped these paths on the window (tests/dev tooling). */
+  simulateFileDrop(paths: string[]): void;
   /** Stop timers; safe to call repeatedly. */
   dispose(): void;
 }
@@ -158,7 +161,8 @@ function importExportError(error: unknown): AppError {
   const code = error instanceof Error ? error.message : "EXPORT_SCAN_NOT_FOUND";
   const messages: Record<string, string> = {
     EXPORT_SCAN_NOT_FOUND: "That scan does not exist.",
-    IMPORT_INVALID_EXTENSION: "OmniSpace can only import a .omniscan file.",
+    IMPORT_SOURCE_NOT_FOUND: "That file could not be found",
+    IMPORT_SOURCE_WRONG_EXTENSION: "OmniSpace only imports .omniscan files",
     IMPORT_VALIDATION_FAILED:
       "This package failed validation and was rejected. It may be corrupted or was not produced by OmniSpace.",
   };
@@ -490,6 +494,9 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
     },
     now,
   );
+
+  /** Stands in for the native `tauri://drag-*` channel (tests/dev tooling). */
+  const dropListeners = new Set<(event: FileDropEvent) => void>();
 
   let timer: ReturnType<typeof setInterval> | undefined;
   let counter = 0;
@@ -964,6 +971,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       runImportExport(() => importExport.exportXlsx(request)),
     cancelImportExport: (jobId: string) =>
       runImportExport(() => importExport.cancelImportExport(jobId)),
+    onFileDrop: (listener) => {
+      dropListeners.add(listener);
+      return () => dropListeners.delete(listener);
+    },
 
     getScopeSummary: ({ scanId, nodeId }) => run(() => query.scopeSummary(scanId, nodeId)),
     listChildren: ({ scanId, parentId, sort, page }) =>
@@ -1012,6 +1023,11 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       engine.simulateDisconnect(scanId);
     },
 
+    simulateFileDrop(paths) {
+      const event: FileDropEvent = { type: "drop", paths };
+      dropListeners.forEach((listener) => listener(event));
+    },
+
     dispose() {
       if (timer !== undefined) clearInterval(timer);
       timer = undefined;
@@ -1019,6 +1035,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
       operations.dispose();
       elevation.dispose();
       importExport.dispose();
+      dropListeners.clear();
     },
   };
   return backend;

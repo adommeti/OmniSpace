@@ -1,6 +1,6 @@
 export * from "./errors";
 export { isBackendAvailable, COMMANDS, type CommandName } from "./invoke";
-export { subscribe, type EventName } from "./events";
+export { subscribe, subscribeFileDrop, type EventName, type FileDropEvent } from "./events";
 export type { AppInfo } from "./dto/app";
 export type {
   PerformancePreset,

@@ -67,7 +67,10 @@ export class MockImportExportEngine {
   importScan(sourcePath: string | null): ImportOutcome | null {
     if (sourcePath === null) return null; // native dialog dismissed
     const lower = sourcePath.toLowerCase();
-    if (!lower.endsWith(".omniscan")) throw new Error("IMPORT_INVALID_EXTENSION");
+    if (basename(sourcePath).toLowerCase().includes("missing")) {
+      throw new Error("IMPORT_SOURCE_NOT_FOUND");
+    }
+    if (!lower.endsWith(".omniscan")) throw new Error("IMPORT_SOURCE_WRONG_EXTENSION");
     const jobId = this.job("importPackage");
     this.progress(jobId, "importPackage", "preparing", 0, 0);
     this.progress(jobId, "importPackage", "validating", 0, 0);
