@@ -160,8 +160,14 @@ export class MockImportExportEngine {
   }
 }
 
+/**
+ * Byte-for-byte twin of `sanitize_filename` in
+ * src-tauri/src/commands/import_export.rs: every char that is not
+ * alphanumeric (Rust `char::is_alphanumeric` = Alphabetic | Nd | Nl | No),
+ * space, `-` or `_` becomes one `_`; no run collapsing; trim; "scan" fallback.
+ */
 function sanitizeFileName(name: string): string {
-  return name.replace(/[\\/:*?"<>|]+/g, "_").trim() || "scan";
+  return name.replace(/[^\p{Alphabetic}\p{N} _-]/gu, "_").trim() || "scan";
 }
 
 function hashOf(input: string): number {
