@@ -281,28 +281,45 @@ one regardless of specificity, so `outline-none`, `bg-primary/10` and similar
 utilities lose to this block without touching a single component. It does
 four things:
 
-- Remaps every painted design token (`--background`, `--primary`, `--border`,
+- Remaps most painted design tokens (`--background`, `--primary`, `--border`,
   …) in both `:root` and `.dark` to a system colour, so every component that
-  already reads those tokens repaints correctly for free.
+  already reads those tokens repaints correctly for free. The `--chart-*`
+  series is the deliberate exception — it stays brand-coloured outside
+  selection (folder icons, treemap/age-view fills), and Chromium leaves it
+  alone since it's authored as `oklch()`, not a keyword; `--chart-3` gets its
+  own local remap inside the selection rule below, since that's the token the
+  folder icon reads once a row is selected. Icons and charts otherwise are
+  outside this audit's scope — see "What this does not cover" below.
 - Gives every `:focus-visible` element a real `outline` — the box-shadow rings
   used across `ui/*` (`focus-visible:ring-[3px]`) are invisible under forced
-  colours, so this is the only surviving focus indicator.
+  colours, so this is the only surviving focus indicator. A selected row or
+  tree item swaps the outline to `HighlightText`: Space and Shift+Arrow select
+  the focused row/item during normal keyboard use, and the default `Highlight`
+  outline would otherwise sit invisibly on top of the `Highlight` selection
+  fill below.
 - Repaints selection state (`aria-selected`, `aria-current="page"`,
   `aria-pressed`, and the hand-rolled `aria-checked` segmented controls) as
   `Highlight`/`HighlightText`, since those states are plain background tints
   (`bg-primary/10`, `bg-secondary`) that forced colours would otherwise erase.
+  This needs no `forced-color-adjust` opt-out: `Highlight`/`HighlightText` are
+  themselves system-colour keywords, which Chromium honours whether or not
+  the element opts out, so the design tokens are re-scoped inside the same
+  rule purely so full-opacity descendant utilities (`text-muted-foreground`,
+  …) keep resolving to a keyword too — verified by forcing
+  `forced-color-adjust: auto` back over the rule, which rendered identically.
 - Gives the progress fill and the switch thumb/track an explicit colour with
   `forced-color-adjust: none`, since both are background-colour-only with no
-  border and would otherwise render as an invisible white-on-white bar.
+  border and would otherwise render as an invisible white-on-white bar. This
+  covers both switch states: unchecked now gets a `Canvas` track with a
+  `CanvasText` border so the `CanvasText` thumb reads against it, not just the
+  `Highlight`-filled checked state.
 
-`forced-color-adjust: none` appears only on those four narrow targets, never
-on a container or the app shell — it is an **inherited** property, so putting
-it on `:root`, `body`, `#root` or a page wrapper would opt the whole subtree
+`forced-color-adjust: none` appears only on those narrow, single-control
+targets (never on a row, a container, or the app shell) — it is an
+**inherited** property, so putting it on `:root`, `body`, `#root`, a page
+wrapper, or a selection/current/pressed container would opt the whole subtree
 out of the user's chosen high-contrast palette, which defeats the point of
-the mode. Everywhere it is used, the design tokens are re-scoped inside the
-same rule so that descendant Tailwind utilities (`bg-primary/25` size bars,
-`text-muted-foreground`, …) resolve to system colours instead of leaking
-brand `oklch()` back into a high-contrast page.
+the mode.
 
 Nothing in the automated suite can exercise this: jsdom has no forced-colors
 media query, no layout, and axe's `color-contrast` rule is disabled here (see
@@ -315,12 +332,25 @@ Chromium under `page.emulateMedia({ forcedColors: 'active' })`. Selected
 rows and tree nodes filled solid `Highlight` with `HighlightText` text where
 they had previously been a nearly-invisible white tint; a keyboard-focused
 button or row showed a `Highlight` outline where the box-shadow ring had been
-fully dropped; the progress bar kept a visible `CanvasText`-bordered track
-with a `Highlight` fill instead of vanishing (white fill on a white,
-borderless track); and the settings switch showed a `CanvasText` thumb and a
-`Highlight` fill when checked, instead of two identical `Canvas` rectangles.
-`StatusBadge` needed no change — it already keeps a solid border and system
-text colour under forced colours, so it was left alone.
+fully dropped, and a focused _and selected_ row (the normal state while
+multi-selecting with Space or Shift+Arrow) kept a visible `HighlightText`
+outline rather than the same colour as the fill it sits on; the progress bar
+kept a visible `CanvasText`-bordered track with a `Highlight` fill instead of
+vanishing (white fill on a white, borderless track); and the settings switch
+showed a `CanvasText` thumb against a `Canvas` track when unchecked and a
+`HighlightText` thumb against a `Highlight` fill when checked, instead of a
+featureless solid-colour pill in either state. `StatusBadge` needed no
+change — it already keeps a solid border and system text colour under forced
+colours, so it was left alone.
+
+Not covered by this pass: the `--chart-*` tokens stay brand-`oklch()` outside
+selection, so folder icons (`text-chart-3`) and the treemap/age-view fills
+keep their normal colour under forced colours (`--chart-3` only becomes
+`HighlightText` once its row is selected); and a disabled primary button
+(e.g. "Save scan defaults" before a change is made) paints a solid `Highlight`
+fill with `GrayText` text, legible only because `disabled:opacity-50` washes
+it out. Neither is a regression — both predate this change — but neither is
+audited here either.
 
 This does not verify real Windows high-contrast: Chromium's emulated palette
 (measured today: `Canvas` #fff, `CanvasText` #000, `Highlight`

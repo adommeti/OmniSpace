@@ -221,8 +221,9 @@
    v4 emits utilities inside a cascade layer, and an unlayered author rule beats a layered
    one regardless of specificity, so no component needs an `!important` or a class change.
    forced-color-adjust: none is used surgically -- only where a rule needs a colour Chromium
-   would otherwise strip (selection fill, progress fill, switch fill) -- never on a
-   container, or the whole subtree loses the user's chosen palette. See
+   would otherwise strip (progress fill, switch thumb/track) -- never on a container, or the
+   whole subtree loses the user's chosen palette. Selection fill needs no opt-out: it paints
+   literal system-colour keywords, which Chromium honours with or without one. See
    docs/ACCESSIBILITY.md for what was measured. */
 @media (forced-colors: active) {
   :root,
@@ -284,6 +285,13 @@
   [role="grid"]:focus-visible {
     outline-offset: -2px;
   }
+  /* A focused row/tree item is very often also the selected one (Space toggles selection on
+     the focused row, Shift+Arrow extends selection as focus moves), so the outline above
+     would otherwise sit at outline-offset: -2px directly on top of the Highlight fill below
+     -- Highlight-on-Highlight, invisible. Swap the outline to HighlightText once selected. */
+  [aria-selected="true"]:focus-visible {
+    outline-color: HighlightText;
+  }
 
   [aria-selected="true"],
   [aria-current="page"],
@@ -294,14 +302,20 @@
        expressed as aria-selected (grid rows, tree items, tabs), aria-current="page" (nav
        rail), aria-pressed (toggle buttons) or aria-checked on the hand-rolled segmented
        controls that are not the shadcn RadioGroup (which already gets Radix data-state
-       handling via the token remap above). */
-    forced-color-adjust: none;
+       handling via the token remap above). No forced-color-adjust here: background-color and
+       color above are already system-colour keywords, which forced-colours honours whether
+       or not the element (or its ancestor) has opted out -- verified by forcing
+       forced-color-adjust: auto over this rule, which rendered pixel-identical. Opting this
+       container out would only have bought brand-colour opacity mixes (bg-primary/25 size
+       bars) their original tint back, at the cost of every other descendant losing forced
+       colours entirely; not worth it for a decorative accent. */
     background-color: Highlight;
     color: HighlightText;
-    /* forced-color-adjust is inherited, so without re-scoping these tokens, descendant
-       Tailwind utilities (bg-primary/25 size bars, text-muted-foreground, ...) would keep
-       resolving to brand oklch instead of a system colour -- the exact failure this issue
-       is about. */
+    /* Tailwind utilities that read a token at full opacity (text-muted-foreground,
+       bg-primary, ...) still need re-scoping to resolve to a system-colour keyword instead of
+       brand oklch here -- the exact failure this issue is about. Opacity-mixed utilities
+       (bg-primary/25 size bars) are not literal keywords either way, so forced-colours
+       overrides them directly regardless of this remap; that's fine, they're decorative. */
     --foreground: HighlightText;
     --muted-foreground: HighlightText;
     --secondary-foreground: HighlightText;
@@ -320,6 +334,13 @@
   [aria-selected="true"] [data-slot="checkbox"] {
     border-color: HighlightText;
   }
+  /* Inside a selected row --primary is HighlightText (above), so a checked checkbox's
+     bg-primary fill and its tick (forced to HighlightText by the descendant rule above) would
+     both be HighlightText -- an invisible tick on its own box. Give the box back its Highlight
+     fill so the HighlightText tick reads against it. */
+  [aria-selected="true"] [data-slot="checkbox"][data-state="checked"] {
+    background-color: Highlight;
+  }
 
   [data-slot="progress"] {
     forced-color-adjust: none;
@@ -334,6 +355,15 @@
   [data-slot="switch-thumb"] {
     forced-color-adjust: none;
     background-color: CanvasText;
+  }
+  /* Unchecked: the track paints bg-input, which the root remap above already sends to
+     CanvasText -- the same colour as the thumb, so an "off" switch was a featureless solid
+     CanvasText pill. Give the track its own Canvas fill and a CanvasText border so the
+     CanvasText thumb reads against it. */
+  [data-slot="switch"][data-state="unchecked"] {
+    forced-color-adjust: none;
+    background-color: Canvas;
+    border-color: CanvasText;
   }
   [data-slot="switch"][data-state="checked"] {
     forced-color-adjust: none;

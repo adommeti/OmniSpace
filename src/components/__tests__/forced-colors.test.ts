@@ -28,11 +28,17 @@ function atRuleBody(source: string, head: RegExp): string {
 }
 
 const forced = atRuleBody(css, /@media\s*\(forced-colors:\s*active\)/);
+// Comments carry prose that can incidentally read like a selector or a declaration (a
+// closing `*/` is a bare `*`, a comment mentioning `forced-color-adjust: none` in passing
+// is not a rule using it) -- strip them before doing any structural/selector matching below.
+const rules = forced.replace(/\/\*[\s\S]*?\*\//g, "");
 
 const SYSTEM =
   /^(Canvas|CanvasText|GrayText|ButtonFace|ButtonText|Highlight|HighlightText|LinkText)$/;
 
-// Purely decorative tokens that need no forced-colors mapping.
+// Purely decorative at the :root level -- these need no forced-colors mapping there.
+// --chart-3 is the exception: it gets its own local remap inside the selection rule
+// instead, since that's the token the folder icon reads once a row is selected.
 const DECORATIVE_TOKENS = new Set([
   "radius",
   "chart-1",
@@ -65,28 +71,53 @@ describe("forced-colors mapping in globals.css", () => {
   });
 
   it("gives the box-shadow focus rings an outline fallback", () => {
-    expect(forced).toMatch(/:focus-visible[^{]*\{[^}]*outline:\s*2px\s+solid\s+Highlight/);
-    expect(forced).toMatch(/outline-offset:/);
+    expect(rules).toMatch(/:focus-visible[^{]*\{[^}]*outline:\s*2px\s+solid\s+Highlight/);
+    expect(rules).toMatch(/outline-offset:/);
   });
 
   it("paints selection with Highlight/HighlightText", () => {
-    expect(forced).toMatch(/\[aria-selected="true"\]/);
-    const selectionRule = /\[aria-selected="true"\][^{]*\{[^}]*\}/.exec(forced)?.[0] ?? "";
+    expect(rules).toMatch(/\[aria-selected="true"\]/);
+    // The selector list form (comma-joined with aria-current/aria-pressed/...), not the
+    // single-selector :focus-visible override below it.
+    const selectionRule = /\[aria-selected="true"\],[^{]*\{[^}]*\}/.exec(rules)?.[0] ?? "";
     expect(selectionRule).toMatch(/background-color:\s*Highlight/);
     expect(selectionRule).toMatch(/color:\s*HighlightText/);
   });
 
+  it("keeps a visible focus outline on a selected row or tree item", () => {
+    // Space/Shift+Arrow select the focused row, so :focus-visible + [aria-selected="true"]
+    // is the normal keyboard path, not a corner case -- the outline must not blend into the
+    // Highlight fill it is drawn on top of.
+    expect(rules).toMatch(
+      /\[aria-selected="true"\]:focus-visible[^{]*\{[^}]*outline-color:\s*HighlightText/,
+    );
+  });
+
+  it("keeps the unchecked switch legible", () => {
+    const unchecked =
+      /\[data-slot="switch"\]\[data-state="unchecked"\][^{]*\{[^}]*\}/.exec(rules)?.[0] ?? "";
+    expect(unchecked, "no forced-colors rule for the unchecked switch track").not.toBe("");
+    // Track and thumb (CanvasText, mapped above) must not resolve to the same colour.
+    expect(unchecked).not.toMatch(/background-color:\s*CanvasText/);
+  });
+
   it("makes the progress fill visible with a bounded track", () => {
-    expect(forced).toMatch(/\[data-slot="progress"\]/);
-    expect(forced).toMatch(/progress-indicator[^}]*\}|progress"\]\s*>\s*div/);
-    expect(forced).toMatch(/forced-color-adjust:\s*none/);
-    expect(forced).toMatch(/Highlight/);
+    expect(rules).toMatch(/\[data-slot="progress"\]/);
+    expect(rules).toMatch(/progress-indicator[^}]*\}|progress"\]\s*>\s*div/);
+    expect(rules).toMatch(/forced-color-adjust:\s*none/);
+    expect(rules).toMatch(/Highlight/);
   });
 
   it("never opts a whole subtree out of the user's palette", () => {
-    expect(forced).not.toMatch(
+    expect(rules).not.toMatch(
       /(^|[\s,])(\*|:root|html|body|#root)[^{]*\{[^}]*forced-color-adjust:\s*none/m,
     );
-    expect((forced.match(/forced-color-adjust:\s*none/g) ?? []).length).toBeLessThanOrEqual(6);
+    // Container-level state selectors (selected rows, current nav items, pressed toggles)
+    // wrap real descendants -- an opt-out there is the same subtree-wide mistake wearing a
+    // different selector, and is what a container-only check above would miss.
+    expect(rules).not.toMatch(
+      /\[aria-(?:selected|current|pressed)[^\]]*\][^{]*\{[^}]*forced-color-adjust:\s*none/,
+    );
+    expect((rules.match(/forced-color-adjust:\s*none/g) ?? []).length).toBeLessThanOrEqual(6);
   });
 });
