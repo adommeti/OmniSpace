@@ -82,7 +82,7 @@ jobs:
           fi
 
           run_url="${GITHUB_SERVER_URL:-https://github.com}/$GH_REPO/actions/runs/$RUN_ID"
-          body=$(printf 'CI run %s attempt %s died because a runner lost communication with GitHub, not a code failure:\n\n%s\nThe failed jobs were re-queued automatically; they start when the runner is back. Other failed jobs in the same run: %s' \
+          body=$(printf 'CI run %s attempt %s died because a runner lost communication with GitHub, not a code failure:\n\n%s\nThe failed jobs were re-queued automatically; they start when the runner is back. Other failed jobs in the same run:\n\n%s' \
             "$run_url" "$attempt" "$lost_list" "$real_list")
 
           echo "::notice::rerunning attempt $attempt of run $RUN_ID after a lost-runner failure (${lost[*]})"
