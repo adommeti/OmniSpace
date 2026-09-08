@@ -127,6 +127,7 @@ export {
   everyCopySelectedWarning,
   fullySelectedGroups,
   isActiveOperation,
+  planGroupKey,
   removesOriginals,
 } from "./dto/operations";
 export type {

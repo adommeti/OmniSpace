@@ -178,6 +178,9 @@ function operationError(error: unknown): AppError {
     NO_DESTINATION: "Choose a destination",
     INVALID_DESTINATION: "The destination must be a full path",
     NODE_NOT_FOUND: "Those items are not in this scan any more.",
+    INVALID_DUPLICATE_RUN_ID: "Run id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
+    DUPLICATE_RUN_NOT_FOUND: "No such duplicate run",
+    DUPLICATE_GROUP_NOT_FOUND: "No such duplicate group in this run",
   };
   return {
     code,
@@ -414,6 +417,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
           )
           ? "mapped"
           : "fixed",
+      groupMemberCount: (runId, groupId) => duplicates.groupMemberCount(runId, groupId),
     },
     now,
   );

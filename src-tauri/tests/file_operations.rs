@@ -13,9 +13,11 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use omnispace_lib::app_state::AppState;
 use omnispace_lib::db::{CatalogScan, NewScan, ScanDb, ScanWriter};
 use omnispace_lib::domain::{
-    CollisionPolicy, FileRecord, ItemIssue, ItemOutcome, NodeId, ObjectType, OperationId,
-    OperationKind, OperationState, ScanId, ScanProfile, ScanSource, ScanState, TargetKind,
+    CollisionPolicy, DuplicateRunId, FileRecord, ItemIssue, ItemOutcome, NodeId, ObjectType,
+    OperationId, OperationKind, OperationState, ScanId, ScanProfile, ScanSource, ScanState,
+    TargetKind,
 };
+use omnispace_lib::duplicates::{DuplicateRunConfig, DuplicateScope};
 use omnispace_lib::operations::{OperationItemRef, OperationPlan, PlanGroup};
 use omnispace_lib::query::PageRequest;
 
@@ -1001,6 +1003,7 @@ fn two_simultaneous_confirmations_start_exactly_one_batch() {
     let manager = Arc::new(omnispace_lib::operations::OperationManager::with_mutator(
         fx.state.dirs.clone(),
         Arc::clone(&fx.state.catalog),
+        Arc::clone(&fx.state.duplicates),
         Arc::new(omnispace_lib::operations::NoopOperationEvents),
         Arc::clone(&mutator) as Arc<dyn omnispace_lib::operations::FileMutator>,
     ));
@@ -1147,6 +1150,7 @@ fn an_overwrite_never_removes_the_destination_after_the_last_source_check() {
     let manager = Arc::new(omnispace_lib::operations::OperationManager::with_mutator(
         fx.state.dirs.clone(),
         Arc::clone(&fx.state.catalog),
+        Arc::clone(&fx.state.duplicates),
         Arc::new(omnispace_lib::operations::NoopOperationEvents),
         Arc::new(OverwriteRacer { source }) as Arc<dyn omnispace_lib::operations::FileMutator>,
     ));
@@ -1441,53 +1445,182 @@ fn a_finished_operation_is_deletable_the_instant_its_terminal_event_is_delivered
     );
 }
 
+fn wait_for_duplicate_run_terminal(state: &AppState, run_id: &DuplicateRunId) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let summary = state.duplicates.summary(run_id).expect("run summary");
+        if summary.run.state.is_terminal() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "duplicate run did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The preview's "every copy selected" warning must come from the run store,
+/// not from a client-supplied count: this test proves it by running a real
+/// duplicate-detection pass over its own tree, then previewing operations
+/// against the group that pass actually found. It doubles as the lock-order
+/// tripwire for `OperationManager::group_member_counts`: both managers share
+/// one catalog `Arc<Mutex<_>>`, so a member-count read issued while a catalog
+/// guard is still held would deadlock this test rather than merely fail it.
 #[test]
-fn preview_warns_when_every_copy_in_a_group_is_selected() {
+fn preview_reads_group_membership_from_the_run_store() {
     let fx = fixture();
-    let mut plan = fx.plan(
-        OperationKind::PermanentDelete,
-        &["alpha.txt", "beta.txt", "gamma.txt"],
-    );
-    plan.groups = vec![
-        PlanGroup {
-            group_id: 1,
-            member_count: 2,
-            items: fx.refs(&["alpha.txt", "beta.txt"]),
-        },
-        PlanGroup {
-            group_id: 2,
-            member_count: 3,
-            items: fx.refs(&["gamma.txt"]),
-        },
-    ];
-    let preview = fx.state.operations.preview(plan).expect("preview");
+    let dup_root = fx._tmp.path().join("dups");
+    fs::create_dir_all(&dup_root).expect("dup root");
+    write_file(&dup_root, "dup-1.txt", &[7u8; 64]);
+    write_file(&dup_root, "dup-2.txt", &[7u8; 64]);
+    write_file(&dup_root, "dup-3.txt", &[7u8; 64]);
+    write_file(&dup_root, "solo.txt", &[9u8; 64]);
+    let scan_id = index_tree(&fx.state, "scan-dups", &dup_root);
+
+    let started = fx
+        .state
+        .duplicates
+        .start(DuplicateRunConfig {
+            scopes: vec![DuplicateScope {
+                scan_id: scan_id.clone(),
+                node_id: None,
+            }],
+            ..DuplicateRunConfig::default()
+        })
+        .expect("start duplicate run");
+    let run_id = started.run.run_id.clone();
+    wait_for_duplicate_run_terminal(&fx.state, &run_id);
+
+    let (group_id, members): (i64, Vec<OperationItemRef>) = {
+        let db = fx.state.duplicates.open_results(&run_id).expect("results");
+        let group = db
+            .list_groups(PAGE)
+            .expect("list groups")
+            .items
+            .into_iter()
+            .next()
+            .expect("one group");
+        assert_eq!(group.member_count, 3);
+        let members = db
+            .list_group_files(group.group_id, PAGE)
+            .expect("list group files")
+            .items
+            .into_iter()
+            .map(|f| OperationItemRef {
+                scan_id: f.scan_id,
+                node_id: f.node_id,
+            })
+            .collect();
+        (group.group_id, members)
+    };
+
+    // All three members selected: the warning fires, using the store's count.
+    let mut plan = OperationPlan {
+        kind: OperationKind::PermanentDelete,
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: vec![PlanGroup {
+            run_id: run_id.clone(),
+            group_id,
+            items: members.clone(),
+        }],
+    };
+    let preview = fx.state.operations.preview(plan.clone()).expect("preview");
     assert!(
-        preview
-            .warnings
-            .iter()
-            .any(|w| w == "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is."),
+        preview.warnings.iter().any(|w| {
+            w == "Every copy in 1 duplicate group is selected. Nothing of those files would stay where it is."
+        }),
         "warnings were {:?}",
         preview.warnings
     );
 
-    // Without groups (every other view) the warning never appears.
-    let plain = fx.plan(OperationKind::PermanentDelete, &["alpha.txt"]);
-    let preview = fx.state.operations.preview(plain).expect("preview");
+    // Only two of the three members selected: a client can no longer claim a
+    // count of two by lying about member_count, so no warning fires.
+    let partial_members = members[..2].to_vec();
+    plan.items.clone_from(&partial_members);
+    plan.groups = vec![PlanGroup {
+        run_id: run_id.clone(),
+        group_id,
+        items: partial_members,
+    }];
+    let preview = fx.state.operations.preview(plan.clone()).expect("preview");
     assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
 
-    // A Copy never removes an original, so the warning would be false there:
-    // it must not appear even when every member of a group is selected.
-    let mut copy_plan = fx.plan(
-        OperationKind::Copy {
+    // Copy never removes an original, so the warning must never appear there.
+    let copy_plan = OperationPlan {
+        kind: OperationKind::Copy {
             destination: fx.out.to_string_lossy().into_owned(),
         },
-        &["alpha.txt", "beta.txt"],
-    );
-    copy_plan.groups = vec![PlanGroup {
-        group_id: 1,
-        member_count: 2,
-        items: fx.refs(&["alpha.txt", "beta.txt"]),
-    }];
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: vec![PlanGroup {
+            run_id: run_id.clone(),
+            group_id,
+            items: members.clone(),
+        }],
+    };
     let preview = fx.state.operations.preview(copy_plan).expect("preview");
     assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
+
+    // No groups on the plan: never a warning, regardless of the selection.
+    let no_groups = OperationPlan {
+        kind: OperationKind::PermanentDelete,
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: Vec::new(),
+    };
+    let preview = fx.state.operations.preview(no_groups).expect("preview");
+    assert!(!preview.warnings.iter().any(|w| w.starts_with("Every copy")));
+
+    // An unknown group id in a real run is refused, not silently ignored.
+    let unknown_group = OperationPlan {
+        kind: OperationKind::PermanentDelete,
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: vec![PlanGroup {
+            run_id: run_id.clone(),
+            group_id: group_id + 1_000,
+            items: members.clone(),
+        }],
+    };
+    assert_eq!(
+        fx.state.operations.preview(unknown_group).unwrap_err().code,
+        "DUPLICATE_GROUP_NOT_FOUND"
+    );
+
+    // An unknown run id is refused the same way.
+    let unknown_run = OperationPlan {
+        kind: OperationKind::PermanentDelete,
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: vec![PlanGroup {
+            run_id: DuplicateRunId::new("dup-nope"),
+            group_id,
+            items: members.clone(),
+        }],
+    };
+    assert_eq!(
+        fx.state.operations.preview(unknown_run).unwrap_err().code,
+        "DUPLICATE_RUN_NOT_FOUND"
+    );
+
+    // A malformed run id is refused at plan validation.
+    let malformed_run = OperationPlan {
+        kind: OperationKind::PermanentDelete,
+        items: members.clone(),
+        collision_policy: CollisionPolicy::Skip,
+        initiated_by: "test".into(),
+        groups: vec![PlanGroup {
+            run_id: DuplicateRunId::new("../x"),
+            group_id,
+            items: members,
+        }],
+    };
+    assert_eq!(
+        fx.state.operations.preview(malformed_run).unwrap_err().code,
+        "INVALID_DUPLICATE_RUN_ID"
+    );
 }

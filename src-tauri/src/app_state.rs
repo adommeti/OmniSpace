@@ -203,6 +203,7 @@ impl AppState {
         let operations = Arc::new(OperationManager::new(
             dirs.clone(),
             Arc::clone(&catalog),
+            Arc::clone(&duplicates),
             operation_events,
         ));
         let import_export = Arc::new(ImportExportManager::new(

@@ -732,10 +732,7 @@ impl DuplicateRunDb {
             |r| r.get(0),
         )?;
         if total == 0 && !self.group_exists(group_id)? {
-            return Err(AppError::validation(
-                "DUPLICATE_GROUP_NOT_FOUND",
-                "No such duplicate group in this run",
-            ));
+            return Err(group_not_found());
         }
         let mut stmt = self.conn.prepare(
             "SELECT group_id, scan_id, node_id, display_path, size, modified_at, owner_sid
@@ -777,6 +774,21 @@ impl DuplicateRunDb {
             )
             .optional()?;
         Ok(found.is_some())
+    }
+
+    /// The group's true member count, straight from the `groups` row — the
+    /// same number `list_groups` reports as `memberCount`, so a preview
+    /// warning built from this agrees with what the UI already shows.
+    pub fn group_member_count(&self, group_id: i64) -> AppResult<u64> {
+        let count: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT member_count FROM groups WHERE id = ?1",
+                params![group_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        count.map(from_db).ok_or_else(group_not_found)
     }
 
     pub fn list_failures(&self, page: PageRequest) -> AppResult<Page<DuplicateFailureEntry>> {
@@ -899,6 +911,13 @@ fn kind_text(kind: DuplicateFailureKind) -> AppResult<String> {
     crate::db::codec::enum_to_text(&kind)
 }
 
+fn group_not_found() -> AppError {
+    AppError::validation(
+        "DUPLICATE_GROUP_NOT_FOUND",
+        "No such duplicate group in this run",
+    )
+}
+
 fn to_db(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -990,5 +1009,28 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(run.confirmed_members(1, HASH, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_member_count_reads_the_groups_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut run = hashed_class(tmp.path(), 3);
+        run.build_groups(false).unwrap();
+        let group_id = run
+            .list_groups(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap()
+            .items
+            .first()
+            .unwrap()
+            .group_id;
+
+        assert_eq!(run.group_member_count(group_id).unwrap(), 3);
+        assert_eq!(
+            run.group_member_count(group_id + 99).unwrap_err().code,
+            "DUPLICATE_GROUP_NOT_FOUND"
+        );
     }
 }

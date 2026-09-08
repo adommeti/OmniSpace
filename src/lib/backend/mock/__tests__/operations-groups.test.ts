@@ -21,34 +21,68 @@ describe("fullySelectedGroups", () => {
     const plan: Pick<OperationPlan, "items" | "groups"> = {
       items: [ref(1), ref(2), ref(3)],
       groups: [
-        { groupId: 10, memberCount: 2, items: [ref(1), ref(2)] },
-        { groupId: 11, memberCount: 3, items: [ref(3)] },
-        { groupId: 12, memberCount: 1, items: [ref(99)] },
-        { groupId: 13, memberCount: 0, items: [] },
+        { runId: "run-1", groupId: 10, items: [ref(1), ref(2)] },
+        { runId: "run-1", groupId: 11, items: [ref(3)] },
+        { runId: "run-1", groupId: 12, items: [ref(99)] },
+        { runId: "run-1", groupId: 13, items: [] },
         {
+          runId: "run-1",
           groupId: 14,
-          memberCount: 2,
           items: [
             { scanId: "scan-other", nodeId: 1 },
             { scanId: "scan-other", nodeId: 2 },
           ],
         },
-        { groupId: 15, memberCount: 2, items: [ref(1), ref(1)] },
+        { runId: "run-1", groupId: 15, items: [ref(1), ref(1)] },
       ],
     };
-    expect(fullySelectedGroups(plan)).toBe(1);
-    expect(fullySelectedGroups({ items: plan.items })).toBe(0);
+    const counts = new Map([
+      ["run-1:10", 2],
+      ["run-1:11", 3],
+      ["run-1:12", 1],
+      ["run-1:13", 0],
+      ["run-1:14", 2],
+      ["run-1:15", 2],
+    ]);
+    expect(fullySelectedGroups(plan, counts)).toBe(1);
+    expect(fullySelectedGroups({ items: plan.items }, counts)).toBe(0);
   });
 
-  it("counts two entries sharing the same groupId once", () => {
+  it("counts two entries sharing the same groupId once, but keeps runs apart", () => {
     const plan: Pick<OperationPlan, "items" | "groups"> = {
       items: [ref(1), ref(2)],
       groups: [
-        { groupId: 20, memberCount: 1, items: [ref(1)] },
-        { groupId: 20, memberCount: 1, items: [ref(2)] },
+        { runId: "run-1", groupId: 20, items: [ref(1)] },
+        { runId: "run-1", groupId: 20, items: [ref(2)] },
       ],
     };
-    expect(fullySelectedGroups(plan)).toBe(1);
+    expect(fullySelectedGroups(plan, new Map([["run-1:20", 1]]))).toBe(1);
+
+    // The same groupId under two different runs counts once per run.
+    const perRun: Pick<OperationPlan, "items" | "groups"> = {
+      items: [ref(1), ref(2)],
+      groups: [
+        { runId: "run-1", groupId: 20, items: [ref(1)] },
+        { runId: "run-2", groupId: 20, items: [ref(2)] },
+      ],
+    };
+    expect(
+      fullySelectedGroups(
+        perRun,
+        new Map([
+          ["run-1:20", 1],
+          ["run-2:20", 1],
+        ]),
+      ),
+    ).toBe(2);
+  });
+
+  it("never counts a group whose key is missing from memberCounts", () => {
+    const plan: Pick<OperationPlan, "items" | "groups"> = {
+      items: [ref(1)],
+      groups: [{ runId: "run-3", groupId: 30, items: [ref(1)] }],
+    };
+    expect(fullySelectedGroups(plan, new Map())).toBe(0);
   });
 
   // Rust twin: every_copy_warning_matches_the_mock_word_for_word in
@@ -63,27 +97,81 @@ describe("fullySelectedGroups", () => {
   });
 });
 
+/** Drive the simulated duplicate engine to a terminal state. */
+async function runDuplicateRunToEnd(b: ReturnType<typeof mock>, runId: string) {
+  for (let i = 0; i < 500; i += 1) {
+    const run = await b.getDuplicateRun(runId);
+    if (run.state !== "running") return run;
+    b.tick();
+  }
+  throw new Error("mock duplicate run never finished");
+}
+
+/** A real mock duplicate run and its first confirmed group's members. */
+async function realGroup(b: ReturnType<typeof mock>) {
+  const started = await b.startDuplicateRun({
+    config: {
+      scopes: [{ scanId: "scan-completed-01", nodeId: null }],
+      minSizeBytes: 1,
+      fingerprint: true,
+      verifyBytes: false,
+      performancePreset: "balanced",
+    },
+  });
+  await runDuplicateRunToEnd(b, started.runId);
+  const groups = await b.getDuplicateGroups({
+    runId: started.runId,
+    page: { offset: 0, limit: 10 },
+  });
+  const group = groups.items[0];
+  expect(group, "the seed scan produces at least one duplicate group").toBeDefined();
+  const files = await b.getDuplicateGroupFiles({
+    runId: started.runId,
+    groupId: group!.groupId,
+    page: { offset: 0, limit: 50 },
+  });
+  const members: OperationItemRef[] = files.items.map((f) => ({
+    scanId: f.scanId,
+    nodeId: f.nodeId,
+  }));
+  return {
+    runId: started.runId,
+    groupId: group!.groupId,
+    memberCount: group!.memberCount,
+    members,
+  };
+}
+
 describe("mock preview", () => {
   it("warns when every copy in a group is selected, and stays silent otherwise", async () => {
     const backend = mock();
-    const scan = await backend.getScan("scan-completed-01");
-    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
-    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 2);
-    expect(files.length).toBe(2);
-    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+    const { runId, groupId, memberCount, members } = await realGroup(backend);
+    expect(memberCount).toBe(members.length);
 
     const withGroups = await backend.previewOperation({
       kind: { kind: "permanentDelete" },
-      items,
+      items: members,
       collisionPolicy: "skip",
       initiatedBy: "test",
-      groups: [{ groupId: 1, memberCount: 2, items }],
+      groups: [{ runId, groupId, items: members }],
     });
     expect(withGroups.warnings).toContain(everyCopySelectedWarning(1));
 
+    // A client can no longer claim a count by lying about memberCount: only
+    // some of the group's members selected means no warning.
+    const partial = members.slice(0, -1);
+    const withPartialGroup = await backend.previewOperation({
+      kind: { kind: "permanentDelete" },
+      items: partial,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+      groups: [{ runId, groupId, items: partial }],
+    });
+    expect(withPartialGroup.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+
     const without = await backend.previewOperation({
       kind: { kind: "permanentDelete" },
-      items,
+      items: members,
       collisionPolicy: "skip",
       initiatedBy: "test",
     });
@@ -93,20 +181,61 @@ describe("mock preview", () => {
 
   it("stays silent for a Copy, which never removes an original", async () => {
     const backend = mock();
-    const scan = await backend.getScan("scan-completed-01");
-    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
-    const files = largest.items.filter((n) => n.node.objectType === "file").slice(0, 2);
-    expect(files.length).toBe(2);
-    const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
+    const { runId, groupId, members } = await realGroup(backend);
 
     const preview = await backend.previewOperation({
       kind: { kind: "copy", destination: "C:\\out" },
-      items,
+      items: members,
       collisionPolicy: "skip",
       initiatedBy: "test",
-      groups: [{ groupId: 1, memberCount: 2, items }],
+      groups: [{ runId, groupId, items: members }],
     });
     expect(preview.warnings.some((w) => w.startsWith("Every copy"))).toBe(false);
+    backend.dispose();
+  });
+
+  it("refuses an unknown group, an unknown run, and a malformed run id", async () => {
+    const backend = mock();
+    const { runId, groupId, members } = await realGroup(backend);
+
+    await expect(
+      backend.previewOperation({
+        kind: { kind: "permanentDelete" },
+        items: members,
+        collisionPolicy: "skip",
+        initiatedBy: "test",
+        groups: [{ runId, groupId: groupId + 999_999, items: members }],
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "DUPLICATE_GROUP_NOT_FOUND", message: "No such duplicate group in this run" },
+    });
+
+    await expect(
+      backend.previewOperation({
+        kind: { kind: "permanentDelete" },
+        items: members,
+        collisionPolicy: "skip",
+        initiatedBy: "test",
+        groups: [{ runId: "dup-nope", groupId, items: members }],
+      }),
+    ).rejects.toMatchObject({
+      error: { code: "DUPLICATE_RUN_NOT_FOUND", message: "No such duplicate run" },
+    });
+
+    await expect(
+      backend.previewOperation({
+        kind: { kind: "permanentDelete" },
+        items: members,
+        collisionPolicy: "skip",
+        initiatedBy: "test",
+        groups: [{ runId: "../x", groupId, items: members }],
+      }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "INVALID_DUPLICATE_RUN_ID",
+        message: "Run id must be 1-64 ASCII alphanumeric, '-' or '_' characters",
+      },
+    });
     backend.dispose();
   });
 
@@ -215,8 +344,8 @@ describe("mock preview", () => {
     const items = files.map((f) => ({ scanId: scan.scanId, nodeId: f.node.nodeId }));
 
     const tooManyGroups = Array.from({ length: 10_001 }, (_, i) => ({
+      runId: "run-1",
       groupId: i,
-      memberCount: 1,
       items: [],
     }));
     await expect(
@@ -230,7 +359,7 @@ describe("mock preview", () => {
     ).rejects.toMatchObject({ error: { code: "TOO_MANY_OPERATION_GROUPS" } });
 
     const tooManyRefs = [
-      { groupId: 1, memberCount: 10_001, items: Array.from({ length: 10_001 }, (_, i) => ref(i)) },
+      { runId: "run-1", groupId: 1, items: Array.from({ length: 10_001 }, (_, i) => ref(i)) },
     ];
     await expect(
       backend.previewOperation({

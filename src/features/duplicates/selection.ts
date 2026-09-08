@@ -113,13 +113,17 @@ export function toItems(selection: Selection): OperationItemRef[] {
   return items;
 }
 
-/** The `groups` context `operations::preview` uses for the every-copy warning. */
-export function toPlanGroups(selection: Selection): OperationPlanGroup[] {
+/**
+ * The `groups` context `operations::preview` uses for the every-copy
+ * warning. Member counts are not sent — the service reads them from the run
+ * store for `runId`.
+ */
+export function toPlanGroups(selection: Selection, runId: string): OperationPlanGroup[] {
   const groups: OperationPlanGroup[] = [];
   for (const [groupId, group] of selection) {
     groups.push({
+      runId,
       groupId,
-      memberCount: group.memberCount,
       items: [...group.members.values()].map((m) => ({ scanId: m.scanId, nodeId: m.nodeId })),
     });
   }
