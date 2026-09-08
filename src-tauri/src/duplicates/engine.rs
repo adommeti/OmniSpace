@@ -37,7 +37,7 @@ use super::api::{
 };
 use super::candidates::{self, ScopeInput};
 use super::config::{DuplicateResourceConfig, DuplicateRunConfig, HASH_ALGORITHM};
-use super::hash::{self, Expected};
+use super::hash::{self, Expected, Side};
 use super::store::{DuplicateRunDb, FailureRow, HashTask, ScopeRow};
 
 /// Content hashing saturates a disk long before it saturates a CPU, and two
@@ -60,6 +60,17 @@ struct Session {
     phase: Mutex<DuplicatePhase>,
     progress: Mutex<DuplicateProgress>,
     workers: usize,
+}
+
+/// How one pass of `verify_class_once` over a confirmed class ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClassOutcome {
+    /// Every member was compared against a healthy reference.
+    Done,
+    Cancelled,
+    /// The reference itself failed; the class must be retried against the
+    /// next surviving member.
+    ReferenceFailed,
 }
 
 impl Session {
@@ -637,8 +648,10 @@ impl DuplicateManager {
     /// A hash class is as crowded as the filesystem makes it, so neither the
     /// member list nor the failure list may be held whole: both are capped at
     /// `batch_size` rows, the same bound the hashing stages already page by.
-    /// The reference is the first member of the first page and is re-read for
-    /// every comparison, exactly as before.
+    /// The reference is the first member of the first page. When the
+    /// reference itself turns out to be the broken file, `verify_class`
+    /// restarts against the next survivor rather than blaming every member
+    /// compared against it.
     ///
     /// Returns whether this class was fully compared -- `false` on a cancel.
     /// `verify_stage` uses this to decide whether stage D as a whole finished,
@@ -652,10 +665,33 @@ impl DuplicateManager {
         size: u64,
         hash: &str,
     ) -> AppResult<bool> {
+        loop {
+            match self.verify_class_once(run_id, session, run, tracker, size, hash)? {
+                ClassOutcome::Done => return Ok(true),
+                ClassOutcome::Cancelled => return Ok(false),
+                ClassOutcome::ReferenceFailed => continue,
+            }
+        }
+    }
+
+    /// One pass over a confirmed class against a single reference (the first
+    /// surviving member). Stops early -- without touching any member's
+    /// status -- when the reference itself fails, so `verify_class` can
+    /// restart against the next survivor instead of wrongly blaming members
+    /// that never actually differed from a healthy reference.
+    fn verify_class_once(
+        &self,
+        run_id: &DuplicateRunId,
+        session: &Arc<Session>,
+        run: &mut DuplicateRunDb,
+        tracker: &mut ProgressTracker,
+        size: u64,
+        hash: &str,
+    ) -> AppResult<ClassOutcome> {
         let page = self.config.batch_size.max(1);
         let mut members = run.confirmed_members(size, hash, None, page)?;
         let Some(reference) = members.first().cloned() else {
-            return Ok(true);
+            return Ok(ClassOutcome::Done);
         };
         let reference_expected = Expected {
             size: reference.size,
@@ -666,7 +702,7 @@ impl DuplicateManager {
         let mut skip_reference = true;
         loop {
             let Some(last_id) = members.last().map(|m| m.candidate_id) else {
-                return Ok(true);
+                return Ok(ClassOutcome::Done);
             };
             let exhausted = members.len() < page;
             let compared = if skip_reference {
@@ -679,6 +715,7 @@ impl DuplicateManager {
             let mut failures = Vec::new();
             let mut bytes = 0u64;
             let mut cancelled = false;
+            let mut reference_failed = false;
             for member in compared {
                 if session.cancel.is_cancelled() {
                     cancelled = true;
@@ -714,12 +751,28 @@ impl DuplicateManager {
                             ),
                         ));
                     }
-                    Ok(Err(failure)) => {
+                    Ok(Err((Side::Right, failure))) => {
                         bytes += failure.bytes_read;
                         failures.push((
                             member.candidate_id,
                             failure_row(member, failure.kind, failure.os_code, &failure.message),
                         ));
+                    }
+                    Ok(Err((Side::Left, failure))) => {
+                        // The reference broke, not this member: blame the
+                        // reference once and stop comparing against it.
+                        bytes += failure.bytes_read;
+                        failures.push((
+                            reference.candidate_id,
+                            failure_row(
+                                &reference,
+                                failure.kind,
+                                failure.os_code,
+                                &failure.message,
+                            ),
+                        ));
+                        reference_failed = true;
+                        break;
                     }
                 }
             }
@@ -733,10 +786,13 @@ impl DuplicateManager {
             });
             self.publish(run_id, session, run, tracker, false);
             if cancelled {
-                return Ok(false);
+                return Ok(ClassOutcome::Cancelled);
+            }
+            if reference_failed {
+                return Ok(ClassOutcome::ReferenceFailed);
             }
             if exhausted {
-                return Ok(true);
+                return Ok(ClassOutcome::Done);
             }
             members = run.confirmed_members(size, hash, Some(last_id), page)?;
         }
@@ -1378,6 +1434,83 @@ mod tests {
         assert!(
             drained,
             "an uninterrupted stage D over identical files must report draining"
+        );
+    }
+
+    /// Issue #89: when the reference file itself is the one that changed, the
+    /// rest of the class must still be grouped and verified -- the failure
+    /// belongs to the reference, not to every healthy member compared
+    /// against it.
+    #[test]
+    fn a_changed_reference_is_blamed_itself_and_the_rest_of_the_class_still_groups() {
+        let (tmp, manager) = manager();
+        let content = vec![0u8; 4096];
+        let paths: Vec<_> = ["f0.bin", "f1.bin", "f2.bin"]
+            .iter()
+            .map(|name| {
+                let path = tmp.path().join(name);
+                std::fs::write(&path, &content).unwrap();
+                path
+            })
+            .collect();
+
+        let config = DuplicateRunConfig {
+            verify_bytes: true,
+            ..DuplicateRunConfig::default()
+        };
+        let run_id = DuplicateRunId::new("dup-89");
+        let db_path = hashed_class_db(&manager, &run_id, &config, &paths);
+
+        // Truncate the reference (candidate id 1, ordered first) after
+        // stages A-C ran -- as if it changed between hashing and verifying.
+        std::fs::write(&paths[0], b"short").unwrap();
+
+        let session = live_session();
+        manager
+            .execute(&run_id, &config, &[], &session, &db_path)
+            .unwrap();
+
+        let run = DuplicateRunDb::open_read_only(&db_path).unwrap();
+        let failures = run
+            .list_failures(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(
+            failures.items.len(),
+            1,
+            "only the reference itself is blamed, not the healthy members"
+        );
+        assert_eq!(failures.items[0].display_path, paths[0].to_string_lossy());
+        assert_eq!(failures.items[0].kind, DuplicateFailureKind::Changed);
+        assert!(failures.items[0].message.contains("Size changed"));
+
+        let groups = run
+            .list_groups(PageRequest {
+                offset: 0,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(groups.items.len(), 1);
+        assert_eq!(groups.items[0].member_count, 2);
+        assert!(groups.items[0].verified);
+
+        let files = run
+            .list_group_files(
+                groups.items[0].group_id,
+                PageRequest {
+                    offset: 0,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert!(
+            !files
+                .items
+                .iter()
+                .any(|f| f.display_path == paths[0].to_string_lossy()),
+            "the changed reference must not appear in the surviving group"
         );
     }
 }
