@@ -110,6 +110,35 @@ describe("mock preview", () => {
     backend.dispose();
   });
 
+  it("refuses to quarantine something already inside the quarantine root", async () => {
+    const backend = mock();
+    const scan = await backend.getScan("scan-completed-01");
+    const largest = await backend.getLargestFiles({ scanId: scan.scanId, limit: 50 });
+    const file = largest.items.find((n) => n.node.objectType === "file");
+    if (!file) throw new Error("fixture has no files");
+    const items = [{ scanId: scan.scanId, nodeId: file.node.nodeId }];
+    const parent = file.node.displayPath.replace(/\\[^\\]+$/, "");
+
+    const already = await backend.previewOperation({
+      kind: { kind: "quarantine", quarantineRoot: parent },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(already.unsupported).toBe(1);
+    expect(already.items[0]?.issue).toBe("unsupported");
+    expect(already.warnings).toContain("1 item(s) cannot take part in this operation");
+
+    const elsewhere = await backend.previewOperation({
+      kind: { kind: "quarantine", quarantineRoot: "C:\\.omnispace-quarantine" },
+      items,
+      collisionPolicy: "skip",
+      initiatedBy: "test",
+    });
+    expect(elsewhere.unsupported).toBe(0);
+    backend.dispose();
+  });
+
   it("refuses a group payload past the cap, like the Rust service", async () => {
     const backend = mock();
     const scan = await backend.getScan("scan-completed-01");

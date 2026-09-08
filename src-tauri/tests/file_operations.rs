@@ -514,6 +514,58 @@ fn quarantine_preserves_the_relative_path_and_journals_the_original() {
     assert!(row.destination_path.is_some(), "and so is the destination");
 }
 
+/// Issue #96: `quarantine::is_inside` existed but had no caller, so nothing
+/// stopped a Quarantine plan whose root already contained the source item.
+/// Preview computed `<root>/<today>/<relative>`, which is neither equal to
+/// the source nor already present, so the item sailed through as an
+/// ordinary move -- nesting it one level deeper under a date folder every
+/// time it was re-quarantined, and detaching the journaled relative path
+/// from where the item actually started out.
+#[test]
+fn quarantining_something_already_in_quarantine_is_refused_at_preview() {
+    let fx = fixture();
+    let root = fx.root.join("nested");
+
+    let plan = fx.plan(
+        OperationKind::Quarantine {
+            quarantine_root: root.to_string_lossy().into_owned(),
+        },
+        &["nested/inner.txt"],
+    );
+    let preview = fx.state.operations.preview(plan).expect("preview");
+    assert_eq!(preview.unsupported, 1);
+    assert_eq!(preview.items[0].issue, Some(ItemIssue::Unsupported));
+    assert!(
+        preview
+            .warnings
+            .iter()
+            .any(|w| w == "1 item(s) cannot take part in this operation"),
+        "{:?}",
+        preview.warnings
+    );
+
+    let id = preview.operation_id.clone();
+    fx.state.operations.execute(&id).expect("execute");
+    fx.wait(&id);
+
+    assert!(
+        fx.root.join("nested/inner.txt").exists(),
+        "a refused quarantine touches nothing"
+    );
+    assert_eq!(
+        walk_files(&root).len(),
+        1,
+        "nothing lands nested under a date folder"
+    );
+    let row = fx.item(&id, "inner.txt");
+    assert_eq!(row.outcome, ItemOutcome::Failed);
+    assert_eq!(row.issue, Some(ItemIssue::Unsupported));
+    assert_eq!(
+        fx.state.operations.get(&id).unwrap().state,
+        OperationState::CompletedWithErrors
+    );
+}
+
 #[test]
 fn recycling_is_refused_rather_than_becoming_a_delete() {
     let fx = fixture();

@@ -164,6 +164,17 @@ export function shareOf(path: string): string | null {
   return m ? `\\\\${m[1]}\\${m[2]}`.toLowerCase() : null;
 }
 
+/**
+ * Mirrors `fsops::is_same_or_inside` for the Windows-form paths the mock
+ * sees: case-insensitive, `/` and `\` equivalent, component-wise prefix.
+ */
+export function isSameOrInside(ancestor: string, descendant: string): boolean {
+  const norm = (p: string) => p.toLowerCase().replace(/\//g, "\\").replace(/\\+$/, "");
+  const a = norm(ancestor);
+  const d = norm(descendant);
+  return d === a || d.startsWith(`${a}\\`);
+}
+
 /** Validate a single exclusion pattern (path prefix or glob). */
 export function validateExclusion(pattern: string): string | null {
   const trimmed = pattern.trim();

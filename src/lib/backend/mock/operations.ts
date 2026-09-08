@@ -17,7 +17,7 @@ import type {
   Recoverability,
 } from "@/lib/tauri";
 import { everyCopySelectedWarning, fullySelectedGroups, removesOriginals } from "@/lib/tauri";
-import { shareOf } from "@/lib/validation/paths";
+import { isSameOrInside, shareOf } from "@/lib/validation/paths";
 
 /** What the mock needs from the scan side to resolve a selection. */
 export interface MockOperationSource {
@@ -161,6 +161,13 @@ export class MockOperationEngine {
         if (plan.kind.kind === "recycle" && shareOf(node.displayPath) !== null) {
           // A network share has no Recycle Bin; say so at preview so the
           // confirmation counts these items out (mirrors quarantine::share_of).
+          issue = "unsupported";
+        } else if (
+          plan.kind.kind === "quarantine" &&
+          isSameOrInside(plan.kind.quarantineRoot, node.displayPath)
+        ) {
+          // Quarantining something already in quarantine would nest it one
+          // level deeper (mirrors quarantine::is_inside, issue #96).
           issue = "unsupported";
         } else if (destinationPath !== null && this.written.has(destinationPath)) {
           issue = "collision";

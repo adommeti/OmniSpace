@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseExclusions, parseWindowsPath } from "../paths";
+import { isSameOrInside, parseExclusions, parseWindowsPath } from "../paths";
 
 function ok(input: string) {
   const result = parseWindowsPath(input);
@@ -60,5 +60,19 @@ describe("parseExclusions", () => {
     const { values, errors } = parseExclusions("C:\\Windows\n\n*.tmp\nC:\\Windows\nbad|x");
     expect(values).toEqual(["C:\\Windows", "*.tmp"]);
     expect(errors).toHaveLength(1);
+  });
+});
+
+describe("isSameOrInside", () => {
+  it("matches case-insensitively across separators, mirroring fsops::is_same_or_inside", () => {
+    expect(isSameOrInside("D:\\q", "d:/Q/2026-08-16/a.txt")).toBe(true);
+    expect(isSameOrInside("D:\\q\\", "D:\\q")).toBe(true);
+    expect(isSameOrInside("D:\\q", "D:\\qq\\a.txt")).toBe(false);
+    expect(
+      isSameOrInside(
+        "\\\\fs01\\eng\\.omnispace-quarantine",
+        "\\\\FS01\\ENG\\.omnispace-quarantine\\2026-01-01\\x",
+      ),
+    ).toBe(true);
   });
 });

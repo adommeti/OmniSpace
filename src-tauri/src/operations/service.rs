@@ -1115,7 +1115,22 @@ fn assign_destinations(
         };
 
         if let Some(destination) = destination {
-            if destination == item.source {
+            // Both sides must be display-form: `item.source` is the
+            // long-path/verbatim form the scan recorded for IO, which never
+            // matches `quarantine_root`'s display form on Windows shares or
+            // drives, so the comparison lives on `item.display_path`
+            // instead (issue #96; Windows validation required).
+            let already_quarantined = match &plan.kind {
+                OperationKind::Quarantine { quarantine_root } => {
+                    quarantine::is_inside(quarantine_root, Path::new(&item.display_path))
+                }
+                _ => false,
+            };
+            if destination == item.source || already_quarantined {
+                // Quarantining something already in quarantine would nest it
+                // one level deeper and detach the journaled relative path
+                // from where the item originally lived; refuse rather than
+                // nest (issue #96).
                 item.issue = Some(ItemIssue::Unsupported);
             } else if destination.exists() {
                 item.issue = Some(ItemIssue::Collision);
