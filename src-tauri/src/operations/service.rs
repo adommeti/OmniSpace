@@ -370,7 +370,7 @@ impl OperationManager {
             missing,
             unsupported,
             recoverability: recoverability(&plan.kind, self.mutator.supports_recycle()),
-            revalidation: super::identity::revalidation_strength(),
+            revalidation: super::identity::preview_revalidation(items),
             network,
             warnings,
             items: items

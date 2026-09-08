@@ -1037,6 +1037,7 @@ export class MockQueryEngine {
     size: number;
     isDirectory: boolean;
     relative: string;
+    hasIdentity: boolean;
   }[] {
     const { summary, tree } = this.open(scanId);
     const byId = new Map(tree.nodes.map((n) => [n.record.nodeId, n]));
@@ -1056,6 +1057,7 @@ export class MockQueryEngine {
           size: node.record.logicalSize,
           isDirectory: !isFile(node),
           relative,
+          hasIdentity: node.record.fileIdentity != null,
         },
       ];
     });

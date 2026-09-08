@@ -39,6 +39,7 @@ export interface MockOperationSource {
     size: number;
     isDirectory: boolean;
     relative: string;
+    hasIdentity: boolean;
   }[];
   markScansStale(scanIds: string[], at: number): void;
   /** Drive-type answer for one letter, mirroring `recycle::platform_drive_kind`. */
@@ -55,6 +56,7 @@ interface ResolvedItem {
   size: number;
   isDirectory: boolean;
   relative: string;
+  hasIdentity: boolean;
   destinationPath: string | null;
   issue: ItemIssue | null;
 }
@@ -90,7 +92,21 @@ const MAX_ITEMS = 10_000;
  * src-tauri/src/operations/identity.rs, which yields `sizeAndTime` off
  * Windows (issue #10).
  */
-const MOCK_REVALIDATION: Revalidation = "fileIdentity";
+const PLATFORM_REVALIDATION: Revalidation = "fileIdentity";
+
+/**
+ * What this specific preview can promise, not just what the platform is
+ * capable of: a Quick-profile scan (or Custom with the identity toggle off)
+ * leaves a file node without `fileIdentity`, and the real revalidation
+ * compares identity only when the scan row also recorded one. Rust twin:
+ * `preview_revalidation` in src-tauri/src/operations/identity.rs.
+ */
+function previewRevalidation(items: ResolvedItem[]): Revalidation {
+  const everyFileHasIdentity = items.filter((i) => !i.isDirectory).every((i) => i.hasIdentity);
+  return PLATFORM_REVALIDATION === "fileIdentity" && everyFileHasIdentity
+    ? "fileIdentity"
+    : "sizeAndTime";
+}
 
 /**
  * Deterministic hash of a path, so the same mock file always behaves the same
@@ -283,6 +299,7 @@ export class MockOperationEngine {
           size: node.size,
           isDirectory: node.isDirectory,
           relative: node.relative,
+          hasIdentity: node.hasIdentity,
           destinationPath,
           issue,
         });
@@ -595,7 +612,7 @@ export class MockOperationEngine {
       missing: 0,
       unsupported,
       recoverability: recoverabilityOf(plan.kind.kind),
-      revalidation: MOCK_REVALIDATION,
+      revalidation: previewRevalidation(items),
       network,
       warnings,
       items: items.slice(0, 200).map((i): PreviewItem => ({
