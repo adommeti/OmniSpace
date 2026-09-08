@@ -23,6 +23,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use omnispace_lib::db::{
     latest_scan_db_version, AppDirs, CatalogDb, CatalogScan, NewScan, ScanDb, ScanWriter,
+    SCAN_DB_MIGRATIONS,
 };
 use omnispace_lib::domain::{
     CancellationToken, FileRecord, NodeId, ObjectType, ScanId, ScanProfile, ScanSource, ScanState,
@@ -175,6 +176,22 @@ fn crafted_view_scan_db(scratch: &Path) -> Vec<u8> {
         )
         .expect("create crafted schema");
         conn.pragma_update(None, "user_version", latest_scan_db_version())
+            .expect("set user_version");
+    }
+    fs::read(&path).expect("read crafted db")
+}
+
+/// Schema-1 shape (so `open_read_only` reports OUTDATED and import falls
+/// back to a read/write open) with `nodes` swapped for a view.
+fn crafted_outdated_view_scan_db(scratch: &Path) -> Vec<u8> {
+    let path = scratch.join("crafted-v1-view.db");
+    {
+        let conn = Connection::open(&path).expect("open sqlite");
+        conn.execute_batch(SCAN_DB_MIGRATIONS[0].sql)
+            .expect("schema 1");
+        conn.execute_batch("DROP TABLE nodes; CREATE VIEW nodes AS SELECT 1 AS id;")
+            .expect("view");
+        conn.pragma_update(None, "user_version", 1)
             .expect("set user_version");
     }
     fs::read(&path).expect("read crafted db")
@@ -711,6 +728,31 @@ fn a_scan_database_where_nodes_is_a_view_is_rejected() {
     let scan_db = crafted_view_scan_db(tmp.path());
     let checksums = correct_checksums(&manifest, &scan_db);
     let path = tmp.path().join("nodes-is-a-view.omniscan");
+    write_zip(
+        &path,
+        &[
+            ("manifest.json", &manifest),
+            ("scan.db", &scan_db),
+            ("checksums.json", &checksums),
+        ],
+    );
+    let cancel = CancellationToken::new();
+    let err = import_package(&dirs, &catalog, &path, &cancel, &mut |_, _| {}).unwrap_err();
+    assert_eq!(err.category, ErrorCategory::Import);
+    assert_eq!(err.code, "SCAN_DB_SCHEMA_INVALID");
+}
+
+/// A package whose staged database is outdated (so `open_read_only` reports
+/// `SCAN_DB_SCHEMA_OUTDATED` and import retries through `ScanDb::open`) must
+/// still be rejected when `nodes` is a view, and the migration pass must
+/// never run against it.
+#[test]
+fn an_outdated_package_whose_nodes_is_a_view_is_rejected_without_migrating() {
+    let (tmp, dirs, catalog) = setup();
+    let manifest = manifest_json("s", "D:\\Data", "completed", 1);
+    let scan_db = crafted_outdated_view_scan_db(tmp.path());
+    let checksums = correct_checksums(&manifest, &scan_db);
+    let path = tmp.path().join("outdated-nodes-is-a-view.omniscan");
     write_zip(
         &path,
         &[

@@ -269,7 +269,10 @@ impl ScanDb {
         })
     }
 
-    /// Open an existing scan database read/write, applying pending migrations.
+    /// Open an existing scan database read/write, applying pending
+    /// migrations. The core tables are checked before any migration
+    /// statement runs, because import opens hostile staged copies through
+    /// this path.
     pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
         let path = path.as_ref();
         let mut conn = Connection::open_with_flags(
@@ -279,6 +282,7 @@ impl ScanDb {
         .map_err(|e| db_error(e, path))?;
         apply_pragmas(&conn, false)?;
         check_not_newer(&conn, path)?;
+        check_core_tables(&conn, path)?;
         apply_migrations(&mut conn, SCAN_DB_MIGRATIONS)?;
         Ok(Self {
             conn,
@@ -618,6 +622,41 @@ mod tests {
             ScanDb::open_read_only(&empty).unwrap_err().code,
             "SCAN_DB_SCHEMA_MISSING"
         );
+    }
+
+    /// A read/write open must validate the core tables BEFORE it migrates:
+    /// the import path (`open_staged_at_current_schema`) opens a hostile
+    /// staged copy this way, and the migration pass must never run against a
+    /// schema that defines `nodes` as a view.
+    #[test]
+    fn open_rejects_a_core_table_view_before_any_migration_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v1-view.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCAN_DB_MIGRATIONS[0].sql).unwrap();
+            conn.execute_batch("DROP TABLE nodes; CREATE VIEW nodes AS SELECT 1 AS id;")
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        assert_eq!(
+            ScanDb::open(&path).unwrap_err().code,
+            "SCAN_DB_SCHEMA_INVALID"
+        );
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            current_version(&conn).unwrap(),
+            1,
+            "no migration may have run"
+        );
+        let migrated_objects: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('owner_names', 'nodes_fts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrated_objects, 0, "migration 2/3 objects must not exist");
     }
 
     fn insert_node(conn: &Connection, id: i64, name: &str) {

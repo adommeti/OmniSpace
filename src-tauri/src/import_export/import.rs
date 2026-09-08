@@ -423,6 +423,8 @@ fn check_sqlite_header(path: &Path) -> AppResult<()> {
 /// `SCAN_DB_SCHEMA_OUTDATED`. Only that one refusal is retried: a file that
 /// is too new, has no schema, or defines core tables as views still fails
 /// with its own code, and the migration runs on the staged copy only.
+/// `ScanDb::open` checks the core tables before its migration pass, so a
+/// crafted schema never reaches a migration statement.
 fn open_staged_at_current_schema(path: &Path) -> AppResult<ScanDb> {
     match ScanDb::open_read_only(path) {
         Err(err) if err.code == "SCAN_DB_SCHEMA_OUTDATED" => {
