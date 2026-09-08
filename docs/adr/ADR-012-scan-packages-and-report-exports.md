@@ -176,6 +176,7 @@ analysis reproducible after a round trip.
   implements the offline state and the block; it does not invent the
   reconciliation flow. FR-904/ADR-010 revalidation is the obvious machinery to
   build it on when the flow is specified.
+  **Resolved 2026-09-08** — see the revision below.
 - **Export of an in-progress scan** is permitted and labelled truthfully
   (`state` in the manifest, and the partial flag in report metadata), because
   FR-1005 requires disclosing partial state and the documents never make
@@ -206,3 +207,51 @@ and reproduce summary, filters and duplicate results." Decision 1's
 allowlist and the container format are unchanged — file operations on an
 imported scan's members stay disabled until the location is rescanned, exactly
 as before.
+
+## Revision — reconciliation is FR-904 revalidation (2026-09-08)
+
+The second "Known gap" above left "explicit live reconciliation" specified
+only by its bookends: imported scans were offline, and file operations were
+disabled "until paths are revalidated against the live filesystem", with no
+document saying what triggered that or what it checked. Issue #15 forced the
+decision.
+
+**The three open questions are answered.** Reconciliation is not a separate
+flow — it is the per-item revalidation FR-904 already specifies, implemented
+by `operations::validate::revalidate` (src-tauri/src/operations/validate.rs)
+and covered by ADR-010. It is triggered per object, not by a user action and
+not in bulk: once at preview, and again immediately before mutation. It
+checks existence, object type, size, modification time and, where the
+platform supplies one in the same encoding, stable file identity.
+
+**A bulk Reconcile action was considered and rejected.** It would duplicate
+FR-904's guarantees with a weaker, staler one — a snapshot taken once at
+"Reconcile" time would already be stale by the time an operation ran, which
+is exactly the TOCTOU gap FR-904/ADR-010 exist to close. There is nothing
+for a separate action to check that per-item revalidation does not already
+check, more reliably.
+
+**An imported scan is therefore plannable.** File operations are offered on
+its selection exactly as for a live scan, and items that cannot be
+revalidated — missing, changed or replaced — are excluded and reported
+exactly as for a live scan; nothing about the exclusion or reporting path is
+special-cased for `ScanSource::Imported`.
+
+**Absent paths are the expected outcome on another machine, not a defect.**
+`import_export/import.rs` stores the manifest's `root_display_path` verbatim
+as `display_path` and never re-roots it to the importing machine. So on any
+machine other than the one the scan was taken on, every item in an imported
+scan revalidates as `Missing` and is skipped; the preview says so through the
+"N selected item(s) are no longer where the scan found them" warning, and
+nothing is touched. That is the intended, safe outcome — the snapshot
+describes a filesystem this machine does not have, and FR-904 refuses to
+touch what it cannot find, exactly as it would for a live scan whose files
+moved out from under it.
+
+**What changed in the app.** The UI-only gate introduced by Phase 11 —
+`SelectionOperations`'s `disabledReason` prop and the
+`IMPORTED_SCAN_DISABLED_REASON` copy that fed it from an imported scan's
+`source` — is removed; nothing in `src-tauri` ever enforced it, so removing
+it changes no backend behaviour. The `Imported snapshot` badge stays, its
+copy reworded to say the snapshot is revalidated per item rather than that
+it is read-only.

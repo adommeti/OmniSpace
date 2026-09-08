@@ -179,7 +179,7 @@ Needs:
 3. Application validates package/schema/checksum.
 4. Imports or opens a local immutable copy.
 5. Scan appears in recent scans and is marked **Imported / Offline Snapshot**.
-6. File operations are disabled until paths are revalidated against the live filesystem.
+6. File operations are available; each selected path is revalidated against the live filesystem under FR-904 at operation time, and anything missing, changed or replaced is excluded and reported.
 
 ### 7.3 Export scan
 
@@ -647,7 +647,7 @@ Must not contain source file contents.
 - enforce reasonable archive limits;
 - validate package manifest and database;
 - never overwrite application config/secrets;
-- treat imported scan as offline until reconciled.
+- mark the imported scan as a snapshot; its items are revalidated individually against the live filesystem under FR-904 immediately before any operation touches them, and items that cannot be revalidated are excluded.
 
 ### FR-1003 CSV export
 

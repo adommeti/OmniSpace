@@ -50,6 +50,12 @@ fn modified_ms(path: &Path) -> i64 {
 /// Walk a real directory into a real scan database. Depth-first, parents
 /// before children, exactly as the production writer expects.
 fn index_tree(state: &AppState, name: &str, root: &Path) -> ScanId {
+    index_tree_with_source(state, name, root, ScanSource::Local)
+}
+
+/// Same as [`index_tree`], but records the scan under the given `ScanSource`
+/// -- used to build an imported-scan fixture (issue #15).
+fn index_tree_with_source(state: &AppState, name: &str, root: &Path, source: ScanSource) -> ScanId {
     let scan_id = ScanId::new(name);
     let display_root = root.to_string_lossy().into_owned();
     let db = ScanDb::create(
@@ -144,7 +150,7 @@ fn index_tree(state: &AppState, name: &str, root: &Path) -> ScanId {
             display_path: meta.root_display_path.clone(),
             target_kind: TargetKind::LocalFolder,
             profile: ScanProfile::Standard,
-            source: ScanSource::Local,
+            source,
             state: ScanState::Completed,
             started_at: 1,
             completed_at: Some(2),
@@ -174,6 +180,12 @@ struct Fixture {
 
 /// A small tree: three files at the root and one nested folder.
 fn fixture() -> Fixture {
+    fixture_with_source(ScanSource::Local)
+}
+
+/// Same as [`fixture`], but records the scan under the given `ScanSource` --
+/// used to exercise an imported scan (issue #15).
+fn fixture_with_source(source: ScanSource) -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
     let state = AppState::new(tmp.path().join("OmniSpace")).expect("app state");
     let root = tmp.path().join("data");
@@ -184,7 +196,7 @@ fn fixture() -> Fixture {
     write_file(&root, "beta.txt", b"beta!!");
     write_file(&root, "gamma.txt", b"gamma-contents");
     write_file(&root, "nested/inner.txt", b"inner");
-    let scan_id = index_tree(&state, "scan-a", &root);
+    let scan_id = index_tree_with_source(&state, "scan-a", &root, source);
     Fixture {
         _tmp: tmp,
         state,
@@ -383,6 +395,44 @@ fn a_partial_batch_finishes_the_rest_and_records_every_item() {
 
     // A copy leaves the sources alone.
     assert!(fx.root.join("alpha.txt").exists());
+}
+
+#[test]
+fn an_imported_scan_can_be_planned_against_and_absent_paths_come_back_missing() {
+    let fx = fixture_with_source(ScanSource::Imported);
+    let plan = fx.plan(
+        OperationKind::Copy {
+            destination: fx.out.to_string_lossy().into_owned(),
+        },
+        &["alpha.txt", "beta.txt"],
+    );
+    // The origin machine's paths are not re-rooted on import
+    // (import_export/import.rs keeps manifest.root_display_path), so on
+    // another machine an item simply is not there. Issue #15: that is
+    // FR-904 revalidation's answer, not a separate permission class.
+    fs::remove_file(fx.root.join("beta.txt")).expect("remove");
+    let preview = fx
+        .state
+        .operations
+        .preview(plan)
+        .expect("an imported scan can be previewed");
+    assert_eq!(preview.missing, 1);
+    assert!(preview
+        .warnings
+        .iter()
+        .any(|w| w.contains("no longer where the scan found them")));
+    let beta = preview
+        .items
+        .iter()
+        .find(|i| i.display_path.ends_with("beta.txt"))
+        .expect("beta row");
+    assert_eq!(beta.issue, Some(ItemIssue::Missing));
+    let alpha = preview
+        .items
+        .iter()
+        .find(|i| i.display_path.ends_with("alpha.txt"))
+        .expect("alpha row");
+    assert_eq!(alpha.issue, None);
 }
 
 #[test]

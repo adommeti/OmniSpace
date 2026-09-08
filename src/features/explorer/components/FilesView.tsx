@@ -13,7 +13,7 @@ import type { NodeEntry, PageRequest } from "@/lib/tauri";
 import { toAppError } from "@/lib/tauri";
 import { cn } from "@/lib/utils";
 
-import { IMPORTED_SCAN_DISABLED_REASON, SelectionOperations } from "@/features/operations";
+import { SelectionOperations } from "@/features/operations";
 
 import {
   COLUMN_LABELS,
@@ -281,7 +281,6 @@ function FilesSection({
           selectedCount={selectedIds.length}
           onClear={() => setSelection({})}
           onStarted={() => setSelection({})}
-          disabledReason={scan.source === "imported" ? IMPORTED_SCAN_DISABLED_REASON : undefined}
         />
       )}
     </>

@@ -7,7 +7,6 @@ import { createMockBackend, type OmniSpaceBackend } from "@/lib/backend";
 import { memoryStorage } from "@/lib/backend/mock/storage";
 import {
   AppErrorException,
-  DEFAULT_DUPLICATE_CONFIG,
   isActiveDuplicateRun,
   MAX_PAGE_SIZE,
   type PageRequest,
@@ -318,7 +317,7 @@ describe("duplicates workspace", () => {
     );
   });
 
-  it("lets an imported scan start an analysis and labels it as a snapshot", async () => {
+  it("lets an imported scan start an analysis and then offers file operations on its members", async () => {
     const { backend } = recording(mock());
     const user = userEvent.setup();
     renderApp(backend, "#/duplicates");
@@ -336,52 +335,12 @@ describe("duplicates workspace", () => {
 
     expect(await screen.findByRole("region", { name: /confirmed groups/i })).toBeVisible();
 
-    // The run reads; operating on its members does not.
     const groups = screen.getByRole("region", { name: /confirmed groups/i });
     await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
     await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
     const bar = await screen.findByRole("region", { name: "Selection actions" });
-    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
-    expect(within(bar).getByText(/still find duplicates in it/i)).toBeVisible();
-  });
-
-  it("fails closed on the imported-scan gate when the scan list could not be loaded", async () => {
-    const { backend } = recording(mock());
-    // Seeded directly on the backend rather than through the setup form: the
-    // duplicate engine reads scan content straight from storage, not through
-    // `listScans`, so a run can exist even while that query is broken -- and
-    // that is exactly the case this test needs to reach.
-    await backend.startDuplicateRun({
-      config: {
-        scopes: [{ scanId: "scan-completed-01", nodeId: null }],
-        minSizeBytes: 1,
-        fingerprint: DEFAULT_DUPLICATE_CONFIG.fingerprint,
-        verifyBytes: DEFAULT_DUPLICATE_CONFIG.verifyBytes,
-        performancePreset: DEFAULT_DUPLICATE_CONFIG.performancePreset,
-      },
-    });
-    await finishRun(backend);
-    backend.listScans = vi.fn().mockRejectedValue(new Error("scan list unavailable"));
-
-    const user = userEvent.setup();
-    renderApp(backend, "#/duplicates");
-
-    const groups = await screen.findByRole("region", { name: /confirmed groups/i });
-    await user.click(within(groups).getAllByRole("button", { expanded: false })[0]!);
-    await user.click(within(within(groups).getByRole("table")).getAllByRole("checkbox")[0]!);
-
-    // Whether the selection touches an imported (read-only) snapshot cannot
-    // be known without the scan list, so operations stay blocked rather than
-    // silently allowed.
-    const bar = await screen.findByRole("region", { name: "Selection actions" });
-    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
-    // Blocked while the list is loading, and still blocked — with the retry
-    // hint — once the query has given up (one retry, so past a second).
-    expect(within(bar).getByText(/offline-snapshot check cannot be made/i)).toBeVisible();
-    await waitFor(() => expect(within(bar).getByText(/could not be loaded/i)).toBeVisible(), {
-      timeout: 4000,
-    });
-    expect(within(bar).queryByRole("group", { name: "File operations" })).toBeNull();
+    expect(within(bar).getByRole("group", { name: "File operations" })).toBeVisible();
+    expect(within(bar).queryByText(/still find duplicates in it/i)).toBeNull();
   });
 
   it("shows why Cancel was refused", async () => {
