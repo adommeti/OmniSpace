@@ -40,8 +40,9 @@ serde_json = "1"
 
 [lints.rust]
 # `deny`, not `forbid`, so only src/pipe.rs (named-pipe server, security
-# descriptor and peer authentication), src/winfs.rs (handle-based path
-# resolution) and the `win32` submodule of src/fixture.rs (the runner
+# descriptor and peer authentication), src/client/pipe.rs (the app-side named
+# pipe client and THE PID ASSERTION, issue #27), src/winfs.rs (handle-based
+# path resolution) and the `win32` submodule of src/fixture.rs (the runner
 # admin/UAC probe) can opt in with `#![allow(unsafe_code)]` (ADR-015
 # decision 11).
 unsafe_code = "deny"
