@@ -124,6 +124,7 @@ impl ElevationIndex for SqliteElevationIndex {
             return Err(scan_not_finished());
         }
         let pre_graft_state = meta.state;
+        let pre_graft_completed_at = meta.completed_at;
         let writer = ScanWriter::resume(db)?;
 
         let anchor: Option<Anchor> = writer
@@ -169,6 +170,7 @@ impl ElevationIndex for SqliteElevationIndex {
             writer,
             scan_id: scan_id.clone(),
             pre_graft_state,
+            pre_graft_completed_at,
             catalog: Arc::clone(&self.catalog),
             query: Arc::clone(&self.query),
         }))
@@ -184,6 +186,12 @@ struct SqliteGraft {
     /// elevating one denied folder in an otherwise-failed scan does not
     /// silently launder its outcome.
     pre_graft_state: ScanState,
+    /// The scan's own `completed_at` before this graft touched it. `finish`
+    /// re-enters `ScanWriter::finalize` with this, not the elevation's own
+    /// finish time, so elevating one denied folder years after a scan ran
+    /// does not make it look like the scan itself just ran (duration display,
+    /// Recent Scans ordering).
+    pre_graft_completed_at: Option<i64>,
     catalog: Arc<Mutex<CatalogDb>>,
     query: Arc<SqliteQueryService>,
 }
@@ -221,6 +229,14 @@ impl ElevationGraft for SqliteGraft {
     }
 
     fn finish(self: Box<Self>, completed_at: i64) -> AppResult<()> {
+        // The pre-graft state and completed_at are preserved: this graft
+        // only attaches new rows to a scan that already finished, it does
+        // not re-run the scan, so the scan's own completion time must not
+        // become the moment the elevation happened to wrap up. `completed_at`
+        // is used only as a defensive fallback for the case (should not
+        // happen, since finalize always sets it for every terminal state)
+        // where the pre-graft metadata had none.
+        let completed_at = self.pre_graft_completed_at.unwrap_or(completed_at);
         let db = self.writer.finalize(self.pre_graft_state, completed_at)?;
         let meta = db.metadata()?;
         {
@@ -589,7 +605,14 @@ mod tests {
 
         let meta = db.metadata().unwrap();
         assert_eq!(meta.state, crate::domain::ScanState::CompletedWithErrors);
-        assert_eq!(meta.completed_at, Some(200));
+        // The scan finished at 100 before this graft ever ran; `finish(200)`
+        // is when the *elevation* wrapped up, and must not overwrite when
+        // the scan itself did (duration display, Recent Scans ordering).
+        assert_eq!(
+            meta.completed_at,
+            Some(100),
+            "a graft preserves the scan's own completed_at, not the elevation's finish time"
+        );
         assert_eq!(meta.file_count, 2, "a.txt and nested.txt");
         assert!(meta.aggregates_ready, "finalize must have re-run");
 
@@ -603,7 +626,7 @@ mod tests {
             updated.file_count, 2,
             "the catalog row must reflect the graft too"
         );
-        assert_eq!(updated.completed_at, Some(200));
+        assert_eq!(updated.completed_at, Some(100));
     }
 
     #[test]
