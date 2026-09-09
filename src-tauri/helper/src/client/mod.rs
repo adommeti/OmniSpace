@@ -428,9 +428,11 @@ fn drain_unread(sink: &mut dyn EntrySink, dir: Dir, queue: VecDeque<Dir>, reason
 /// Bounded in two independent ways (`limits`) and stoppable at any point
 /// between requests (`Transport::cancelled`). Every directory the walk does
 /// not end up requesting — because it was too deep, because the budget ran
-/// out, or because the session ended early (cancellation, or a fatal
-/// transport error) — is reported to the sink via [`EntrySink::not_read`]
-/// before this returns; nothing is silently dropped.
+/// out, or because the session ended early (cancellation, a fatal transport
+/// error, or a protocol violation) — is reported to the sink via
+/// [`EntrySink::not_read`] before this returns; nothing is silently dropped,
+/// except when the sink itself is the thing that failed, in which case there
+/// is no queue left worth draining into it.
 pub fn walk<T: Transport>(
     conversation: &mut Conversation<T>,
     sink: &mut dyn EntrySink,
@@ -502,8 +504,20 @@ pub fn walk<T: Transport>(
                     .map_err(|e| ClientError::Sink(e.0))?;
             }
             // `Done` answers a write verb; a client that only ever sends
-            // `EnumerateDir` never expects it.
-            OpResult::Done => return Err(ClientError::UnexpectedFrame(FrameKind::Response)),
+            // `EnumerateDir` never expects it. That makes this a protocol
+            // violation rather than anything `dir` itself did, so it is
+            // drained the same way a cancellation or a transport failure
+            // is — the helper is not going to answer any better for the
+            // rest of the queue either.
+            OpResult::Done => {
+                drain_unread(
+                    sink,
+                    dir,
+                    queue,
+                    "the helper answered a request this walk never sent",
+                );
+                return Err(ClientError::UnexpectedFrame(FrameKind::Response));
+            }
         }
     }
     Ok(outcome)
@@ -907,6 +921,7 @@ mod tests {
         tree: HashMap<String, Vec<DirEntry>>,
         truncate: HashSet<String>,
         refuse: HashMap<String, RefusalCode>,
+        done: HashSet<String>,
         pending: Deque<u8>,
         cancel_after_requests: Option<u32>,
         /// Counted on the *read* side: a response the walk has fully
@@ -934,6 +949,14 @@ mod tests {
 
         fn refusing(mut self, path: &str, code: RefusalCode) -> Self {
             self.refuse.insert(path.into(), code);
+            self
+        }
+
+        /// Answer a request for `path` with `OpResult::Done` — the response
+        /// shape a write verb gets, never `EnumerateDir` — standing in for a
+        /// helper that violates the protocol.
+        fn answering_done(mut self, path: &str) -> Self {
+            self.done.insert(path.into());
             self
         }
 
@@ -968,7 +991,9 @@ mod tests {
                     }
                     let request: Request = frame.decode().unwrap();
                     let Op::EnumerateDir { path } = &request.op;
-                    let result = if let Some(code) = self.refuse.get(path) {
+                    let result = if self.done.contains(path) {
+                        OpResult::Done
+                    } else if let Some(code) = self.refuse.get(path) {
                         OpResult::Refused {
                             code: *code,
                             message: "refused by the script".into(),
@@ -1071,6 +1096,28 @@ mod tests {
             e,
             SinkEvent::Entries { path, .. } if path == "C:\\root\\ok"
         )));
+    }
+
+    #[test]
+    fn a_protocol_violation_drains_the_rest_of_the_queue_as_not_read() {
+        let transport = ScriptedTransport::default()
+            .dir("C:\\root", vec![dir_entry("a", true), dir_entry("b", true)])
+            .answering_done("C:\\root\\a");
+        let mut conversation = Conversation::new(transport);
+        let mut sink = RecordingSink::new("C:\\root");
+        let err = walk(&mut conversation, &mut sink, WalkLimits::default()).unwrap_err();
+
+        assert_eq!(err, ClientError::UnexpectedFrame(FrameKind::Response));
+        // "a" itself was popped off the queue but never resolved, and "b"
+        // never even got a request: both must reach the sink rather than be
+        // silently dropped when the helper answers a verb this walk never
+        // sent.
+        assert!(sink.events().contains(&SinkEvent::NotRead {
+            path: "C:\\root\\a".into(),
+        }));
+        assert!(sink.events().contains(&SinkEvent::NotRead {
+            path: "C:\\root\\b".into(),
+        }));
     }
 
     #[test]
