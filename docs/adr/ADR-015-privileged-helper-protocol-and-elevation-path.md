@@ -113,6 +113,37 @@ PIPE_REJECT_REMOTE_CLIENTS` and `nMaxInstances = 1`. The name carries 128 bits
    connecting to a rogue server without these flags would hand it a usable
    impersonation token for the user.
 
+   **Addendum (issue #27, closing the app-side gap this ADR left open).** The
+   decisions above describe the server; for a full phase cycle the app never
+   actually implemented the client, so an elevated scan enumerated real data on
+   the helper's side and reported zero entries back. The client transport
+   (`Transport`, `Conversation`, the breadth-first walk, and — the one
+   Windows-specific piece — `client::pipe`, which opens the pipe with the SQOS
+   flags above and performs decision 4's `GetNamedPipeServerProcessId`
+   assertion) lives in `omnispace_helper::client`, in the **helper** crate,
+   beside the server it talks to, rather than in the app crate the client
+   conceptually belongs to. This is a deliberate exception to decision 2's
+   dependency direction, made for the reason ADR-011 exists: the app crate
+   cannot be cross-compiled to `x86_64-pc-windows-msvc` on the maintainers'
+   macOS machines (`libsqlite3-sys` needs an MSVC C toolchain, and
+   `tauri-build` compiles the Windows icon resource before type-checking
+   anything), so `cfg(windows)` code placed there is compiled for the first
+   time by the Windows CI job, roughly twenty minutes per attempt. The helper
+   crate depends on nothing but `serde`, `serde_json` and — Windows-only —
+   `windows`, so it cross-compiles cleanly, and
+   `cargo clippy -p omnispace-helper --target x86_64-pc-windows-msvc
+   --all-targets -- -D warnings` type-checks every Win32 signature in
+   `client::pipe` — the PID assertion included — on a developer's own machine,
+   in seconds, before anything is pushed. The dependency direction from
+   decision 2 is unchanged: the app crate calls into the helper crate's public
+   `client` API (`enumerate_over_pipe`, `ServerProcess`, `CancelSignal`), and
+   the helper crate still never names `omnispace_lib`. What actually reaches
+   the app crate is deliberately kept small and boring — constructing a
+   `ServerProcess` from the handle `ShellExecuteEx` already returned, building
+   a `CancelSignal`, and mapping the `Result` `enumerate_over_pipe` hands
+   back — because that is the one piece of this feature the Windows job
+   compiles for the first time.
+
 4. **Both ends authenticate, and the limits of that are stated rather than
    glossed.** The helper checks its client with `GetNamedPipeClientProcessId`,
    then defeats PID reuse by comparing `GetProcessTimes` creation time against a
@@ -307,3 +338,17 @@ Mapped-drive divergence between linked tokens needs a real share and a real
 split-token session, and 8.3 short-name normalisation needs a volume with 8.3
 enabled — disabled by default on non-system volumes in current Windows. Both are
 coverage gaps, recorded as gaps rather than papered over.
+
+`helper/tests/pipe_client.rs` (issue #27) joins this list: it spawns the real
+`omnispace-helper` binary directly (never through `ShellExecuteEx`/`runas` —
+elevation itself is still never exercised in CI) and drives the real client
+against it over a real named pipe — the full handshake and enumeration, THE
+PID ASSERTION both ways (the process the app launched is accepted; a distinct
+process claiming to be it is refused before a `Hello` is ever sent), both
+routes into a protocol mismatch, a directory that vanishes mid-session,
+cancelling a blocked read, and a clean shutdown with no requests sent. Like
+`client::pipe` itself, the file is cross-compiled and clippy-clean on macOS;
+the Windows job is its first *execution*, not its first compile, and there is
+no SKIP path for it — unlike the split-token fixture above, both ends here run
+at whatever integrity the test process itself has, so nothing in it depends on
+being elevated.
