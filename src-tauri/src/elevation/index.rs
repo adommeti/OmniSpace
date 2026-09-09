@@ -64,7 +64,12 @@ pub trait ElevationGraft {
     fn finish(self: Box<Self>, completed_at: i64) -> AppResult<()>;
 }
 
-fn scan_not_finished() -> AppError {
+/// Shared with `commands::elevation::start`, which checks this before the UAC
+/// prompt so the user is not left waiting for a helper that a scan still in
+/// progress would only have refused a moment later. One function keeps the
+/// message identical at both call sites rather than trusting two literals to
+/// stay in step.
+pub fn scan_not_finished() -> AppError {
     AppError::validation(
         ELEVATION_SCAN_NOT_FINISHED,
         "This scan has not finished yet.",

@@ -24,6 +24,7 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use omnispace_helper::client::EntrySink;
 use omnispace_helper::protocol::OpClass;
 
 use crate::error::AppResult;
@@ -54,9 +55,11 @@ impl std::fmt::Debug for ElevationOutcome {
 
 /// A live elevated helper, from the app's side.
 pub trait ElevationSession: Send + Sync {
-    /// Block until the helper has finished its task and exited. Returns the
-    /// number of directory entries the session enumerated.
-    fn run(&self) -> AppResult<u64>;
+    /// Block until the helper has finished its task and exited, driving `sink`
+    /// with whatever it enumerates along the way. The caller reads how much
+    /// was enumerated back off the sink (`ElevationGraft::entries_seen`)
+    /// afterwards — this returns only whether the session itself succeeded.
+    fn run(&self, sink: &mut dyn EntrySink) -> AppResult<()>;
 
     /// Ask the helper to stop. Idempotent, and safe to call from another
     /// thread while [`ElevationSession::run`] is blocked.
@@ -286,12 +289,21 @@ struct FakeSession {
 }
 
 impl ElevationSession for FakeSession {
-    fn run(&self) -> AppResult<u64> {
+    fn run(&self, sink: &mut dyn EntrySink) -> AppResult<()> {
         if self.blocks {
             self.gate.wait();
         }
         match &self.result {
-            Ok(entries) => Ok(*entries),
+            // A real session drives `sink` one directory listing at a time;
+            // this fake has no tree to walk, so it reports `entries`
+            // synthetic children of the root in one batch. What the service
+            // tests care about is that *something* reached the sink and that
+            // `ElevationTask.entries_seen` reflects it — not the shape of a
+            // walk this fake never performs.
+            Ok(entries) => {
+                push_synthetic_entries(sink, *entries);
+                Ok(())
+            }
             Err(why) => Err(session_failed(why.clone())),
         }
     }
@@ -303,6 +315,29 @@ impl ElevationSession for FakeSession {
             .unwrap_or_else(PoisonError::into_inner) = true;
         self.gate.open();
     }
+}
+
+/// Feed `sink` `count` synthetic directory entries under its own root. Used
+/// only by [`FakeSession`], which stands in for a real elevated enumeration in
+/// tests without a helper, a pipe or a tree to walk.
+fn push_synthetic_entries(sink: &mut dyn EntrySink, count: u64) {
+    if count == 0 {
+        return;
+    }
+    let root = sink.root();
+    let entries = (0..count)
+        .map(|i| omnispace_helper::protocol::DirEntry {
+            name: format!("fake-entry-{i}"),
+            is_dir: false,
+            is_reparse: false,
+            size: 0,
+            modified_ms: None,
+        })
+        .collect();
+    // Best-effort: a sink that refuses this batch fails the walk it would
+    // have refused for real too; `FakeSession::run`'s `Ok(())` still matches
+    // what a real session reports when the sink itself is what stopped it.
+    let _ = sink.entries(&root, entries, false);
 }
 
 /// One code for "the elevated session did not finish", shared by the fake and
@@ -332,15 +367,18 @@ mod windows_client {
     //! [`super::super::launch`] and is unit-tested on macOS. What is left here
     //! is composing the command line and calling the launcher.
 
+    use omnispace_helper::client::pipe::{CancelSignal, ServerProcess};
+    use omnispace_helper::client::{EntrySink, WalkLimits};
     use omnispace_helper::protocol::OpClass;
 
     use crate::error::{AppError, AppResult, ErrorCategory};
     use crate::locations::volumes::{volume_for_letter, VolumeKind};
 
     use super::super::capability::{elevation_unavailable, ElevationCapabilities};
+    use super::super::graft::{failure_for_exit_code, map_client_error};
     use super::super::launch::{
         check_helper_path, helper_command_line, helper_path_beside, new_pipe_name, parent_dir,
-        windows::{caller_identity, launch_elevated},
+        windows::{caller_identity, launch_elevated, ElevatedProcess},
         LaunchPolicy,
     };
     use super::{session_failed, ElevationClient, ElevationOutcome, ElevationSession};
@@ -418,36 +456,71 @@ mod windows_client {
                         )
                     })?;
             match launch_elevated(&helper, &args)? {
-                Some(process) => Ok(ElevationOutcome::Consented(Box::new(HelperSession(
-                    process,
-                )))),
+                Some(process) => {
+                    // A fresh cancel event per session: `HelperSession::cancel`
+                    // signals it to unblock a read already parked in the
+                    // kernel, which terminating the process alone cannot do
+                    // promptly (ADR-015's cancellation story, issue #27).
+                    let cancel = CancelSignal::new().map_err(|err| {
+                        session_failed(format!("could not prepare the elevated session: {err}"))
+                    })?;
+                    Ok(ElevationOutcome::Consented(Box::new(HelperSession {
+                        process,
+                        pipe_name: pipe,
+                        root: root.to_string(),
+                        cancel,
+                    })))
+                }
                 None => Ok(ElevationOutcome::Declined),
             }
         }
     }
 
-    struct HelperSession(super::super::launch::windows::ElevatedProcess);
+    struct HelperSession {
+        process: ElevatedProcess,
+        pipe_name: String,
+        root: String,
+        cancel: CancelSignal,
+    }
 
     impl ElevationSession for HelperSession {
-        fn run(&self) -> AppResult<u64> {
-            let code = self.0.wait()?;
+        fn run(&self, sink: &mut dyn EntrySink) -> AppResult<()> {
+            // THE PID ASSERTION (ADR-015 decision 4) and the handshake happen
+            // inside `enumerate_over_pipe`, in the helper crate, where they
+            // are cross-compiled and clippy-clean on macOS (ADR-011) — this
+            // is a straight-line call into it, not a reimplementation.
+            let server = ServerProcess(self.process.raw_handle());
+            let walked = omnispace_helper::client::pipe::enumerate_over_pipe(
+                &self.pipe_name,
+                server,
+                &self.root,
+                WalkLimits::default(),
+                self.cancel.clone(),
+                sink,
+            );
+            if let Err(err) = walked {
+                // The helper's own exit code is a *second*, independent
+                // diagnostic; a transport failure is what actually happened,
+                // so it is what the user sees. The process is still reaped so
+                // it never lingers past its task.
+                let _ = self.process.wait();
+                return Err(map_client_error(err));
+            }
+            let code = self.process.wait()?;
             if code == 0 {
-                // Entry counting arrives with the pipe conversation, which is
-                // the helper's `pipe` module; a launch-only session enumerates
-                // nothing this side can count.
-                Ok(0)
+                Ok(())
             } else {
                 // The helper's exit codes are the `protocol::ErrorCode` table,
-                // so a non-zero code is diagnosable even when the pipe never
-                // opened (ADR-015 decision 10).
-                Err(session_failed(format!(
-                    "The helper exited with code {code}."
-                )))
+                // so a non-zero code here (the walk finished, but the process
+                // then exited oddly) is still diagnosable (ADR-015
+                // decision 10).
+                Err(failure_for_exit_code(code))
             }
         }
 
         fn cancel(&self) {
-            self.0.terminate();
+            self.cancel.signal();
+            self.process.terminate();
         }
     }
 }
@@ -505,6 +578,52 @@ mod tests {
         );
     }
 
+    /// A trivial `EntrySink` that only counts what arrives at the root —
+    /// enough to drive [`ElevationSession::run`] in a test without a real
+    /// scan graft.
+    #[derive(Default)]
+    struct CountingSink {
+        seen: u64,
+    }
+
+    impl EntrySink for CountingSink {
+        fn root(&self) -> omnispace_helper::client::Dir {
+            omnispace_helper::client::Dir {
+                path: "C:\\x".into(),
+                key: 1,
+                depth: 0,
+            }
+        }
+
+        fn entries(
+            &mut self,
+            _dir: &omnispace_helper::client::Dir,
+            entries: Vec<omnispace_helper::protocol::DirEntry>,
+            _truncated: bool,
+        ) -> Result<Vec<omnispace_helper::client::Child>, omnispace_helper::client::SinkError>
+        {
+            self.seen += entries.len() as u64;
+            Ok(Vec::new())
+        }
+
+        fn refused(
+            &mut self,
+            _dir: &omnispace_helper::client::Dir,
+            _code: omnispace_helper::protocol::RefusalCode,
+            _message: &str,
+        ) -> Result<(), omnispace_helper::client::SinkError> {
+            Ok(())
+        }
+
+        fn not_read(
+            &mut self,
+            _dir: &omnispace_helper::client::Dir,
+            _reason: &str,
+        ) -> Result<(), omnispace_helper::client::SinkError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_consented_session_reports_what_it_enumerated() {
         let client = FakeElevationClient::enumerating(42);
@@ -514,7 +633,9 @@ mod tests {
         let ElevationOutcome::Consented(session) = outcome else {
             panic!("expected consent");
         };
-        assert_eq!(session.run().unwrap(), 42);
+        let mut sink = CountingSink::default();
+        session.run(&mut sink).unwrap();
+        assert_eq!(sink.seen, 42);
         assert!(!client.was_cancelled());
         session.cancel();
         assert!(client.was_cancelled());

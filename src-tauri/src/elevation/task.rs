@@ -134,6 +134,18 @@ impl ElevationTask {
         self.completed_at = Some(now_ms);
         self.failure = Some(failure);
     }
+
+    /// Record how much the elevated session enumerated before this task
+    /// ended here. Call before [`ElevationTask::failed`] or
+    /// [`ElevationTask::cancelled`], neither of which takes a count itself —
+    /// [`ElevationTask::completed`] already does, and a declined prompt never
+    /// ran anything to count. A session that fails or is cancelled can still
+    /// have written real rows (issue #27: scan errors, and any entries seen
+    /// before the failure, are preserved rather than discarded with the
+    /// task).
+    pub fn record_entries(&mut self, entries_seen: u64) {
+        self.entries_seen = entries_seen;
+    }
 }
 
 /// A state change on [`ELEVATION_STATE_CHANNEL`].
@@ -257,6 +269,21 @@ mod tests {
         assert_eq!(task.state, ElevationTaskState::Completed);
         assert_eq!(task.entries_seen, 12);
         assert_eq!(task.completed_at, Some(3_000));
+    }
+
+    #[test]
+    fn record_entries_is_visible_on_a_subsequent_failure_or_cancellation() {
+        let mut failed = task();
+        failed.running();
+        failed.record_entries(7);
+        failed.failed(AppError::internal("X", "boom"), 1_000);
+        assert_eq!(failed.entries_seen, 7);
+
+        let mut cancelled = task();
+        cancelled.running();
+        cancelled.record_entries(3);
+        cancelled.cancelled(1_000);
+        assert_eq!(cancelled.entries_seen, 3);
     }
 
     #[test]
