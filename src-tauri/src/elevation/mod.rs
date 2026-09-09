@@ -362,9 +362,21 @@ impl ElevationService {
             match (&result, &finish_result, cancelled) {
                 // A cancelled session reports whatever the OS made of being
                 // terminated; what the user needs to read is that they stopped
-                // it, so the cancellation wins over that message.
-                (_, _, true) => entry.task.cancelled(finished_at),
-                (Err(err), _, false) => entry.task.failed(err.clone(), finished_at),
+                // it, so the cancellation wins over that message. But a
+                // failure re-finalizing the scan is a second, independent
+                // problem (issue #27) and must not vanish just because the
+                // task still reads as cancelled — it rides along as this
+                // task's one `failure`, the only place left for it.
+                (_, _, true) => entry
+                    .task
+                    .cancelled(finish_result.as_ref().err().cloned(), finished_at),
+                // The session's own error is the headline either way; a
+                // finalize failure on top of it is folded into `details`
+                // rather than replacing it or being dropped.
+                (Err(err), _, false) => entry.task.failed(
+                    fold_finish_failure(err.clone(), &finish_result),
+                    finished_at,
+                ),
                 (Ok(()), Err(err), false) => entry.task.failed(err.clone(), finished_at),
                 (Ok(()), Ok(()), false) => entry.task.completed(entries_seen, finished_at),
             }
@@ -411,6 +423,27 @@ impl ElevationService {
 /// time, and unique within a process without a UUID dependency.
 fn new_task_id(counter: u64, now_ms: i64) -> String {
     format!("el-{now_ms:x}-{:03x}", counter & 0xfff)
+}
+
+/// Folds a `graft.finish()` failure into `err`, the error a failed session
+/// already produced, so re-finalizing on top of an already-failing session
+/// never silently loses the second failure (issue #27: scan errors are
+/// preserved, never silently skipped, and a stale scan's aggregates are the
+/// same kind of gap). `err` stays the headline message — the session is why
+/// the task failed — the finalize failure is appended to `details` instead
+/// of replacing it.
+fn fold_finish_failure(mut err: AppError, finish_result: &AppResult<()>) -> AppError {
+    if let Err(finish_err) = finish_result {
+        let extra = format!(
+            "Re-finalizing the scan afterwards also failed: {}",
+            finish_err.message
+        );
+        err.details = Some(match err.details.take() {
+            Some(existing) => format!("{existing}\n{extra}"),
+            None => extra,
+        });
+    }
+    err
 }
 
 #[cfg(test)]
@@ -572,6 +605,74 @@ mod tests {
         assert_eq!(
             task.failure.as_ref().and_then(|f| f.details.as_deref()),
             Some("the helper exited with code 13")
+        );
+    }
+
+    /// Issue #27: a session failure is the headline, but a `graft.finish()`
+    /// failure on top of it must not silently vanish — it rides along in
+    /// `details` rather than being dropped.
+    #[test]
+    fn a_finalize_failure_on_top_of_a_session_failure_is_not_lost() {
+        let (service, _) = service(Arc::new(FakeElevationClient::scripted(vec![
+            FakeOutcome::Failed("the helper exited with code 13".into()),
+        ])));
+        let index = FakeElevationIndex::failing_finish(AppError::internal(
+            "SCAN_FINALIZE_FAILED",
+            "could not rebuild totals",
+        ));
+        let task = service
+            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000, &index)
+            .unwrap();
+        assert_eq!(task.state, ElevationTaskState::Failed);
+        let details = task
+            .failure
+            .as_ref()
+            .and_then(|f| f.details.as_deref())
+            .expect("a failure must still be recorded");
+        assert!(
+            details.contains("the helper exited with code 13"),
+            "the session's own reason must stay, not be replaced: {details}"
+        );
+        assert!(
+            details.contains("could not rebuild totals"),
+            "the finalize failure must not be lost: {details}"
+        );
+    }
+
+    /// Issue #27: a cancelled task still reads as cancelled, but a
+    /// `graft.finish()` failure that happens while wrapping up a
+    /// cancellation must not vanish just because there is no session error
+    /// to attach it to.
+    #[test]
+    fn a_finalize_failure_after_cancellation_is_not_lost() {
+        let client = Arc::new(FakeElevationClient::enumerating(5).blocking_sessions());
+        let (service, events) = service(Arc::clone(&client) as Arc<dyn ElevationClient>);
+        let index = FakeElevationIndex::failing_finish(AppError::internal(
+            "SCAN_FINALIZE_FAILED",
+            "could not rebuild totals",
+        ));
+
+        let runner = Arc::clone(&service);
+        let handle = std::thread::spawn(move || {
+            runner.start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000, &index)
+        });
+
+        wait_until("the task never reached `running`", || {
+            events.states().contains(&ElevationTaskState::Running)
+        });
+        let task_id = events.events()[0].task.task_id.clone();
+        service.cancel(&task_id).unwrap();
+
+        let task = handle.join().expect("start thread panicked").unwrap();
+        assert_eq!(
+            task.state,
+            ElevationTaskState::Cancelled,
+            "the cancellation is still what happened, not a failure"
+        );
+        assert_eq!(
+            task.failure.as_ref().map(|f| f.code.as_str()),
+            Some("SCAN_FINALIZE_FAILED"),
+            "the finalize failure must still be on the record, not discarded"
         );
     }
 
