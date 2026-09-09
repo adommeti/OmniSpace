@@ -1,0 +1,251 @@
+{
+  "environment": {
+    "os": "windows",
+    "arch": "x86_64",
+    "cpus": 2,
+    "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+    "profile": "release",
+    "fixture_rows": 2000001,
+    "seed": 2026,
+    "batch_size": 2000,
+    "samples_per_measurement": 20,
+    "rss_available": false
+  },
+  "measurements": [
+    {
+      "name": "db write throughput",
+      "unit": "rows/s",
+      "n": 1,
+      "p50": 2894.283808731968,
+      "p95": 2894.283808731968,
+      "min": 2894.283808731968,
+      "max": 2894.283808731968,
+      "mean": 2894.283808731968,
+      "note": "single build; n=1, no percentile"
+    },
+    {
+      "name": "db batch throughput",
+      "unit": "batches/s",
+      "n": 1,
+      "p50": 1.448588321976189,
+      "p95": 1.448588321976189,
+      "min": 1.448588321976189,
+      "max": 1.448588321976189,
+      "mean": 1.448588321976189,
+      "note": "batches = ceil(rows / batch_size)"
+    },
+    {
+      "name": "db write wall clock",
+      "unit": "s",
+      "n": 1,
+      "p50": 691.0175823,
+      "p95": 691.0175823,
+      "min": 691.0175823,
+      "max": 691.0175823,
+      "mean": 691.0175823
+    },
+    {
+      "name": "finalize (indexes + rollups + ANALYZE)",
+      "unit": "s",
+      "n": 1,
+      "p50": 79.8564646,
+      "p95": 79.8564646,
+      "min": 79.8564646,
+      "max": 79.8564646,
+      "mean": 79.8564646
+    },
+    {
+      "name": "db file size",
+      "unit": "MiB",
+      "n": 1,
+      "p50": 1097.86328125,
+      "p95": 1097.86328125,
+      "min": 1097.86328125,
+      "max": 1097.86328125,
+      "mean": 1097.86328125
+    },
+    {
+      "name": "children of root (size desc, 100)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 4.646100000000001,
+      "p95": 4.9745,
+      "min": 4.3626000000000005,
+      "max": 5.2376000000000005,
+      "mean": 4.657825
+    },
+    {
+      "name": "children of subdir (name asc, page 3)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.2392,
+      "p95": 0.3031,
+      "min": 0.1303,
+      "max": 0.3069,
+      "mean": 0.2205
+    },
+    {
+      "name": "scope summary (root)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.0352,
+      "p95": 0.0649,
+      "min": 0.0347,
+      "max": 0.085,
+      "mean": 0.041210000000000004
+    },
+    {
+      "name": "scope summary (subdir)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.1114,
+      "p95": 0.14229999999999998,
+      "min": 0.11019999999999999,
+      "max": 0.1589,
+      "mean": 0.11649500000000002
+    },
+    {
+      "name": "top 100 files (root)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.3401,
+      "p95": 0.38380000000000003,
+      "min": 0.3303,
+      "max": 0.4439,
+      "mean": 0.34983
+    },
+    {
+      "name": "top 100 files (subdir)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 9.7903,
+      "p95": 10.0399,
+      "min": 9.700500000000002,
+      "max": 10.1417,
+      "mean": 9.840019999999999
+    },
+    {
+      "name": "extension breakdown (root)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 226.8203,
+      "p95": 230.1165,
+      "min": 225.0289,
+      "max": 230.90359999999998,
+      "mean": 227.03450999999995
+    },
+    {
+      "name": "extension breakdown (subdir)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 1142.1556,
+      "p95": 1150.444,
+      "min": 1125.799,
+      "max": 1161.5535,
+      "mean": 1141.00483
+    },
+    {
+      "name": "age buckets (root)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 915.2956,
+      "p95": 930.6940000000001,
+      "min": 896.4734,
+      "max": 932.1953,
+      "mean": 915.5123300000001
+    },
+    {
+      "name": "owner stale ranking (root)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 416.9654,
+      "p95": 420.9126,
+      "min": 414.3708,
+      "max": 421.4452,
+      "mean": 417.00882999999993
+    },
+    {
+      "name": "search ext=pdf,size>1MiB sort size (page 1)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.4541,
+      "p95": 0.5308999999999999,
+      "min": 0.433,
+      "max": 0.5688,
+      "mean": 0.46515499999999993
+    },
+    {
+      "name": "search same + totals",
+      "unit": "ms",
+      "n": 20,
+      "p50": 334.7693,
+      "p95": 339.5599,
+      "min": 328.4653,
+      "max": 339.7407,
+      "mean": 334.9245699999999
+    },
+    {
+      "name": "search owner + modified<1y sort modified",
+      "unit": "ms",
+      "n": 20,
+      "p50": 550.6303,
+      "p95": 579.9198,
+      "min": 547.3187,
+      "max": 586.6538,
+      "mean": 555.73022
+    },
+    {
+      "name": "search name contains 'report' (page 1)",
+      "unit": "ms",
+      "n": 20,
+      "p50": 308.8501,
+      "p95": 310.2548,
+      "min": 305.118,
+      "max": 312.7898,
+      "mean": 308.594555
+    },
+    {
+      "name": "scan errors page",
+      "unit": "ms",
+      "n": 20,
+      "p50": 0.0802,
+      "p95": 0.10840000000000001,
+      "min": 0.0743,
+      "max": 0.11069999999999999,
+      "mean": 0.082095
+    },
+    {
+      "name": "owner enrichment (mock enricher)",
+      "unit": "nodes/s",
+      "n": 1,
+      "p50": 237500.53140717334,
+      "p95": 237500.53140717334,
+      "min": 237500.53140717334,
+      "max": 237500.53140717334,
+      "mean": 237500.53140717334,
+      "note": "engine overhead only; excludes the Win32 GetNamedSecurityInfo call"
+    },
+    {
+      "name": "duplicate content hash (sha256)",
+      "unit": "MiB/s",
+      "n": 10,
+      "p50": 933.3068410297727,
+      "p95": 949.2711007020898,
+      "min": 917.3322401790805,
+      "max": 949.2711007020898,
+      "mean": 934.6694667022612,
+      "note": "SYNTHETIC: one page-cached file; not an end-to-end duplicate run"
+    },
+    {
+      "name": "duplicate fingerprint (head+tail sha256)",
+      "unit": "ms/file",
+      "n": 20,
+      "p50": 0.1368,
+      "p95": 0.17029999999999998,
+      "min": 0.1353,
+      "max": 0.3499,
+      "mean": 0.151125,
+      "note": "SYNTHETIC: one page-cached file; reads a head+tail window, not the whole file"
+    }
+  ]
+}
