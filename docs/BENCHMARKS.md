@@ -39,21 +39,32 @@ Specifically, nothing below measures:
   construction (one warmup run is discarded). First-open-after-boot latency is
   **not measured**.
 
-**Windows performance is still unmeasured as of this revision** — no run has
-been recorded. `.github/workflows/windows-bench.yml` (manual dispatch, or
-weekly) now produces one on `ghwindows01`, but until its report is committed as
+**The first Windows run has landed.** GitHub Actions run `34284287728`
+(`.github/workflows/windows-bench.yml`, commit `7266a21`, dispatched manually
+on 2026-09-08) ran `query_bench` on `ghwindows01`; its report is committed as
 `docs/bench-baselines/windows-x64.json` and the [Windows environment
-block](#environment--windows-pending-first-run) below is filled in, every
-bullet above is unmeasured on Windows too. The Windows CI job (`Windows
-build`) compiles the platform-specific code; it does not benchmark it. Anyone
-who needs a number before that first run has to go and measure it — do not
-extrapolate from this page.
+block](#environment--windows) below is filled in from it. See [Windows (NTFS)
+— first run](#windows-ntfs--first-run) for the numbers.
 
-That first run will narrow this list, but only partway: it puts the SQLite
-file on NTFS and runs the query set against it there, so "NTFS" narrows to
-"NTFS as a SQLite backing store" — not a claim about anything else on this
-list. Win32 enumeration, owner lookup, SMB, the WebView2/React side and cold
-cache stay unmeasured regardless of that run.
+This narrows exactly one bullet above, and only partway: that run's SQLite
+file lived on an NTFS volume, so "NTFS" narrows to "NTFS as a SQLite backing
+store" for the indexed query path on that one machine — not a claim about
+anything else on this list. Every other bullet stays exactly as unmeasured on
+Windows as it was before this run: Win32 enumeration (`FindFirstFileEx` /
+`NtQueryDirectoryFile`) never ran; owner lookup is still
+`MockOwnerEnricher::passthrough`, so `GetNamedSecurityInfo` and SID resolution
+against a domain controller are untouched; the scan path read zero bytes of
+real file content; nothing crossed SMB or a network; the WebView2/React side
+ran nothing; and every query figure is warm-cache, so cold-cache
+first-open latency is still not measured. The Windows CI job (`Windows
+build`) compiles the platform-specific code; it does not benchmark it.
+
+**`ghwindows01` has 2 CPUs.** The macOS machine behind every other number on
+this page has 18 cores. Do not read a Windows-vs-macOS gap in this document as
+an OS effect — most of it is core count and single-machine noise on a
+two-core box, not a filesystem or platform difference. Anyone who needs a
+number before measuring their own hardware has to go and measure it — do not
+extrapolate from this page.
 
 Two further caveats about the shape of the data:
 
@@ -164,8 +175,14 @@ reports' p50s:
 
 ## Environment
 
-The environment block below is from the run that produced every number on this
-page. It is also embedded in the JSON report.
+This page now covers two machines: macOS below, and [Windows](#environment--windows)
+further down. Each block is from the run that produced the numbers gathered
+under its own heading — the macOS block for `## Results` except where a
+subsection says otherwise, the Windows block for [Windows (NTFS) — first
+run](#windows-ntfs--first-run). Both blocks are also embedded in their
+respective JSON reports.
+
+### Environment — macOS
 
 |            |                                                                         |
 | ---------- | ----------------------------------------------------------------------- |
@@ -185,28 +202,37 @@ Caveat on the machine: this is a developer laptop, not an idle benchmark rig.
 Other builds were running on it during the session. The p95 figures absorb some
 of that noise, which is part of why the two widest gaps are as wide as they are.
 
-### Environment — Windows (pending first run)
+### Environment — Windows
 
-|            |                                                              |
-| ---------- | ------------------------------------------------------------ |
-| Machine    | pending                                                      |
-| OS         | pending                                                      |
-| Arch       | `x86_64`                                                     |
-| Toolchain  | pending                                                      |
-| Profile    | `release`                                                    |
-| Fixture    | 2,000,001 rows (80,000 directories + 1,920,000 files + root) |
-| Seed       | 2026                                                         |
-| Batch size | 2,000 (the `ScanResourceConfig` shipped default)             |
-| Samples    | pending                                                      |
-| Date       | pending                                                      |
-| Storage    | pending                                                      |
+|            |                                                                                  |
+| ---------- | -------------------------------------------------------------------------------- |
+| Machine    | Self-hosted runner `ghwindows01`, 2 CPUs (RAM not reported by the harness)       |
+| OS         | Windows (exact build not reported by the harness; `os: "windows"` in the JSON)   |
+| Arch       | `x86_64`                                                                         |
+| Toolchain  | `rustc 1.97.1 (8bab26f4f 2026-07-14)`, pinned by `/rust-toolchain.toml`          |
+| Profile    | `release`                                                                        |
+| Fixture    | 2,000,001 rows (80,000 directories + 1,920,000 files + root)                     |
+| Seed       | 2026                                                                             |
+| Batch size | 2,000 (the `ScanResourceConfig` shipped default)                                 |
+| Samples    | 20 per query, one warmup discarded                                               |
+| Date       | 2026-09-08 (manual dispatch)                                                     |
+| Storage    | Not reported by the harness (no storage field is collected on this platform)     |
+| CI run     | GitHub Actions run `34284287728`, workflow `.github/workflows/windows-bench.yml` |
+| Commit     | `7266a21`                                                                        |
 
-Filled in from the JSON artifact of the first `Windows benchmark` run; see
-[Regression tracking](#regression-tracking).
+Filled in from `docs/bench-baselines/windows-x64.json`, the artifact of that
+run; see [Regression tracking](#regression-tracking). Unlike the macOS row
+above, this machine has 2 CPUs, not 18 — keep that in mind before reading
+anything below as a Windows-vs-macOS comparison rather than a Windows number
+on its own.
 
 ---
 
 ## Results
+
+Everything below is macOS ([Environment — macOS](#environment--macos)) until
+[Windows (NTFS) — first run](#windows-ntfs--first-run) near the end of this
+section, which is Windows on its own machine.
 
 ### Ingest — writing the fixture
 
@@ -390,6 +416,97 @@ assertions on shared CI — and prints its records/sec for a human instead.
 
 ---
 
+### Windows (NTFS) — first run
+
+From `docs/bench-baselines/windows-x64.json` (GitHub Actions run
+`34284287728`, commit `7266a21`, `ghwindows01`, 2026-09-08). Same fixture
+definition, seed and batch size as the macOS numbers above; **do not read the
+two tables side by side as a Windows-vs-macOS comparison** — this runner has 2
+CPUs against the Mac's 18, so a gap between them is dominated by core count,
+not by NTFS or Windows. Treat this section as a Windows number standing on its
+own, not as a delta.
+
+**Ingest.** Single build, so `n = 1` and there are no percentiles, same as the
+macOS ingest table.
+
+| Measurement                                                               |    Value | Unit      |
+| ------------------------------------------------------------------------- | -------: | --------- |
+| DB write throughput                                                       | 2,894.28 | rows/s    |
+| DB batch throughput                                                       |     1.45 | batches/s |
+| Write wall clock                                                          |   691.02 | s         |
+| Finalize (6 indexes + `nodes_fts` + `directory_stats` rollup + `ANALYZE`) |    79.86 | s         |
+| Resulting DB file size                                                    | 1,097.86 | MiB       |
+
+The report does not include an error count for this run. Batch throughput is
+the same restatement as the macOS table — 1,001 batches (`ceil(2,000,001 /
+2,000)`) over 691.02 s. Finalize is ~10% of total ingest time here, against
+~26% on the Mac; on a 2-CPU box the write phase itself is far slower (691 s vs
+46.4 s), so the same finalize work is a smaller share of a much longer total,
+not evidence that finalize itself got cheaper. The file is 1,097.86 MiB, not
+615.3 MiB, because this fixture was built after the trigram index (`nodes_fts`,
+schema 3) landed — compare it against the "after" column in [Trigram substring
+index](#trigram-substring-index-2026-08-29-schema-3), not against the plain
+macOS ingest table above.
+
+**Memory.** `rss_available: false` in the report — this platform's harness has
+no RSS reading, so there is no Windows memory table. Nothing here says
+anything about the shipped application's working set on Windows, in either
+direction.
+
+**Query set — p50 / p95 over 20 runs.** Sorted slowest first.
+
+| Query                                       | p50 (ms) | p95 (ms) | max (ms) |
+| ------------------------------------------- | -------: | -------: | -------: |
+| extension breakdown (subdir)                | 1,142.16 | 1,150.44 | 1,161.55 |
+| age buckets (root)                          |   915.30 |   930.69 |   932.20 |
+| search owner + modified<1y sort modified    |   550.63 |   579.92 |   586.65 |
+| owner stale ranking (root)                  |   416.97 |   420.91 |   421.45 |
+| search same + totals                        |   334.77 |   339.56 |   339.74 |
+| search name contains 'report' (page 1)      |   308.85 |   310.25 |   312.79 |
+| extension breakdown (root)                  |   226.82 |   230.12 |   230.90 |
+| top 100 files (subdir)                      |     9.79 |    10.04 |    10.14 |
+| children of root (size desc, 100)           |     4.65 |     4.97 |     5.24 |
+| search ext=pdf,size>1MiB sort size (page 1) |     0.45 |     0.53 |     0.57 |
+| top 100 files (root)                        |     0.34 |     0.38 |     0.44 |
+| children of subdir (name asc, page 3)       |     0.24 |     0.30 |     0.31 |
+| scope summary (subdir)                      |     0.11 |     0.14 |     0.16 |
+| scan errors page                            |     0.08 |     0.11 |     0.11 |
+| scope summary (root)                        |     0.04 |     0.06 |     0.09 |
+
+This is the trigram-index query set (schema 3), so `search name contains
+'report' (page 1)` is served by `nodes_fts`, not the `LIKE` scan the plain
+macOS query table above measures — compare it against the schema-3 "after"
+row in the trigram section, not the macOS row of the same name. The relative
+ordering is broadly the same shape as the macOS set (whole-scan aggregates
+slowest, paged browse queries under a few ms), which is the only thing this
+table is evidence for; the absolute numbers are a 2-CPU box and should not be
+read as "Windows is Nx slower."
+
+**Owner enrichment (mock).**
+
+| Measurement                           |      Value | Unit    |
+| ------------------------------------- | ---------: | ------- |
+| Enrichment throughput (mock enricher) | 237,500.53 | nodes/s |
+
+Same caveat as the macOS figure: engine overhead only, `MockOwnerEnricher::
+passthrough`, excludes the `GetNamedSecurityInfo` call that dominates a real
+Windows enrichment pass. A floor, on the platform it will actually run on —
+but still not a forecast.
+
+**Duplicate hashing — SYNTHETIC, single file.**
+
+| Measurement                                     |    p50 |    p95 | Unit    |
+| ----------------------------------------------- | -----: | -----: | ------- |
+| Content hash (SHA-256, full 256 MiB)            | 933.31 | 949.27 | MiB/s   |
+| Fingerprint (head+tail window, 128 KiB sampled) |   0.14 |   0.17 | ms/file |
+
+Content hash n=10, fingerprint n=20. Same synthetic caveats as the macOS
+section apply unchanged: one page-cached file, CPU hashing rate rather than a
+disk rate, not an end-to-end duplicate run, and the fingerprint figure reads a
+head+tail window rather than the whole file.
+
+---
+
 ## Regression tracking
 
 Set `OMNISPACE_BENCH_JSON=<path>` and the run writes a machine-readable report:
@@ -414,11 +531,17 @@ serialises against itself — so a benchmark run overlapping a PR build or a
 release bundle shares the CPU with it and its numbers are noisy. Re-dispatch
 rather than trust a single red run on a shared runner.
 
+A baseline is now committed: `docs/bench-baselines/windows-x64.json` is
+GitHub Actions run `34284287728` at commit `7266a21`, promoted as described
+below. It has never yet caught a real regression — every run against it so far
+is the run that produced it — so treat a clean comparison as "not yet
+contradicted," not as evidence the check works.
+
 **To promote a run to the baseline**: download that run's `bench-report`
 artifact, open `windows-x64.json` and sanity-check the environment block
 (`profile: "release"`, `fixture_rows: 2000001`, `seed: 2026`, `batch_size:
 2000`), commit it to `docs/bench-baselines/windows-x64.json`, and fill in the
-[Windows environment block](#environment--windows-pending-first-run) above —
+[Windows environment block](#environment--windows) above —
 all in the same PR.
 
 When comparing two reports, check the environment block first — this is now
@@ -430,16 +553,16 @@ what `compare_reports` enforces. A run with a different `seed`, `batch_size`,
 
 ## Coverage against TEST_STRATEGY.md §5
 
-| Required metric                | Status                                                                                                                                |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------- |
-| records/sec by storage type    | **Partial.** One storage type (local NVMe) and one synthetic source. No NTFS, no SMB. Windows/NTFS run pending (`windows-bench.yml`). |
-| DB batches/sec                 | Measured — 21.6 batches/s at the shipped batch size.                                                                                  |
-| peak bounded-channel occupancy | Measured and _asserted_ by the pipeline test.                                                                                         |
-| memory                         | Measured — process RSS, 425.9 MiB. Excludes WebView2.                                                                                 |
-| common query p50/p95           | Measured — 15 query shapes, 20 samples each.                                                                                          |
-| React initial visible rows     | **Not measured.** No UI runs in any benchmark here.                                                                                   |
-| duplicate MB/s                 | **Partial and synthetic** — single page-cached file, not an end-to-end run.                                                           |
-| owner enrichment ops/sec       | **Partial** — engine overhead only, mock enricher, no Win32 call.                                                                     |
+| Required metric                | Status                                                                                                                                                                                                                                            |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| records/sec by storage type    | **Partial.** Two storage types now (local NVMe, and NTFS as a SQLite backing store on a 2-CPU Windows runner), both against the synthetic source. Still no SMB, and the Windows number is one machine's worth, not a storage-type generalization. |
+| DB batches/sec                 | Measured — 21.6 batches/s at the shipped batch size.                                                                                                                                                                                              |
+| peak bounded-channel occupancy | Measured and _asserted_ by the pipeline test.                                                                                                                                                                                                     |
+| memory                         | Measured — process RSS, 425.9 MiB. Excludes WebView2.                                                                                                                                                                                             |
+| common query p50/p95           | Measured — 15 query shapes, 20 samples each.                                                                                                                                                                                                      |
+| React initial visible rows     | **Not measured.** No UI runs in any benchmark here.                                                                                                                                                                                               |
+| duplicate MB/s                 | **Partial and synthetic** — single page-cached file, not an end-to-end run.                                                                                                                                                                       |
+| owner enrichment ops/sec       | **Partial** — engine overhead only, mock enricher, no Win32 call.                                                                                                                                                                                 |
 
 ---
 
