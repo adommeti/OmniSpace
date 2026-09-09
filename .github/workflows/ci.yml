@@ -243,5 +243,32 @@ jobs:
         working-directory: src-tauri
         env:
           OMNISPACE_ASSERT_SPLIT_TOKEN_RUNNER: ${{ vars.OMNISPACE_SPLIT_TOKEN_RUNNER }}
+      # Issue #25 acceptance criterion 3: the helper has to be proven as part of
+      # the bundle path, not only by `cargo test --workspace` above, which
+      # builds the crate but never places it where the app looks for it.
+      # `beforeBuildCommand` in tauri.conf.json (`pnpm build:tauri`) already
+      # runs `pnpm helper:sidecar` before every `tauri build`, so the step
+      # below would happen anyway, folded silently inside "Build Tauri app (no
+      # bundle)". Naming it explicitly here means a broken sidecar fails in
+      # seconds with its own log line instead of surfacing as an opaque
+      # failure three minutes into a frontend-plus-Rust build, and the
+      # existence check right after is the line that goes red on its own if
+      # the script ever stops producing a file for the host triple.
+      - name: Build the privileged helper sidecar
+        run: pnpm helper:sidecar
+      - name: Confirm the sidecar landed where externalBin expects it
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          if [ -z "$host" ]; then
+            echo "could not read the host triple from rustc -vV" >&2
+            exit 1
+          fi
+          expected="src-tauri/binaries/omnispace-helper-${host}.exe"
+          if [ ! -f "$expected" ]; then
+            echo "pnpm helper:sidecar did not produce $expected" >&2
+            exit 1
+          fi
+          echo "sidecar present: $expected"
       - name: Build Tauri app (no bundle)
         run: pnpm tauri build --no-bundle

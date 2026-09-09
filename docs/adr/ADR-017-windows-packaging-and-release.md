@@ -253,6 +253,60 @@ output, and every MSI check in the smoke script reports SKIP with its reason.
 The NSIS installer and the portable zip are unaffected and build under either
 account.
 
+### 10. The helper ships as a sidecar, unsigned, and only for the read-only verb
+
+Decision 7 gates `elevated-writes` on a signed binary. It says nothing about
+whether the helper _file_ ships at all, and this ADR originally read those as
+the same question — see "What this does not decide" below, which said
+bundling "stays true until there is a certificate." It does not. The two
+questions are reversed here because conflating them had a real cost: issue
+#27 shipped a working pipe client with nothing installed for it to talk to.
+`tauri.conf.json` declared no `externalBin` and no helper resource,
+`check_helper_path` found nothing, and elevation reported itself unsupported
+in every packaged build — unconditionally, whether or not a certificate was
+anywhere near the picture.
+
+The helper now ships as a Tauri sidecar. `pnpm helper:sidecar` resolves the
+host build triple and produces
+`src-tauri/binaries/omnispace-helper-<target-triple><exe-suffix>`;
+`tauri.conf.json` names it under `bundle.externalBin` as
+`"binaries/omnispace-helper"`, and Tauri appends the triple and suffix at
+bundle time. Decision 3's per-machine NSIS and MSI installs already place the
+main executable in `C:\Program Files`; a sidecar installs beside it, which is
+exactly the location `helper_path_beside` and `check_helper_path`
+(`src/elevation/launch.rs`) already required and every other location was
+already refused for. No runtime check changes: the same location bans that
+make the portable zip refuse elevation, below, were already correct before
+this decision and remain so after it. What changes is that a file now exists
+for the acceptance branch of that check to find.
+
+What ships is the read-only surface, and nothing wider. `elevated-writes` is
+a Cargo feature, off by default, and this decision does not touch it, enable
+it, or open a path to enabling it without its own review. ADR-015 decision 5
+gates the destructive _verbs_ on signing; nothing in the code, before or
+after this decision, ties that gate to the file's presence. A default build's
+operation enum still has exactly one variant, `EnumerateDir` — a `Delete`
+request still fails to deserialize, because the variant does not exist in the
+binary — so the file this decision bundles is the same file that could not
+delete anything before it was bundled.
+
+The honest cost is a prompt, not a new vulnerability class. Until a
+certificate exists, requesting the elevated (read-only) scan raises a UAC
+prompt reading "Unknown publisher." That is stated plainly because it is the
+real cost of this decision, not because it is a large one: decision 5's
+concern about an unsigned binary in a user-writable directory is about
+substituting a _write_ payload before the prompt is answered, and does not
+apply to a verb that can only enumerate. Waiting for a certificate would not
+have changed where the file sits — only its signature — so there is no
+security property left on the table by shipping now.
+
+Two things this decision does not change, both deliberate. `elevated-writes`
+stays compiled out, gated on signing exactly as ADR-015 decision 5 and
+decision 7 above already required. And the portable zip gains nothing: it
+unpacks to a user-writable location, `check_helper_path` refuses to launch a
+helper from one, and that refusal is the security design working, not a gap
+this decision happens to leave open.
+
 ## Consequences
 
 - A tag or a manual dispatch produces three installable artifacts and a checksum
@@ -273,13 +327,22 @@ account.
 - MSI packaging depends on the runner's identity. A runner that cannot reach
   the Windows Installer service produces a release that is missing an artifact,
   loudly.
+- Every machine-wide install now carries the helper, so the read-only elevated
+  scan actually works instead of reporting itself unsupported — and every use
+  of it shows an "Unknown publisher" UAC prompt until a certificate exists.
+  That prompt is decision 10's stated cost, not a defect to fix here.
 
 ## What this does not decide
 
-- Whether to ship the privileged helper beside the application. It is still not
-  in any bundle: `tauri.conf.json` declares no `externalBin` and no helper
+- ~~Whether to ship the privileged helper beside the application. It is still
+  not in any bundle: `tauri.conf.json` declares no `externalBin` and no helper
   resource, so `check_helper_path` finds nothing and elevation reports itself
-  unavailable. That stays true until there is a certificate.
+  unavailable. That stays true until there is a certificate.~~ Decided, and
+  reversed, by decision 10 above: the certificate gates `elevated-writes`, not
+  the file, so the file ships now. The line above was this ADR's original
+  position and is left visible, struck through, because a reader who only
+  remembers "bundling waits on a certificate" should land here and see that it
+  no longer does, and why.
 - Auto-update. `createUpdaterArtifacts` is off and no update endpoint exists.
 - ARM64 Windows. Every artifact here is x64.
 - Whether `allowDowngrades` should stay at Tauri's permissive default. At 0.1.0

@@ -87,13 +87,22 @@ are recorded there with the Windows error code, not silently omitted.
 
 `ERROR_ACCESS_DENIED` (code 5) means the scanning account lacks read access.
 
-**In this release, in-application elevation cannot resolve it.** The Errors
-view offers an elevation panel, but the privileged helper is not bundled with
-any installer, so the panel shows its reason and the button is disabled.
+**A machine-wide install can resolve it.** The Errors view offers an
+elevation panel; consenting to the UAC prompt re-reads the denied folders and
+merges what it finds into the scan. Two things to expect: the prompt reads
+"Unknown publisher" until the project has a code-signing certificate, and the
+helper it launches can only enumerate directories — it never modifies a file.
 
-The workaround is operational: run the application as an account that already
-has read access to the trees you care about — for example a member of Backup
-Operators, or a server administrator account.
+**A portable copy cannot.** The zip unpacks wherever you put it, which is
+normally a user-writable folder, and the application refuses to launch a
+privileged helper from one. The panel shows that as its reason and the button
+stays disabled. The same refusal applies to any copy running from
+`%LOCALAPPDATA%`, `%TEMP%`, `Downloads` or a removable volume.
+
+Where elevation is unavailable, the workaround is operational: run the
+application as an account that already has read access to the trees you care
+about — for example a member of Backup Operators, or a server administrator
+account.
 
 ### Owner column is empty
 

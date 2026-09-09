@@ -184,10 +184,16 @@ everything else keeps working.
 
 ## What is not in the box
 
-- **Elevation.** The privileged helper (`omnispace-helper.exe`) is not bundled
-  in any artifact. The application looks for it beside its own executable, does
-  not find it, and reports elevated operations as unavailable. This is by design
-  until the binary is signed — see ADR-015 decision 5 and ADR-017 decision 7.
+- **Elevated writes.** The privileged helper is bundled and can enumerate a
+  denied directory once elevated, but the destructive verbs (delete, move,
+  copy, rename as administrator) are compiled out of every build —
+  `elevated-writes` is a Cargo feature, off by default, gated on signing. See
+  ADR-015 decision 5 and ADR-017 decisions 7 and 10.
+- **Elevation from the portable zip.** The privileged helper is bundled with
+  the MSI and NSIS installers, not with the portable zip, and it would not
+  help there: `check_helper_path` refuses to launch a helper from a
+  user-writable directory, which is exactly where the zip unpacks. Elevation
+  is a machine-wide-install feature only.
 - **Automatic update checks.** The application checks only when asked; there is
   no launch-time or scheduled check.
 - **ARM64.**
@@ -219,6 +225,14 @@ ever exists, it is configured in `src-tauri/tauri.conf.json` under
 Signing is also the remaining gate on the privileged helper's write verbs
 (ADR-015 decision 5): they require a signed binary installed machine-wide. The
 machine-wide half is done.
+
+The helper itself ships unsigned today, same as everything else in the
+release, and that has a visible consequence at a different moment than the
+installer's SmartScreen warning above: requesting an elevated (read-only)
+scan raises its own UAC prompt, and until a certificate exists that prompt
+reads "Unknown publisher." ADR-017 decision 10 has the reasoning for shipping
+the file anyway — the certificate gates the destructive write verbs, which
+stay compiled out regardless, not the helper's presence on disk.
 
 ## Building a release
 

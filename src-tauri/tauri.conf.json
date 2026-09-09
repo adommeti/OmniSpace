@@ -4,7 +4,7 @@
   "version": "1.0.0-rc.1",
   "identifier": "dev.omnispace.app",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeDevCommand": "pnpm dev:tauri",
     "devUrl": "http://localhost:1420",
     "beforeBuildCommand": "pnpm build:tauri",
     "frontendDist": "../dist"
@@ -27,6 +27,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": ["binaries/omnispace-helper"],
     "publisher": "OmniSpace contributors",
     "copyright": "MIT licensed. See the repository for terms.",
     "category": "Utility",

@@ -15,6 +15,10 @@ dist-ssr
 dist-windows
 *.local
 
+# Privileged helper sidecar (scripts/build-helper-sidecar.mjs, issue #25).
+# Built per-target-triple on demand; never committed.
+/src-tauri/binaries/
+
 # Throwaway installer built by src-tauri/windows/check-installer-hooks.nsi.
 # CI writes it to $RUNNER_TEMP; a local run without -DOUTFILE drops it here.
 hookcheck.exe

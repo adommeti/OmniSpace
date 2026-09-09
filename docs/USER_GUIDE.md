@@ -232,11 +232,14 @@ protected folder really is empty.
 Access-denied entries (Windows error 5) mean the scanning account lacks read
 access.
 
-> **In this release, in-application elevation cannot resolve these.** The
-> elevation panel appears here, but the privileged helper is not bundled with
-> any installer, so it displays its reason and the button is disabled. Run the
-> application as an account that already has read access to the trees you care
-> about.
+> **Elevation can resolve these in a machine-wide install.** Consenting to the
+> UAC prompt re-reads the denied folders and merges the results into the scan.
+> The prompt reads "Unknown publisher" until the project has a code-signing
+> certificate, and the helper it launches can only read — it never modifies a
+> file. In a portable copy the button stays disabled and shows its reason,
+> because a privileged helper is refused from a user-writable folder; there,
+> run the application as an account that already has read access to the trees
+> you care about.
 
 ---
 

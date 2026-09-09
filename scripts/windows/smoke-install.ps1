@@ -11,13 +11,19 @@
         recorded value;
       * the MSI is a well-formed package whose payload contains the application
         executable, proven by an administrative extraction (`msiexec /a`), which
-        unpacks without installing and without elevation;
+        unpacks without installing and without elevation, and that payload also
+        contains the privileged helper (issue #25 -- a helper the bundler
+        silently dropped is exactly the bug this script exists to catch);
       * the portable zip contains a real PE image, and its file version matches
-        tauri.conf.json.
+        tauri.conf.json, and does NOT contain the helper: that layout is
+        user-writable, so `check_helper_path` refuses to launch a helper found
+        there by design (see package-release.ps1), and a helper riding along
+        anyway would be a silent, unusable payload bloat, not a feature.
 
     With -Full, and only with administrator rights:
       * the MSI installs silently, registers an uninstall entry, puts the
-        executable on disk, uninstalls silently, and takes both away again;
+        executable AND the helper on disk beside each other, uninstalls
+        silently, and takes all three away again;
       * the same for the NSIS setup executable.
 
     The second tier really installs software on the machine that runs it. It is
@@ -47,6 +53,12 @@ $ErrorActionPreference = 'Stop'
 
 $script:Failures = @()
 $script:Skips = @()
+
+# Must match `HELPER_FILE_NAME` in src-tauri/src/elevation/launch.rs -- that
+# constant is what `check_helper_path` looks for beside the app executable at
+# runtime, so this is the one name that proves elevation can find the helper
+# at all, not just that some sidecar shipped.
+$script:HelperFileName = 'omnispace-helper.exe'
 
 function Say([string]$message) { Write-Host "==> $message" }
 function Ok([string]$message) { Write-Host "    ok: $message" }
@@ -152,7 +164,16 @@ function Test-Roundtrip {
     $entry = Get-UninstallEntry $ProductName
     $exe = Get-InstalledExe $entry $ProductName
     Check ($null -ne $exe) "$Kind install put an executable on disk"
-    if ($null -ne $exe) { Ok "installed at $($exe.FullName)" }
+    $helperPath = $null
+    if ($null -ne $exe) {
+        Ok "installed at $($exe.FullName)"
+        # The helper has to land beside the app exe, not merely somewhere in
+        # the install tree -- that sibling relationship is what
+        # `check_helper_path` requires (issue #25).
+        $helperPath = Join-Path $exe.DirectoryName $script:HelperFileName
+        Check (Test-Path -LiteralPath $helperPath) `
+            "$Kind install placed $script:HelperFileName beside the app executable"
+    }
 
     if ($Kind -eq 'msi') {
         $proc = Start-Process -FilePath 'msiexec.exe' -Wait -PassThru -ArgumentList @(
@@ -181,6 +202,10 @@ function Test-Roundtrip {
     if ($null -ne $exe) {
         Check (Wait-Until { -not (Test-Path -LiteralPath $exe.FullName) } 60) `
             "$Kind uninstall removed the executable"
+    }
+    if ($null -ne $helperPath) {
+        Check (Wait-Until { -not (Test-Path -LiteralPath $helperPath) } 60) `
+            "$Kind uninstall removed $script:HelperFileName"
     }
 }
 
@@ -255,6 +280,13 @@ try {
                 $names = ($payload | ForEach-Object { $_.Name }) -join ', '
                 Ok "payload executables: $names"
             }
+            # Issue #25: tauri.conf.json declares the helper as an externalBin
+            # with no matching sidecar file, and elevation quietly reports
+            # itself unsupported in every packaged build -- no error, just a
+            # missing capability nobody notices until someone needs it. This is
+            # the check that fails loudly instead.
+            Check (($payload | Where-Object { $_.Name -eq $script:HelperFileName }).Count -eq 1) `
+                "the MSI payload contains $script:HelperFileName"
         }
     }
 
@@ -266,6 +298,14 @@ try {
         Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $unzipped
         $exes = @(Get-ChildItem -Path $unzipped -Filter '*.exe' -File)
         Check ($exes.Count -eq 1) 'the zip contains exactly one executable'
+        # The portable layout unpacks somewhere user-writable, so
+        # `check_helper_path` refuses to launch a helper found there --
+        # elevation staying unsupported in a portable install is the security
+        # design working, not a gap (see package-release.ps1). A helper file
+        # showing up here anyway would mean that boundary is being packaged
+        # around rather than respected.
+        Check (-not (Test-Path (Join-Path $unzipped $script:HelperFileName))) `
+            "the portable zip does not carry $script:HelperFileName"
         Check (Test-Path (Join-Path $unzipped 'README.txt')) 'the zip contains README.txt'
         if ($exes.Count -eq 1) {
             $header = [System.IO.File]::ReadAllBytes($exes[0].FullName)[0..1]

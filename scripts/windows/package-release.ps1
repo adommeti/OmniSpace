@@ -4,10 +4,14 @@
     directory, add a portable zip, and write a checksum file for all of them.
 
 .DESCRIPTION
-    Run this after `pnpm tauri build --bundles msi,nsis` on Windows. It does not
-    build anything itself -- it finds what the build produced, so that CI and a
-    developer at a command prompt end up with byte-identical layouts and the
-    same SHA256SUMS.txt format.
+    Run this after `pnpm helper:sidecar` and `pnpm tauri build --bundles
+    msi,nsis` on Windows. It does not build anything itself -- it finds what
+    the build produced, so that CI and a developer at a command prompt end up
+    with byte-identical layouts and the same SHA256SUMS.txt format. The
+    privileged helper travels inside the MSI and NSIS payloads on its own,
+    because it is a Tauri externalBin and the bundler resource-copies
+    externalBins automatically; this script does not stage it as a separate
+    file, and deliberately excludes it from the portable zip below.
 
     The bundle location is resolved from `cargo metadata`, not assumed to be
     `src-tauri/target`: CI parks CARGO_TARGET_DIR outside the workspace so the
@@ -30,6 +34,7 @@
     for it. Do not use it for a published release.
 
 .EXAMPLE
+    pnpm helper:sidecar
     pnpm tauri build --bundles msi,nsis
     ./scripts/windows/package-release.ps1
 #>
@@ -164,6 +169,15 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($commit)) { $commit = '
 
 $staging = Join-Path $outPath '.portable'
 New-Item -ItemType Directory -Path $staging | Out-Null
+# Only the app executable, never the privileged helper. The MSI and NSIS
+# installers get the helper for free -- it is declared as a Tauri externalBin,
+# so the bundler resource-copies it in automatically -- but this zip is
+# assembled by hand from `$exeDir`, so nothing lands here that is not copied
+# explicitly. That is deliberate, not an oversight: this layout unpacks
+# wherever the user chooses, which is exactly the non-user-writable-location
+# ban that `check_helper_path` enforces (issue #25). Shipping the helper here
+# would not gain elevation -- it is refused at launch by design -- it would
+# only ship a binary nothing on this path is allowed to use.
 Copy-Item -LiteralPath $exe.FullName -Destination $staging
 
 $readmeTemplate = Join-Path $PSScriptRoot 'PORTABLE-README.txt'
