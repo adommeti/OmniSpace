@@ -444,12 +444,9 @@ pub mod windows {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::core::{HRESULT, PCWSTR};
-    use windows::Win32::Foundation::{
-        CloseHandle, ERROR_CANCELLED, FILETIME, HANDLE, WAIT_OBJECT_0,
-    };
+    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
-        TerminateProcess, WaitForSingleObject, INFINITE,
+        GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE,
     };
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
@@ -463,39 +460,26 @@ pub mod windows {
     /// can authenticate its client without trusting a pid alone.
     ///
     /// A pid names whichever process holds that number at the moment it is
-    /// read, and Windows reuses them freely. The creation `FILETIME` is what
-    /// makes the pair an identity: the helper re-reads both through
+    /// read, and Windows reuses them freely. The creation time is what makes
+    /// the pair an identity: the helper re-reads both through
     /// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` and
     /// refuses a peer whose creation time does not match (ADR-015 decision 4).
+    ///
+    /// The `GetProcessTimes` call itself lives in
+    /// `omnispace_helper::client::pipe::current_process_identity` — the
+    /// helper crate needs the exact same identity for the client-side half of
+    /// the PID assertion, and that copy is cross-compiled and clippy-clean on
+    /// macOS (ADR-011), which this file, being part of the app crate, is not.
+    /// This is a thin delegate rather than a second implementation.
     pub fn caller_identity() -> AppResult<(u32, u64)> {
-        let mut created = FILETIME::default();
-        let mut exited = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
-        // closing and is always valid for the calling process, and all four
-        // out-parameters are owned stack values live for the whole call.
-        unsafe {
-            GetProcessTimes(
-                GetCurrentProcess(),
-                &mut created,
-                &mut exited,
-                &mut kernel,
-                &mut user,
-            )
-        }
-        .map_err(|e| {
+        omnispace_helper::client::pipe::current_process_identity().map_err(|err| {
             AppError::new(
                 ErrorCategory::Internal,
                 "ELEVATION_CALLER_IDENTITY_FAILED",
                 "Could not read this process's own identity to hand to the helper.",
             )
-            .with_details(e.to_string())
-        })?;
-        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        // SAFETY: `GetCurrentProcessId` reads a field of the current process
-        // and cannot fail.
-        Ok((unsafe { GetCurrentProcessId() }, ticks))
+            .with_details(err.to_string())
+        })
     }
 
     /// A live elevated helper. The handle is kept as a `usize` so the value is
@@ -509,6 +493,15 @@ pub mod windows {
     impl ElevatedProcess {
         fn handle(&self) -> HANDLE {
             HANDLE(self.handle as *mut c_void)
+        }
+
+        /// The raw handle, for `omnispace_helper::client::pipe::ServerProcess`.
+        /// THE PID ASSERTION (ADR-015 decision 4) needs `GetProcessId` on this
+        /// exact handle — the one `ShellExecuteEx` returned — not a pid read
+        /// some other way. Never closed through this accessor: ownership and
+        /// the matching `CloseHandle` stay with `Drop`, below.
+        pub fn raw_handle(&self) -> usize {
+            self.handle
         }
 
         /// Block until the helper exits; the process exit code comes back.
