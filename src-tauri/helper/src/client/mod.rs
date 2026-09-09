@@ -191,7 +191,9 @@ impl<T: Transport> Conversation<T> {
     pub fn request(&mut self, op: Op) -> Result<OpResult, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
-        self.send(FrameKind::Request, &Request { id, op })?;
+        if let Err(err) = self.send(FrameKind::Request, &Request { id, op }) {
+            return Err(self.stated_reason(err));
+        }
         loop {
             let frame = self.next_frame()?;
             match frame.kind {
@@ -211,6 +213,37 @@ impl<T: Transport> Conversation<T> {
                     return Err(map_error_frame(error, self.protocol));
                 }
                 other => return Err(ClientError::UnexpectedFrame(other)),
+            }
+        }
+    }
+
+    /// Recover the reason a peer that has gone away gave for going away.
+    ///
+    /// A helper that ends the session — a protocol mismatch, an idle timeout —
+    /// writes its `ErrorFrame` and then exits. Those two are one step from
+    /// this side's point of view, so the next write can hit the closed handle
+    /// before the error frame has been read. Reporting that as `Closed` would
+    /// discard the only explanation the helper gave. Windows keeps what the
+    /// server already wrote readable until it is drained, so drain it: a
+    /// reason the helper actually stated always beats `Closed`. Anything else
+    /// — a real write error, a cancellation — is returned untouched, and so is
+    /// `Closed` itself when the helper left nothing behind.
+    fn stated_reason(&mut self, closed: ClientError) -> ClientError {
+        if closed != ClientError::Closed {
+            return closed;
+        }
+        loop {
+            match self.next_frame() {
+                Ok(frame) if frame.kind == FrameKind::Error => {
+                    return match decode::<ErrorFrame>(&frame) {
+                        Ok(error) => map_error_frame(error, self.protocol),
+                        Err(err) => err,
+                    };
+                }
+                // A `Progress` or a late `Response` says nothing about why the
+                // peer left; keep draining for the frame that does.
+                Ok(_) => continue,
+                Err(_) => return closed,
             }
         }
     }
@@ -549,6 +582,12 @@ mod tests {
 
     impl Transport for FakeTransport {
         fn write_all(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
+            // A peer that has gone away fails the write, exactly as
+            // `PipeTransport::write_all` does when `WriteFile` reports the
+            // handle closed. Bytes it queued before leaving stay readable.
+            if self.closed {
+                return Err(ClientError::Closed);
+            }
             self.sent.extend_from_slice(bytes);
             Ok(())
         }
@@ -772,6 +811,40 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(err, ClientError::Closed);
+    }
+
+    /// A helper that refuses the session — a protocol mismatch, an idle
+    /// timeout — writes its `ErrorFrame` and then exits. By then this side is
+    /// already writing its next frame, so the failed write is what it notices
+    /// first. The reason the helper actually stated has to survive that:
+    /// reporting `Closed` would throw away the only explanation there is.
+    #[test]
+    fn a_reason_stated_before_the_peer_closed_survives_the_failed_write() {
+        let mut transport = FakeTransport {
+            closed: true,
+            ..Default::default()
+        };
+        transport.queue_frame(
+            FrameKind::Error,
+            &ErrorFrame {
+                code: ErrorCode::ProtocolMismatch,
+                message: "peer speaks a different protocol version".into(),
+                expected_protocol: Some(PROTOCOL_VERSION),
+            },
+        );
+        let mut conversation = Conversation::with_protocol(transport, PROTOCOL_VERSION + 1);
+        let err = conversation
+            .request(Op::EnumerateDir {
+                path: "C:\\a".into(),
+            })
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ClientError::ProtocolMismatch {
+                app: PROTOCOL_VERSION + 1,
+                helper: PROTOCOL_VERSION,
+            }
+        );
     }
 
     #[test]
