@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_EVENT, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
@@ -51,6 +51,8 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+use crate::pipe_access::CLIENT_ACCESS_MASK;
 
 use super::{walk, ClientError, Conversation, EntrySink, Transport, WalkLimits, WalkOutcome};
 
@@ -290,13 +292,25 @@ impl PipeTransport {
                 return Err(ClientError::HelperExited { exit_code });
             }
 
+            // `CLIENT_ACCESS_MASK`, not `GENERIC_READ.0 | GENERIC_WRITE.0`: the
+            // server's DACL (`crate::pipe::sddl_for`) grants this pipe's one
+            // ACE exactly that mask, deliberately withholding
+            // `FILE_CREATE_PIPE_INSTANCE` (`0x0004`, ADR-015 decision 3).
+            // `GENERIC_READ`/`GENERIC_WRITE` get expanded by the object
+            // manager into a superset that includes that bit — and Windows
+            // will not partially satisfy a `CreateFileW` request, so asking
+            // for anything broader than the server grants gets the connect
+            // denied outright with `ERROR_ACCESS_DENIED`, before a single
+            // protocol byte runs. See `crate::pipe_access` for the constant
+            // both sides share so this cannot drift again.
+            //
             // SAFETY: `wide_path` is NUL-terminated and outlives the call; no
             // security attributes or template handle are needed for a pipe
             // this process opens for itself and closes itself.
             let opened = unsafe {
                 CreateFileW(
                     PCWSTR(wide_path.as_ptr()),
-                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    CLIENT_ACCESS_MASK,
                     FILE_SHARE_MODE(0),
                     None,
                     OPEN_EXISTING,

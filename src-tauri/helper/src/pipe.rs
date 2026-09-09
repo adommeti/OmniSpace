@@ -70,6 +70,7 @@ use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
 use crate::args::LaunchArgs;
 use crate::exec::Executor;
 use crate::fs::PrivilegedFs;
+use crate::pipe_access::CLIENT_ACCESS_MASK;
 use crate::protocol::{
     Cancel, ErrorCode, ErrorFrame, Frame, FrameDecoder, FrameKind, Hello, OpResult, Request,
     Response, MAX_FRAME_BYTES, PROTOCOL_VERSION,
@@ -88,29 +89,17 @@ const IDLE_TIMEOUT_MS: u32 = 30 * 60 * 1000;
 /// longer window for a squatter to try the name.
 const CONNECT_TIMEOUT_MS: u32 = 60 * 1000;
 
-/// Exactly the rights a pipe client needs, and not one bit more.
-///
-/// `FILE_GENERIC_WRITE` is emphatically **not** used here.
-/// `FILE_CREATE_PIPE_INSTANCE` and `FILE_APPEND_DATA` are the same bit
-/// (`0x0004`), and `FILE_GENERIC_WRITE` includes it — so granting generic write
-/// would let any same-user medium-integrity process create a *second instance*
-/// of this pipe and serve the app itself. The mask below is
-/// `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
-/// FILE_WRITE_ATTRIBUTES | SYNCHRONIZE`, with `0x0004` deliberately absent. This
-/// produces a pipe that works flawlessly either way, which is why ADR-015
-/// decision 3 records it and why the Windows job asserts a second
-/// `CreateNamedPipeW` from the same token returns `ERROR_ACCESS_DENIED`.
-const CLIENT_ACCESS_MASK: u32 = 0x0010_0183;
-
 /// The security descriptor, as SDDL.
 ///
-/// `D:P` — a protected DACL with exactly one ACE, for the user who launched us.
-/// `S:(ML;;NW;;;ME)` — an explicit **medium** mandatory label. An object created
-/// by a high-integrity process is labelled High by default, and the default
-/// `NO_WRITE_UP` policy would then deny a medium-integrity client's writes
-/// *regardless of the DACL*. Omitting this line passes every test on a machine
-/// with UAC off and fails on every real user's machine, so it is not optional
-/// (ADR-015 decision 3).
+/// `D:P` — a protected DACL with exactly one ACE, for the user who launched us,
+/// granted [`CLIENT_ACCESS_MASK`] — see `crate::pipe_access` for why that mask
+/// is exactly what it is and not `FILE_GENERIC_WRITE`. `S:(ML;;NW;;;ME)` — an
+/// explicit **medium** mandatory label. An object created by a high-integrity
+/// process is labelled High by default, and the default `NO_WRITE_UP` policy
+/// would then deny a medium-integrity client's writes *regardless of the
+/// DACL*. Omitting this line passes every test on a machine with UAC off and
+/// fails on every real user's machine, so it is not optional (ADR-015
+/// decision 3).
 fn sddl_for(user_sid: &str) -> String {
     format!("D:P(A;;0x{CLIENT_ACCESS_MASK:08X};;;{user_sid})S:(ML;;NW;;;ME)")
 }

@@ -22,6 +22,9 @@
 //! * `exec`     — the dispatcher: allowlisting, containment, every refusal;
 //! * `fixture`  — what kind of account this process runs as (pure
 //!   classification everywhere; the token/registry probe is Windows);
+//! * `pipe_access` — the one constant naming the access a pipe client is
+//!   granted and therefore must request, shared by `pipe` and
+//!   `client::pipe` so the two can never drift apart (all platforms);
 //! * `pipe`     — named-pipe server, security descriptor, peer auth (Windows);
 //! * `winfs`    — handle-based path resolution (Windows);
 //! * `client`   — the app's side of the conversation: `Conversation`, the
@@ -41,6 +44,7 @@ pub mod client;
 pub mod exec;
 pub mod fixture;
 pub mod fs;
+pub mod pipe_access;
 pub mod policy;
 pub mod protocol;
 pub mod state;
