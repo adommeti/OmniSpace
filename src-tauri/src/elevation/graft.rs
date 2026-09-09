@@ -435,7 +435,7 @@ mod tests {
     fn the_elevated_id_base_leaves_room_the_walker_could_never_reach() {
         // The ordinary walker starts its own counter at 2 and would need
         // ~4.6e18 nodes to reach the elevated range.
-        assert!(ELEVATED_NODE_ID_BASE > 2);
+        const _: () = assert!(ELEVATED_NODE_ID_BASE > 2);
         assert_eq!(ELEVATED_NODE_ID_BASE, 4_611_686_018_427_387_904);
     }
 
