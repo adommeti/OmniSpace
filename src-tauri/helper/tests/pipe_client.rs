@@ -504,6 +504,57 @@ fn cancelling_unblocks_a_blocked_read() {
     let _ = helper.wait();
 }
 
+/// Issue #27, finding 3: unlike every other wait in `PipeTransport::connect`,
+/// the `ERROR_PIPE_BUSY` branch used to hand `WaitNamedPipeW` the *entire*
+/// remaining deadline (up to 60s in production) with no cancel handle in that
+/// call, so a cancel arriving while the pipe was busy sat unnoticed until
+/// that one call happened to return. This occupies the helper's one pipe
+/// instance with a real connected client first, so the second connect
+/// attempt hits a genuine `ERROR_PIPE_BUSY` (not a simulated one), then
+/// signals cancel shortly after and requires the connect to give up quickly
+/// rather than block for anywhere near its 30-second `timeout`.
+#[test]
+fn cancelling_while_the_pipe_is_busy_unblocks_promptly() {
+    let sandbox = Sandbox::new();
+    let pipe = unique_pipe_name();
+    let (mut helper, server) = spawn_for(&sandbox, &pipe);
+    let pipe_path = pipe_path_for(&pipe);
+
+    // The helper's pipe is `FILE_FLAG_FIRST_PIPE_INSTANCE`, one instance
+    // ever (`crate::pipe::Server::create`). This connection occupies it for
+    // the rest of the test, so every later `CreateFileW` against this name
+    // returns ERROR_PIPE_BUSY rather than ERROR_FILE_NOT_FOUND.
+    let holder_cancel = CancelSignal::new().expect("create a cancel event");
+    let _holder =
+        PipeTransport::connect(&pipe_path, server, holder_cancel, Duration::from_secs(30))
+            .expect("the first connection must occupy the pipe's one instance");
+
+    let cancel = CancelSignal::new().expect("create a cancel event");
+    let cancel_from_elsewhere = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        cancel_from_elsewhere.signal();
+    });
+
+    let started = Instant::now();
+    // `.expect_err` needs `PipeTransport: Debug` for its panic message on the
+    // `Ok` path, which it deliberately is not (it wraps a live handle) — so
+    // this matches by hand instead.
+    let err = match PipeTransport::connect(&pipe_path, server, cancel, Duration::from_secs(30)) {
+        Ok(_) => panic!("a pipe that stays busy for the whole test can only end in cancellation"),
+        Err(err) => err,
+    };
+    assert_eq!(err, ClientError::Cancelled);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation must unblock a connect stuck on ERROR_PIPE_BUSY promptly, took {:?}",
+        started.elapsed()
+    );
+
+    let _ = helper.kill();
+    let _ = helper.wait();
+}
+
 /// The ordinary shutdown path: a client that completes the handshake, asks
 /// for nothing, and simply closes its end. The helper's own idle timeout is
 /// 30 minutes, so this exiting quickly and successfully is the "peer closed

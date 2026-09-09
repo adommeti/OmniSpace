@@ -267,6 +267,13 @@ impl PipeTransport {
     /// and `GetProcessId` on `server`'s handle — live in this file, so the
     /// security core of issue #27 is compiled and linted on macOS even though
     /// the app crate that supplies `server` is not (ADR-011).
+    ///
+    /// `cancel` and the launched process's exit are both retested at the top
+    /// of every iteration, whether the previous attempt failed with
+    /// `ERROR_FILE_NOT_FOUND` or `ERROR_PIPE_BUSY` — the two waits between
+    /// attempts (`CONNECT_POLL`'s sleep, and `WaitNamedPipeW` capped to the
+    /// same duration) are both short enough that neither can leave a cancel
+    /// unnoticed for longer than that, all the way up to `timeout`.
     pub fn connect(
         pipe_path: &str,
         server: ServerProcess,
@@ -311,7 +318,18 @@ impl PipeTransport {
                             "timed out waiting for the helper's pipe".into(),
                         ));
                     }
-                    let wait_ms = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+                    // Capped at `CONNECT_POLL`, the same cadence the
+                    // `ERROR_FILE_NOT_FOUND` branch below already retests
+                    // cancellation on — handing the whole remaining deadline
+                    // to one `WaitNamedPipeW` call would leave a cancel
+                    // unnoticed until that call happened to return, up to 60s
+                    // away, since this call takes no cancel handle. The
+                    // overall deadline is unchanged: this only shortens each
+                    // individual wait so the loop comes back around to check
+                    // `cancel.is_signalled()` and `exit_code_if_exited()`
+                    // often instead of once.
+                    let wait = remaining.min(CONNECT_POLL);
+                    let wait_ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
                     // SAFETY: `wide_path` is NUL-terminated and outlives the
                     // call. A failure here is not fatal: the loop simply
                     // retries `CreateFileW`, which is the authoritative check.
