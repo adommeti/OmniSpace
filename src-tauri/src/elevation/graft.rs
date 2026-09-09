@@ -106,7 +106,7 @@ impl GraftState {
         // (its own anchor, or a child id it allocated itself) is
         // non-negative — `anchor_key` folds that into one infallible u64
         // once rather than a fallible conversion on every callback.
-        let anchor_key = u64::try_from(anchor.node_id.0).unwrap_or(0);
+        let anchor_key = key_from_node_id(anchor.node_id);
         Self {
             root_path: root_path.into(),
             anchor,
@@ -143,6 +143,23 @@ fn node_id_from_key(key: u64) -> Result<NodeId, SinkError> {
     i64::try_from(key)
         .map(NodeId)
         .map_err(|_| SinkError("a directory key did not fit a signed 64-bit node id".into()))
+}
+
+/// The inverse of [`node_id_from_key`]: every id this graft is ever handed
+/// back (the anchor, or a child id it allocated itself) is non-negative in
+/// practice — ids start at `ELEVATED_NODE_ID_BASE` and would need ~4.6e18
+/// allocations to overflow into negative territory — so callers treat this
+/// as infallible. `debug_assert!` still catches a violation in tests rather
+/// than folding it into key `0`, a value indistinguishable from a real node,
+/// silently.
+fn key_from_node_id(id: NodeId) -> u64 {
+    match u64::try_from(id.0) {
+        Ok(key) => key,
+        Err(_) => {
+            debug_assert!(false, "node id {} did not fit a u64 key", id.0);
+            0
+        }
+    }
 }
 
 fn error_row(
@@ -188,7 +205,7 @@ pub(crate) fn graft_entries(
         if object_type == ObjectType::Directory {
             children.push(Child {
                 name: entry.name.clone(),
-                key: u64::try_from(id.0).unwrap_or(0),
+                key: key_from_node_id(id),
             });
         }
         records.push(FileRecord {
