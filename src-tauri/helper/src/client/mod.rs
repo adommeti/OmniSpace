@@ -404,14 +404,33 @@ pub fn join_child(parent: &str, name: &str) -> String {
     }
 }
 
+/// Report every directory in `queue`, plus `dir` itself, as `not_read` for
+/// `reason` — used when the walk is ending for a reason that has nothing to
+/// do with any one directory (cancellation, a dead transport) rather than one
+/// that condemns a single directory on its own (depth, budget). `dir` is
+/// included because it was popped off the queue but never resolved to
+/// entries, a refusal, or its own `not_read`: leaving it out would still
+/// orphan exactly the row the caller is trying to avoid orphaning.
+///
+/// Sink errors are swallowed here rather than propagated: the walk is already
+/// returning the error that caused the drain, and one sink failure must not
+/// stop the rest of the queue from being reported.
+fn drain_unread(sink: &mut dyn EntrySink, dir: Dir, queue: VecDeque<Dir>, reason: &str) {
+    let _ = sink.not_read(&dir, reason);
+    for leftover in queue {
+        let _ = sink.not_read(&leftover, reason);
+    }
+}
+
 /// Breadth-first drive of one elevated enumeration: request the root, hand its
 /// answer to `sink`, queue whatever it says to descend into, repeat.
 ///
 /// Bounded in two independent ways (`limits`) and stoppable at any point
 /// between requests (`Transport::cancelled`). Every directory the walk does
 /// not end up requesting — because it was too deep, because the budget ran
-/// out, or because the session ended early — is reported to the sink via
-/// [`EntrySink::not_read`] before this returns; nothing is silently dropped.
+/// out, or because the session ended early (cancellation, or a fatal
+/// transport error) — is reported to the sink via [`EntrySink::not_read`]
+/// before this returns; nothing is silently dropped.
 pub fn walk<T: Transport>(
     conversation: &mut Conversation<T>,
     sink: &mut dyn EntrySink,
@@ -422,6 +441,7 @@ pub fn walk<T: Transport>(
 
     while let Some(dir) = queue.pop_front() {
         if conversation.is_cancelled() {
+            drain_unread(sink, dir, queue, "the elevated session was cancelled");
             return Err(ClientError::Cancelled);
         }
         if dir.depth > limits.max_depth {
@@ -431,9 +451,20 @@ pub fn walk<T: Transport>(
         }
 
         outcome.dirs_requested += 1;
-        let result = conversation.request(Op::EnumerateDir {
+        let result = match conversation.request(Op::EnumerateDir {
             path: dir.path.clone(),
-        })?;
+        }) {
+            Ok(result) => result,
+            Err(err) => {
+                drain_unread(
+                    sink,
+                    dir,
+                    queue,
+                    "the elevated session ended before this directory could be read",
+                );
+                return Err(err);
+            }
+        };
         match result {
             OpResult::Entries { entries, truncated } => {
                 outcome.entries_seen += entries.len() as u64;
@@ -883,6 +914,11 @@ mod tests {
         /// take effect between requests, never in the middle of collecting
         /// the one already in flight.
         responses_delivered: u32,
+        /// Requests sent so far, counted on the *write* side — used only by
+        /// `failing_after` to fail a later request while letting earlier ones
+        /// through, standing in for a pipe that dies mid-conversation.
+        requests_sent: u32,
+        fail_after_requests: Option<u32>,
     }
 
     impl ScriptedTransport {
@@ -905,6 +941,14 @@ mod tests {
             self.cancel_after_requests = Some(requests);
             self
         }
+
+        /// Let the first `requests` requests through, then fail every
+        /// request after that at the transport level (before a response is
+        /// even queued) rather than delivering an answer for it.
+        fn failing_after(mut self, requests: u32) -> Self {
+            self.fail_after_requests = Some(requests);
+            self
+        }
     }
 
     impl Transport for ScriptedTransport {
@@ -913,6 +957,15 @@ mod tests {
             decoder.push(bytes);
             if let Ok(Some(frame)) = decoder.next_frame() {
                 if frame.kind == FrameKind::Request {
+                    self.requests_sent += 1;
+                    if self
+                        .fail_after_requests
+                        .is_some_and(|n| self.requests_sent > n)
+                    {
+                        return Err(ClientError::Io(
+                            "the scripted transport was told to fail here".into(),
+                        ));
+                    }
                     let request: Request = frame.decode().unwrap();
                     let Op::EnumerateDir { path } = &request.op;
                     let result = if let Some(code) = self.refuse.get(path) {
@@ -1112,14 +1165,55 @@ mod tests {
         let err = walk(&mut conversation, &mut sink, WalkLimits::default()).unwrap_err();
         assert_eq!(err, ClientError::Cancelled);
         // The root was requested (that is what set `cancel_after`); nothing
-        // past it ever was.
+        // past it ever was — but both of the queued children it discovered
+        // are still reported `not_read` rather than left as silent orphans.
         assert_eq!(
             sink.events(),
-            vec![SinkEvent::Entries {
-                path: "C:\\root".into(),
-                names: vec!["a".into(), "b".into()],
-                truncated: false,
-            }]
+            vec![
+                SinkEvent::Entries {
+                    path: "C:\\root".into(),
+                    names: vec!["a".into(), "b".into()],
+                    truncated: false,
+                },
+                SinkEvent::NotRead {
+                    path: "C:\\root\\a".into(),
+                },
+                SinkEvent::NotRead {
+                    path: "C:\\root\\b".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fatal_transport_error_drains_the_current_and_queued_directories() {
+        // The root's request goes through; the request for "a" fails at the
+        // transport level before any response is queued for it — standing in
+        // for a pipe that dies mid-conversation.
+        let transport = ScriptedTransport::default()
+            .dir("C:\\root", vec![dir_entry("a", true), dir_entry("b", true)])
+            .failing_after(1);
+        let mut conversation = Conversation::new(transport);
+        let mut sink = RecordingSink::new("C:\\root");
+        let err = walk(&mut conversation, &mut sink, WalkLimits::default()).unwrap_err();
+        assert!(matches!(err, ClientError::Io(_)), "{err:?}");
+        // The directory whose request failed ("a") and the one still queued
+        // behind it ("b") are both reported, not silently dropped.
+        assert_eq!(
+            sink.events(),
+            vec![
+                SinkEvent::Entries {
+                    path: "C:\\root".into(),
+                    names: vec!["a".into(), "b".into()],
+                    truncated: false,
+                },
+                SinkEvent::NotRead {
+                    path: "C:\\root\\a".into(),
+                },
+                SinkEvent::NotRead {
+                    path: "C:\\root\\b".into(),
+                },
+            ]
         );
     }
 
