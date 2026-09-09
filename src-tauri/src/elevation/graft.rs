@@ -27,14 +27,21 @@
 //! subtree hangs off the real parent chain rather than floating beside it.
 //!
 //! **Duplicates.** Only the anchor can already have children — a listing that
-//! broke part-way through. `existing_children` is the set of names already
-//! present under the anchor at the moment this graft opened; a name in it is
-//! skipped rather than re-inserted, but still counted in `entries_seen`,
-//! because the helper genuinely reported it. Every directory deeper than the
-//! anchor is one this walk itself is discovering for the first time and can
-//! have no existing children to collide with.
+//! broke part-way through. `existing_children` maps each name already
+//! present under the anchor at the moment this graft opened to the id and
+//! object type already written for it; a name in it is never re-inserted
+//! (still counted in `entries_seen`, because the helper genuinely reported
+//! it), but when the existing row is itself a directory it is still queued
+//! for descent, keyed by its *existing* id rather than a freshly allocated
+//! one. Skipping the row entirely — the earlier behaviour — left a directory
+//! whose listing broke part-way through the first time with its whole
+//! subtree silently unread forever, with no `scan_errors` row explaining the
+//! gap; reusing its id instead lets the walk still reach it without writing
+//! a duplicate row. Every directory deeper than the anchor is one this walk
+//! itself is discovering for the first time and can have no existing
+//! children to collide with.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use omnispace_helper::client::{Child, ClientError, Dir, EntrySink, SinkError};
 use omnispace_helper::protocol::{DirEntry, RefusalCode};
@@ -75,6 +82,16 @@ pub struct Anchor {
     pub depth: u32,
 }
 
+/// One name already present under the anchor when this graft opened — the
+/// id already written for it, and whether that row is itself a directory.
+/// See the module doc's "Duplicates" section for why a directory here still
+/// gets queued for descent (at this id) instead of being dropped outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExistingChild {
+    pub node_id: NodeId,
+    pub is_directory: bool,
+}
+
 /// The pure half of a graft: id allocation, the anchor and the dedup set.
 /// Holds no sink, so it never decides how (or whether) a row is persisted —
 /// only what row it would be. Split out from [`ScanGraft`] so the SQLite
@@ -88,7 +105,7 @@ pub struct GraftState {
     anchor_key: u64,
     next_id: i64,
     entries_seen: u64,
-    existing_children: HashSet<String>,
+    existing_children: HashMap<String, ExistingChild>,
 }
 
 impl GraftState {
@@ -100,7 +117,7 @@ impl GraftState {
         root_path: impl Into<String>,
         anchor: Anchor,
         next_id: i64,
-        existing_children: HashSet<String>,
+        existing_children: HashMap<String, ExistingChild>,
     ) -> Self {
         // `NodeId` is `i64`, but every id this graft is ever handed back
         // (its own anchor, or a child id it allocated itself) is
@@ -196,8 +213,23 @@ pub(crate) fn graft_entries(
     let mut records = Vec::with_capacity(entries.len());
     let mut children = Vec::new();
     for entry in entries {
-        if is_anchor_listing && state.existing_children.contains(&entry.name) {
-            continue;
+        if is_anchor_listing {
+            if let Some(existing) = state.existing_children.get(&entry.name) {
+                // Already has a row from the scan's own listing — never
+                // write a duplicate. But if that row is itself a directory,
+                // it still needs to be read: queue it for descent under its
+                // *existing* id rather than allocating a new one, so its
+                // subtree (which may be exactly the part the original scan
+                // never got to) is not silently left unread. See the module
+                // doc's "Duplicates" section.
+                if existing.is_directory {
+                    children.push(Child {
+                        name: entry.name.clone(),
+                        key: key_from_node_id(existing.node_id),
+                    });
+                }
+                continue;
+            }
         }
         let id = state.alloc_id();
         let object_type = classify(&entry);
@@ -274,7 +306,7 @@ impl<'a> ScanGraft<'a> {
         root_path: impl Into<String>,
         anchor: Anchor,
         next_id: i64,
-        existing_children: HashSet<String>,
+        existing_children: HashMap<String, ExistingChild>,
     ) -> Self {
         Self {
             state: GraftState::new(root_path, anchor, next_id, existing_children),
@@ -464,7 +496,7 @@ mod tests {
             r"C:\den",
             anchor(10, 3),
             ELEVATED_NODE_ID_BASE,
-            HashSet::new(),
+            HashMap::new(),
         );
         let root = graft.root();
         graft
@@ -486,7 +518,7 @@ mod tests {
             r"C:\den",
             anchor(10, 3),
             ELEVATED_NODE_ID_BASE,
-            HashSet::new(),
+            HashMap::new(),
         );
         let root = graft.root();
         let children = graft
@@ -510,7 +542,7 @@ mod tests {
     #[test]
     fn a_file_entry_becomes_a_file_record_and_is_never_descended_into() {
         let mut sink = RecordingSink::default();
-        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
         let root = graft.root();
         let children = graft
             .entries(&root, vec![entry("f.txt", false, false)], false)
@@ -523,7 +555,7 @@ mod tests {
     #[test]
     fn a_reparse_point_is_classified_as_such_even_when_marked_a_directory() {
         let mut sink = RecordingSink::default();
-        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
         let root = graft.root();
         let children = graft
             .entries(&root, vec![entry("link", true, true)], false)
@@ -538,7 +570,7 @@ mod tests {
     #[test]
     fn entries_seen_counts_every_entry_the_helper_reported() {
         let mut sink = RecordingSink::default();
-        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
         let root = graft.root();
         graft
             .entries(
@@ -553,11 +585,17 @@ mod tests {
     #[test]
     fn the_anchors_existing_children_are_skipped_but_still_counted() {
         let mut sink = RecordingSink::default();
-        let mut existing = HashSet::new();
-        existing.insert("already-there".to_string());
+        let mut existing = HashMap::new();
+        existing.insert(
+            "already-there".to_string(),
+            ExistingChild {
+                node_id: NodeId(11),
+                is_directory: false,
+            },
+        );
         let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, existing);
         let root = graft.root();
-        graft
+        let children = graft
             .entries(
                 &root,
                 vec![
@@ -574,6 +612,62 @@ mod tests {
         );
         assert_eq!(sink.records.len(), 1, "only the new name is written");
         assert_eq!(sink.records[0].name, "new");
+        assert_eq!(
+            children.len(),
+            1,
+            "a duplicate whose existing row is not a directory is not queued for descent"
+        );
+        assert_eq!(children[0].name, "new");
+    }
+
+    #[test]
+    fn a_duplicate_directory_under_the_anchor_is_still_queued_for_descent() {
+        // The original scan's listing of "already-there" broke part-way
+        // through, so it already has a row (and an id) but its subtree was
+        // never read. The graft must not write a second row for it, but it
+        // must still descend into it — reusing the existing id as the child
+        // key — or that whole subtree stays silently unread forever with no
+        // scan_errors row explaining the gap.
+        let mut sink = RecordingSink::default();
+        let mut existing = HashMap::new();
+        existing.insert(
+            "already-there".to_string(),
+            ExistingChild {
+                node_id: NodeId(999),
+                is_directory: true,
+            },
+        );
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, existing);
+        let root = graft.root();
+        let children = graft
+            .entries(
+                &root,
+                vec![
+                    entry("already-there", true, false),
+                    entry("new", true, false),
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            sink.records.len(),
+            1,
+            "only the new name gets a row; the duplicate must not be re-inserted"
+        );
+        assert_eq!(sink.records[0].name, "new");
+        assert_eq!(
+            children.len(),
+            2,
+            "both directories must be queued for descent, including the duplicate"
+        );
+        let already_there = children
+            .iter()
+            .find(|c| c.name == "already-there")
+            .expect("the duplicate directory must still be queued for descent");
+        assert_eq!(
+            already_there.key, 999,
+            "descent must reuse the existing node's id, not allocate a new one"
+        );
     }
 
     #[test]
@@ -582,8 +676,14 @@ mod tests {
         // walk discovered itself has no pre-existing children to collide
         // with even if the name happens to match the anchor's dedup set.
         let mut sink = RecordingSink::default();
-        let mut existing = HashSet::new();
-        existing.insert("dup".to_string());
+        let mut existing = HashMap::new();
+        existing.insert(
+            "dup".to_string(),
+            ExistingChild {
+                node_id: NodeId(12),
+                is_directory: true,
+            },
+        );
         let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, existing);
         let child = Dir {
             path: r"C:\den\sub".into(),
@@ -606,7 +706,7 @@ mod tests {
         ] {
             let mut sink = RecordingSink::default();
             let mut graft =
-                ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+                ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
             let root = graft.root();
             graft.refused(&root, code, "no").unwrap();
             assert_eq!(sink.errors[0].os_code, expected, "{code:?}");
@@ -618,7 +718,7 @@ mod tests {
     #[test]
     fn a_truncated_listing_gets_its_own_error_row() {
         let mut sink = RecordingSink::default();
-        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
         let root = graft.root();
         graft
             .entries(&root, vec![entry("a", false, false)], true)
@@ -635,7 +735,7 @@ mod tests {
     #[test]
     fn not_read_gets_its_own_error_row() {
         let mut sink = RecordingSink::default();
-        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashSet::new());
+        let mut graft = ScanGraft::new(&mut sink, r"C:\den", anchor(10, 0), 100, HashMap::new());
         let root = graft.root();
         graft.not_read(&root, "budget exhausted").unwrap();
         assert_eq!(sink.errors[0].message, "budget exhausted");

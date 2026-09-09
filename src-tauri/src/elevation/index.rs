@@ -16,7 +16,7 @@
 //! cache), the same discipline `elevation::client` already applies to the
 //! elevation client itself.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use omnispace_helper::client::{Child, Dir, EntrySink, SinkError};
@@ -24,15 +24,15 @@ use omnispace_helper::protocol::{DirEntry, RefusalCode};
 use rusqlite::{params, OptionalExtension};
 
 use crate::db::{AppDirs, CatalogDb, ScanDb, ScanWriter};
-use crate::domain::{NodeId, ScanId, ScanState};
+use crate::domain::{NodeId, ObjectType, ScanId, ScanState};
 use crate::error::{AppError, AppResult};
 use crate::query::SqliteQueryService;
 use crate::scan::summary::allocated_available;
 use crate::scan::traits::ScanSink;
 
 use super::graft::{
-    graft_entries, graft_not_read, graft_refused, Anchor, GraftState, ELEVATED_NODE_ID_BASE,
-    ELEVATION_ROOT_NOT_IN_SCAN,
+    graft_entries, graft_not_read, graft_refused, Anchor, ExistingChild, GraftState,
+    ELEVATED_NODE_ID_BASE, ELEVATION_ROOT_NOT_IN_SCAN,
 };
 
 /// The scan an elevation was requested for has not reached a terminal state.
@@ -157,12 +157,26 @@ impl ElevationIndex for SqliteElevationIndex {
 
         // Only the anchor can already have children (a listing that broke
         // part-way through); read once, up front, rather than a query per
-        // entry.
-        let existing_children: HashSet<String> = {
+        // entry. `id` and `object_type` ride along so a duplicate directory
+        // can still be queued for descent at its existing id (see the graft
+        // module's "Duplicates" doc) instead of leaving its subtree unread.
+        let existing_children: HashMap<String, ExistingChild> = {
             let conn = writer.db().connection();
-            let mut stmt = conn.prepare("SELECT name FROM nodes WHERE parent_id = ?1")?;
-            let names = stmt.query_map(params![anchor.node_id.0], |row| row.get::<_, String>(0))?;
-            names.collect::<Result<_, _>>()?
+            let mut stmt =
+                conn.prepare("SELECT name, id, object_type FROM nodes WHERE parent_id = ?1")?;
+            let rows = stmt.query_map(params![anchor.node_id.0], |row| {
+                let name: String = row.get(0)?;
+                let node_id: i64 = row.get(1)?;
+                let object_type: i64 = row.get(2)?;
+                Ok((
+                    name,
+                    ExistingChild {
+                        node_id: NodeId(node_id),
+                        is_directory: ObjectType::from_db(object_type) == ObjectType::Directory,
+                    },
+                ))
+            })?;
+            rows.collect::<Result<_, _>>()?
         };
 
         Ok(Box::new(SqliteGraft {
@@ -284,6 +298,9 @@ impl ScanSink for InMemorySink {
 struct FakeGraft {
     state: GraftState,
     sink: InMemorySink,
+    /// Scripted `finish()` outcome — lets `elevation::mod`'s service tests
+    /// exercise a re-finalize failure without a real database to break.
+    finish_failure: Option<AppError>,
 }
 
 impl EntrySink for FakeGraft {
@@ -319,7 +336,10 @@ impl ElevationGraft for FakeGraft {
     }
 
     fn finish(self: Box<Self>, _completed_at: i64) -> AppResult<()> {
-        Ok(())
+        match self.finish_failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -329,6 +349,7 @@ impl ElevationGraft for FakeGraft {
 pub struct FakeElevationIndex {
     calls: Mutex<Vec<(ScanId, String)>>,
     refuse: Option<AppError>,
+    finish_failure: Option<AppError>,
 }
 
 impl FakeElevationIndex {
@@ -336,6 +357,7 @@ impl FakeElevationIndex {
         Self {
             calls: Mutex::new(Vec::new()),
             refuse: None,
+            finish_failure: None,
         }
     }
 
@@ -346,6 +368,20 @@ impl FakeElevationIndex {
         Self {
             calls: Mutex::new(Vec::new()),
             refuse: Some(err),
+            finish_failure: None,
+        }
+    }
+
+    /// `open` succeeds and the graft accepts entries normally, but its
+    /// `finish()` fails with `err` — the re-finalize failure this fake
+    /// otherwise cannot produce without a real database, used to prove issue
+    /// #27's "a finalize failure must not vanish" for both the cancelled and
+    /// the session-already-failed paths through `ElevationService::start`.
+    pub fn failing_finish(err: AppError) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            refuse: None,
+            finish_failure: Some(err),
         }
     }
 
@@ -377,8 +413,9 @@ impl ElevationIndex for FakeElevationIndex {
             depth: 0,
         };
         Ok(Box::new(FakeGraft {
-            state: GraftState::new(root.to_string(), anchor, 1_000_000, HashSet::new()),
+            state: GraftState::new(root.to_string(), anchor, 1_000_000, HashMap::new()),
             sink: InMemorySink::default(),
+            finish_failure: self.finish_failure.clone(),
         }))
     }
 }
@@ -627,6 +664,107 @@ mod tests {
             "the catalog row must reflect the graft too"
         );
         assert_eq!(updated.completed_at, Some(100));
+    }
+
+    #[test]
+    fn a_duplicate_directory_under_the_anchor_is_still_descended_into() {
+        // "sub" already has a row under the anchor ("den") because the
+        // original listing reported it before breaking part-way through —
+        // its own contents were never read and it has no scan_errors row of
+        // its own. When the elevated helper reports "sub" again, the graft
+        // must not write a duplicate row, but it must still let the walk
+        // descend into "sub" (reusing its existing id) or that whole
+        // subtree stays silently unread with nothing explaining why.
+        let (_tmp, dirs) = temp_dirs();
+        let den_id = seeded_and_finalized_scan(&dirs, "s1");
+        let db = ScanDb::open(dirs.scan_db(&ScanId::new("s1")).unwrap()).unwrap();
+        let mut writer = ScanWriter::resume(db).unwrap();
+        writer
+            .write_records(&[crate::domain::FileRecord {
+                node_id: NodeId(3),
+                parent_id: Some(den_id),
+                depth: 2,
+                name: "sub".into(),
+                display_path: r"C:\root\den\sub".into(),
+                object_type: ObjectType::Directory,
+                logical_size: 0,
+                allocated_size: None,
+                created_at: None,
+                modified_at: None,
+                attributes: None,
+                reparse_tag: None,
+                owner_sid: None,
+                file_identity: None,
+                hard_link_count: None,
+            }])
+            .unwrap();
+        writer
+            .finalize(crate::domain::ScanState::CompletedWithErrors, 100)
+            .unwrap();
+
+        let (idx, catalog, _query) = index(&dirs);
+        catalog
+            .lock()
+            .unwrap()
+            .upsert_scan(&catalog_row("s1"))
+            .unwrap();
+
+        let mut graft = idx.open(&ScanId::new("s1"), r"C:\root\den").unwrap();
+        let root = graft.sink().root();
+        let children = graft
+            .sink()
+            .entries(
+                &root,
+                vec![dir_entry("sub", true), dir_entry("new.txt", false)],
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            children.len(),
+            1,
+            "the duplicate directory must still be queued for descent"
+        );
+        assert_eq!(children[0].name, "sub");
+        assert_eq!(
+            children[0].key, 3,
+            "descent must reuse sub's existing id, not allocate a new one"
+        );
+
+        // Descend using the key the sink handed back, exactly as `walk`
+        // would.
+        let sub = Dir {
+            path: r"C:\root\den\sub".into(),
+            key: children[0].key,
+            depth: 2,
+        };
+        graft
+            .sink()
+            .entries(&sub, vec![dir_entry("leaf.txt", false)], false)
+            .unwrap();
+        graft.finish(200).unwrap();
+
+        let db = ScanDb::open(dirs.scan_db(&ScanId::new("s1")).unwrap()).unwrap();
+        let conn = db.connection();
+        let sub_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM nodes WHERE name = 'sub' AND parent_id = ?1",
+                params![den_id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub_count, 1, "sub must not be duplicated");
+
+        let leaf_parent: i64 = conn
+            .query_row(
+                "SELECT parent_id FROM nodes WHERE name = 'leaf.txt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            leaf_parent, 3,
+            "leaf.txt must hang off sub's existing id, proving the subtree was actually read"
+        );
     }
 
     #[test]
