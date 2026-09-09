@@ -43,6 +43,7 @@
 
 pub mod capability;
 pub mod client;
+pub mod graft;
 pub mod launch;
 pub mod task;
 
