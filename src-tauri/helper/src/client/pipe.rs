@@ -242,7 +242,13 @@ impl CancelSignal {
 // ---------------------------------------------------------------------------
 
 /// The real [`Transport`]: a connected client end of the helper's named pipe.
-struct PipeTransport {
+///
+/// Public so `helper/tests/pipe_client.rs` can drive it directly —
+/// `Conversation::with_protocol` against a live pipe (the only way to prove
+/// the in-band protocol-mismatch mapping end to end) and a raw blocking read
+/// (to prove cancellation unblocks it) both need a real `Transport` to hold.
+/// [`enumerate_over_pipe`] remains the one entry point production code uses.
+pub struct PipeTransport {
     pipe: OwnedHandle,
     /// One manual-reset event, reused by every overlapped operation. Reusing
     /// it is safe for the same reason `crate::pipe::Server` reuses its own:
@@ -261,7 +267,7 @@ impl PipeTransport {
     /// and `GetProcessId` on `server`'s handle — live in this file, so the
     /// security core of issue #27 is compiled and linted on macOS even though
     /// the app crate that supplies `server` is not (ADR-011).
-    fn connect(
+    pub fn connect(
         pipe_path: &str,
         server: ServerProcess,
         cancel: CancelSignal,
