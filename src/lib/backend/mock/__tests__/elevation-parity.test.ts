@@ -147,4 +147,45 @@ describe("elevation mock parity with the Rust elevation service", () => {
     });
     backend.dispose();
   });
+
+  // Rust twin: commands::elevation::tests::starting_an_elevated_scan_for_one_still_running_is_refused.
+  // Checked before capability, so a scan still running is refused even on an
+  // unsupported platform — the same "scan lookup wins" precedence the first
+  // test in this file pins for ELEVATION_SCAN_NOT_FOUND.
+  it("refuses a scan that has not finished yet, before the UAC prompt", async () => {
+    const backend = mock({ elevationSupported: false }); // seeded scans load by default
+    await expect(
+      backend.startElevatedScan({ scanId: "scan-running-01", root: ROOT }),
+    ).rejects.toMatchObject({
+      error: {
+        code: "ELEVATION_SCAN_NOT_FINISHED",
+        category: "validation",
+        message: "This scan has not finished yet.",
+      },
+    });
+    backend.dispose();
+  });
+
+  // Rust twin: elevation::graft::tests::failure_for_exit_code_10_and_14_are_the_helper_mismatch,
+  // reached in the service via HelperSession::run -> map_client_error /
+  // failure_for_exit_code (issue #27 acceptance criterion 4).
+  it("ends a task failed with the Rust helper-mismatch code and message", async () => {
+    const backend = mock({ elevationOutcome: "helperMismatch" });
+    const started = await backend.startElevatedScan({ scanId: SCAN, root: ROOT });
+    expect(started.state).toBe("running");
+    backend.tick(3);
+    // The settled record is not returned by `start`; cancelling a task past
+    // its terminal state is a documented no-op read-back (see the
+    // already-finished test above), which is what makes it safe to use here
+    // purely to observe what `tick` produced.
+    const settled = await backend.cancelElevatedTask({ taskId: started.taskId });
+    expect(settled.state).toBe("failed");
+    expect(settled.entriesSeen).toBeGreaterThan(0);
+    expect(settled.failure).toMatchObject({
+      code: "ELEVATION_HELPER_MISMATCH",
+      category: "internal",
+      message: "The privileged helper does not match this build.",
+    });
+    backend.dispose();
+  });
 });
