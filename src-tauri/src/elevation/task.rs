@@ -74,8 +74,12 @@ pub struct ElevationTask {
     pub completed_at: Option<i64>,
     /// Directory entries the elevated session enumerated.
     pub entries_seen: u64,
-    /// Set only for [`ElevationTaskState::Failed`]. A declined prompt and a
-    /// cancelled task leave this `None`.
+    /// Set for [`ElevationTaskState::Failed`], and also — as the *only*
+    /// failure, never the session's own — for
+    /// [`ElevationTaskState::Cancelled`] when re-finalizing the scan after
+    /// the cancellation itself failed ([`ElevationTask::cancelled`]). A
+    /// declined prompt leaves this `None`: nothing ran that could fail
+    /// during wrap-up.
     ///
     /// Serialised as explicit `null` rather than omitted — the frontend types
     /// it as `AppError | null`, and an absent key would read as `undefined`
@@ -122,17 +126,38 @@ impl ElevationTask {
     }
 
     /// The user stopped it. Whatever the OS made of the helper being
-    /// terminated is not the story; the stop is, so no failure is kept.
-    pub fn cancelled(&mut self, now_ms: i64) {
+    /// terminated is not the story; the stop is, so the session's own error
+    /// (if the OS gave the terminated session one) is never kept here.
+    ///
+    /// `finish_failure` is a different thing: a failure re-finalizing the
+    /// scan *after* the cancellation, which happens regardless of how the
+    /// session ended (issue #27 — rows already written must still get their
+    /// aggregates rebuilt, and a failure doing that must not vanish). The
+    /// task still reads as cancelled either way; `finish_failure` is the one
+    /// case this state's `failure` carries something, precisely because
+    /// nowhere else in the cancelled path could say so.
+    pub fn cancelled(&mut self, finish_failure: Option<AppError>, now_ms: i64) {
         self.state = ElevationTaskState::Cancelled;
         self.completed_at = Some(now_ms);
-        self.failure = None;
+        self.failure = finish_failure;
     }
 
     pub fn failed(&mut self, failure: AppError, now_ms: i64) {
         self.state = ElevationTaskState::Failed;
         self.completed_at = Some(now_ms);
         self.failure = Some(failure);
+    }
+
+    /// Record how much the elevated session enumerated before this task
+    /// ended here. Call before [`ElevationTask::failed`] or
+    /// [`ElevationTask::cancelled`], neither of which takes a count itself —
+    /// [`ElevationTask::completed`] already does, and a declined prompt never
+    /// ran anything to count. A session that fails or is cancelled can still
+    /// have written real rows (issue #27: scan errors, and any entries seen
+    /// before the failure, are preserved rather than discarded with the
+    /// task).
+    pub fn record_entries(&mut self, entries_seen: u64) {
+        self.entries_seen = entries_seen;
     }
 }
 
@@ -240,11 +265,33 @@ mod tests {
     fn cancelling_is_terminal_and_carries_no_failure() {
         let mut task = task();
         task.running();
-        task.cancelled(2_500);
+        task.cancelled(None, 2_500);
         assert_eq!(task.state, ElevationTaskState::Cancelled);
         assert_eq!(task.failure, None, "a cancelled task is not a failed one");
         assert_eq!(task.completed_at, Some(2_500));
         assert!(task.state.is_terminal());
+    }
+
+    /// Issue #27: a failure re-finalizing the scan after a cancellation must
+    /// not vanish just because the task itself still reads as cancelled —
+    /// `failure` is the only place left for it to land.
+    #[test]
+    fn a_cancelled_task_still_carries_a_finalize_failure() {
+        let mut task = task();
+        task.running();
+        let finish_err = AppError::internal("SCAN_FINALIZE_FAILED", "could not rebuild totals");
+        task.cancelled(Some(finish_err.clone()), 2_500);
+        assert_eq!(
+            task.state,
+            ElevationTaskState::Cancelled,
+            "the cancellation is still what happened"
+        );
+        assert_eq!(
+            task.failure,
+            Some(finish_err),
+            "the finalize failure must not be lost"
+        );
+        assert_eq!(task.completed_at, Some(2_500));
     }
 
     #[test]
@@ -257,6 +304,21 @@ mod tests {
         assert_eq!(task.state, ElevationTaskState::Completed);
         assert_eq!(task.entries_seen, 12);
         assert_eq!(task.completed_at, Some(3_000));
+    }
+
+    #[test]
+    fn record_entries_is_visible_on_a_subsequent_failure_or_cancellation() {
+        let mut failed = task();
+        failed.running();
+        failed.record_entries(7);
+        failed.failed(AppError::internal("X", "boom"), 1_000);
+        assert_eq!(failed.entries_seen, 7);
+
+        let mut cancelled = task();
+        cancelled.running();
+        cancelled.record_entries(3);
+        cancelled.cancelled(None, 1_000);
+        assert_eq!(cancelled.entries_seen, 3);
     }
 
     #[test]

@@ -73,26 +73,35 @@ pub fn denied(
 }
 
 pub fn start(state: &AppState, scan_id: ScanId, root: String) -> AppResult<ElevationTask> {
-    // An unknown scan is refused before any task exists and before the UAC
-    // prompt is raised. The lookup lives here, not in `ElevationService`,
-    // which holds no catalog by design (see its struct docs). The catalog
-    // lock is released before the service takes its own `tasks` lock.
+    // An unknown or unfinished scan is refused before any task exists and
+    // before the UAC prompt is raised. The lookup lives here, not in
+    // `ElevationService`, which holds no catalog by design (see its struct
+    // docs). The catalog lock is released before the service takes its own
+    // `tasks` lock. `elevation::index::SqliteElevationIndex::open` revalidates
+    // the same "must be terminal" rule when it actually opens the scan's
+    // database — this check only spares the user a UAC prompt for a scan that
+    // would refuse it a moment later.
     {
         let catalog = state
             .catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if catalog.get_scan(&scan_id)?.is_none() {
-            return Err(AppError::validation(
-                "ELEVATION_SCAN_NOT_FOUND",
-                "That scan does not exist.",
-            )
-            .with_details(scan_id.to_string()));
+        let row = catalog.get_scan(&scan_id)?.ok_or_else(|| {
+            AppError::validation("ELEVATION_SCAN_NOT_FOUND", "That scan does not exist.")
+                .with_details(scan_id.to_string())
+        })?;
+        if !row.state.is_terminal() {
+            return Err(crate::elevation::scan_not_finished());
         }
     }
+    let index = crate::elevation::SqliteElevationIndex::new(
+        state.dirs.clone(),
+        std::sync::Arc::clone(&state.catalog),
+        std::sync::Arc::clone(&state.query),
+    );
     state
         .elevation
-        .start(scan_id, root, crate::scan::time::now_ms())
+        .start(scan_id, root, crate::scan::time::now_ms(), &index)
 }
 
 pub fn cancel(state: &AppState, task_id: &str) -> AppResult<ElevationTask> {
@@ -171,9 +180,10 @@ mod tests {
     }
 
     /// Mirrors the fixture in `db::catalog::tests::scan` — a minimal, fully
-    /// populated catalogued scan row. Only the off-Windows refusal test seeds
-    /// a scan, so the fixture is gated with it to keep the Windows test build
-    /// free of dead code.
+    /// populated, *terminal* catalogued scan row (callers that specifically
+    /// want a still-running one override `.state`). Only the off-Windows
+    /// refusal tests seed a scan, so the fixture is gated with them to keep
+    /// the Windows test build free of dead code.
     #[cfg(not(windows))]
     fn catalogued_scan(id: &str) -> CatalogScan {
         CatalogScan {
@@ -183,9 +193,9 @@ mod tests {
             target_kind: TargetKind::LocalFolder,
             profile: ScanProfile::Admin,
             source: ScanSource::Local,
-            state: ScanState::Running,
+            state: ScanState::Completed,
             started_at: 1_000,
-            completed_at: None,
+            completed_at: Some(2_000),
             file_count: 0,
             folder_count: 0,
             logical_bytes: 0,
@@ -236,16 +246,31 @@ mod tests {
         assert_eq!(err.details.as_deref(), Some("no-such-scan"));
     }
 
-    // Refusal order is: scan lookup -> capability -> root -> active-task
-    // ceiling. The mock backend (src/lib/backend/mock/elevation.ts) mirrors
-    // the same order.
+    // Refusal order is: scan lookup -> scan finished -> capability -> root ->
+    // active-task ceiling. The mock backend (src/lib/backend/mock/elevation.ts)
+    // mirrors the same order.
     #[cfg(not(windows))]
     #[test]
     fn starting_an_elevated_scan_off_windows_is_a_stated_refusal() {
         let (_tmp, state) = state();
-        seed_scan(&state, "scan-1");
+        seed_scan(&state, "scan-1"); // `catalogued_scan` is already terminal
         let err = start(&state, ScanId::new("scan-1"), "C:\\Windows".into()).unwrap_err();
         assert_eq!(err.code, "ELEVATION_UNAVAILABLE");
+    }
+
+    /// A scan still in progress is refused before the platform capability is
+    /// even checked — no UAC prompt for a scan database an elevation would
+    /// only refuse to attach to a moment later.
+    #[cfg(not(windows))]
+    #[test]
+    fn starting_an_elevated_scan_for_one_still_running_is_refused() {
+        let (_tmp, state) = state();
+        let mut running = catalogued_scan("scan-1");
+        running.state = ScanState::Running;
+        state.catalog.lock().unwrap().upsert_scan(&running).unwrap();
+        let err = start(&state, ScanId::new("scan-1"), "C:\\Windows".into()).unwrap_err();
+        assert_eq!(err.code, "ELEVATION_SCAN_NOT_FINISHED");
+        assert_eq!(err.category, ErrorCategory::Validation);
     }
 
     #[test]

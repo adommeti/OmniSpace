@@ -159,6 +159,19 @@ impl FakeFs {
         self
     }
 
+    /// Give a directory an explicit, ordered list of children.
+    ///
+    /// The general form of [`FakeFs::with_children`], which can only ever
+    /// produce files: a caller that needs a subdirectory to appear in a
+    /// listing (so it can itself be resolved and read one level down) builds
+    /// the `DirEntry`s by hand and hands them here.
+    pub fn with_entries(mut self, raw: &str, entries: Vec<DirEntry>) -> Self {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.raw == raw) {
+            entry.children = entries;
+        }
+        self
+    }
+
     /// Put an object on a different volume, so containment must fail even when
     /// the strings line up.
     pub fn on_volume(mut self, raw: &str, volume_serial: u64) -> Self {

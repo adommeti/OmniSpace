@@ -29,6 +29,7 @@ import type {
 import {
   AppErrorException,
   DEFAULT_APP_SETTINGS,
+  isActiveScan,
   MAX_DENIED_PATHS,
   MAX_DUPLICATE_SCOPES,
   PERFORMANCE_LIMITS,
@@ -60,8 +61,12 @@ export interface MockBackendOptions {
   secretStorageAvailable?: boolean;
   /** Simulate a platform with no elevation path, so the affordance must refuse. */
   elevationSupported?: boolean;
-  /** How the simulated Windows prompt is answered; `"declined"` is a normal outcome. */
-  elevationOutcome?: "accepted" | "declined";
+  /**
+   * How the simulated Windows prompt — and the session that follows it — is
+   * answered. `"declined"` is a normal outcome; `"helperMismatch"` models a
+   * helper that does not match this build (issue #27 acceptance criterion 4).
+   */
+  elevationOutcome?: "accepted" | "declined" | "helperMismatch";
   /** Simulate a code-signed helper. Defaults to false, matching every real build today. */
   elevationSigned?: boolean;
   /**
@@ -199,6 +204,12 @@ function elevationError(error: unknown): AppError {
       message: "Elevated tasks are not available in this build.",
     },
     ELEVATION_SCAN_NOT_FOUND: { category: "validation", message: "That scan does not exist." },
+    // Checked before the (simulated) UAC prompt, mirroring
+    // commands::elevation::start — a graft attaches to a scan's final rows.
+    ELEVATION_SCAN_NOT_FINISHED: {
+      category: "validation",
+      message: "This scan has not finished yet.",
+    },
     ELEVATION_ROOT_REQUIRED: {
       category: "validation",
       message: "An elevated task needs the folder it is for.",
@@ -211,6 +222,13 @@ function elevationError(error: unknown): AppError {
     ELEVATION_PROMPT_NOT_CANCELLABLE: {
       category: "validation",
       message: "The Windows consent prompt can only be answered by the user.",
+    },
+    // Reached by both a real protocol-mismatch reply and a helper that exits
+    // before its pipe exists (elevation::graft::ELEVATION_HELPER_MISMATCH) —
+    // the mock's `helperMismatch` outcome models the latter.
+    ELEVATION_HELPER_MISMATCH: {
+      category: "internal",
+      message: "The privileged helper does not match this build.",
     },
     SCAN_DB_NOT_FOUND: { category: "database", message: "The scan database does not exist" },
   };
@@ -462,6 +480,13 @@ export function createMockBackend(options: MockBackendOptions = {}): MockBackend
   const elevation = new MockElevationEngine(
     {
       hasScan: (scanId) => engine.get(scanId) !== undefined,
+      // Mirrors ScanState::is_terminal via the same active-state set the
+      // scans list already uses: a scan not in it has nothing left to write,
+      // which is the property an elevated graft actually depends on.
+      isScanRunning: (scanId) => {
+        const scan = engine.get(scanId);
+        return scan !== undefined && isActiveScan(scan);
+      },
       deniedPaths: (scanId, limit) =>
         query
           .scanErrors(scanId, { offset: 0, limit: MAX_DENIED_PATHS })

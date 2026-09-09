@@ -660,6 +660,9 @@ impl<L: DirectoryLister + 'static> Scanner for WindowsDirectoryScanner<L> {
                 stopped: false,
             }),
             changed: Condvar::new(),
+            // Starts at 2 (the root is 1) and grows by one per node. Stays far
+            // below `elevation::graft::ELEVATED_NODE_ID_BASE` (2^62): reaching
+            // it would take ~4.6e18 nodes, so the two id spaces cannot collide.
             next_id: AtomicI64::new(2),
             followed: Mutex::new(HashSet::new()),
             root_key,

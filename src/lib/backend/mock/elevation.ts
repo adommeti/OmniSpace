@@ -1,17 +1,36 @@
-import type { ElevationCapabilities, ElevationDeniedPath, ElevationTask } from "@/lib/tauri";
+import type {
+  AppError,
+  ElevationCapabilities,
+  ElevationDeniedPath,
+  ElevationTask,
+} from "@/lib/tauri";
 
 /** What the mock needs from the scan side to answer "what was denied here?". */
 export interface MockElevationSource {
   /** Scan errors that a re-read with administrator rights could plausibly fix. */
   deniedPaths(scanId: string, limit: number): ElevationDeniedPath[];
   hasScan(scanId: string): boolean;
+  /**
+   * Whether the scan has not reached a terminal state yet. Mirrors
+   * `ScanState::is_terminal` (Rust) via `isActiveScan` — an elevated graft
+   * attaches to a scan's *final* rows, so one still running is refused before
+   * the (simulated) UAC prompt, exactly as `SqliteElevationIndex::open`
+   * revalidates the same rule again when it actually opens the database.
+   */
+  isScanRunning(scanId: string): boolean;
 }
 
 export interface MockElevationOptions {
   /** Simulate a platform that has no elevation path at all (macOS, Linux). */
   supported?: boolean;
-  /** How the simulated Windows prompt is answered. */
-  outcome?: "accepted" | "declined";
+  /**
+   * How the simulated Windows prompt — and the session that follows it — is
+   * answered. `helperMismatch` models a helper that does not match this
+   * build (issue #27 acceptance criterion 4): the task reaches `failed`
+   * carrying `ELEVATION_HELPER_MISMATCH`, exercisable on a Mac even though a
+   * real mismatch only happens on Windows.
+   */
+  outcome?: "accepted" | "declined" | "helperMismatch";
   /** Whether the simulated helper is code-signed. False everywhere today (ADR-015 decision 5). */
   signed?: boolean;
 }
@@ -20,6 +39,16 @@ export interface MockElevationOptions {
 const ENTRIES_PER_TICK = 400;
 /** Ticks a simulated elevated read takes before it completes. */
 const TICKS_TO_COMPLETE = 3;
+
+// Verbatim copy of the AppError elevation::graft::map_client_error and
+// failure_for_exit_code both produce for a protocol mismatch, on either
+// route (a real ErrorFrame or a helper that exits before its pipe exists).
+const HELPER_MISMATCH_FAILURE: AppError = {
+  code: "ELEVATION_HELPER_MISMATCH",
+  category: "internal",
+  message: "The privileged helper does not match this build.",
+  retryable: false,
+};
 
 // Verbatim copy of NON_WINDOWS_REASON in src-tauri/src/elevation/capability.rs.
 const NON_WINDOWS_REASON =
@@ -92,8 +121,10 @@ export class MockElevationEngine {
    */
   start(scanId: string, root: string): ElevationTask {
     // Order mirrors commands::elevation::start in the Rust backend: scan
-    // lookup, then capability, then root, then the active-task ceiling.
+    // lookup, then scan-finished, then capability, then root, then the
+    // active-task ceiling.
     if (!this.source.hasScan(scanId)) throw new Error("ELEVATION_SCAN_NOT_FOUND");
+    if (this.source.isScanRunning(scanId)) throw new Error("ELEVATION_SCAN_NOT_FINISHED");
     if (!this.supported) throw new Error("ELEVATION_UNAVAILABLE");
     if (root.trim().length === 0) throw new Error("ELEVATION_ROOT_REQUIRED");
     if (this.activeTask()) throw new Error("ELEVATION_TASK_ACTIVE");
@@ -155,11 +186,17 @@ export class MockElevationEngine {
       }
       const entriesSeen = task.entriesSeen + ENTRIES_PER_TICK;
       if (left <= 1) {
+        // A helper that does not match this build still enumerates whatever
+        // it enumerated before the mismatch ended the session — entriesSeen
+        // is not reset to zero, exactly as `ElevationTask::record_entries`
+        // preserves it ahead of `failed` in the Rust service.
+        const mismatch = this.options.outcome === "helperMismatch";
         const done: ElevationTask = {
           ...task,
-          state: "completed",
+          state: mismatch ? "failed" : "completed",
           entriesSeen,
           completedAt: this.now().getTime(),
+          failure: mismatch ? { ...HELPER_MISMATCH_FAILURE } : null,
         };
         this.remaining.delete(taskId);
         this.tasks.set(taskId, done);

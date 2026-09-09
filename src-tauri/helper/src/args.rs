@@ -183,8 +183,18 @@ impl LaunchArgs {
     /// The full Win32 object name of the pipe. Built here so the `\\.\pipe\`
     /// prefix is never something the caller supplied.
     pub fn pipe_path(&self) -> String {
-        format!(r"\\.\pipe\{}", self.pipe_name)
+        pipe_path_for(&self.pipe_name)
     }
+}
+
+/// The full Win32 object name for a bare pipe name.
+///
+/// Extracted so [`LaunchArgs::pipe_path`] and `client::pipe` build the exact
+/// same string from the exact same name — the server and the client are
+/// separately compiled artefacts, and a second `format!` here would be a
+/// second place for the `\\.\pipe\` prefix to drift.
+pub fn pipe_path_for(name: &str) -> String {
+    format!(r"\\.\pipe\{name}")
 }
 
 /// Record a flag's value, refusing a second one.
@@ -340,6 +350,11 @@ mod tests {
     #[test]
     fn the_pipe_prefix_is_applied_here_not_by_the_caller() {
         assert_eq!(parse(&[]).unwrap().pipe_path(), format!(r"\\.\pipe\{PIPE}"));
+    }
+
+    #[test]
+    fn pipe_path_for_builds_the_same_string_the_launch_args_method_does() {
+        assert_eq!(pipe_path_for(PIPE), parse(&[]).unwrap().pipe_path());
     }
 
     #[test]

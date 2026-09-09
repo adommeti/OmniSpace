@@ -43,6 +43,8 @@
 
 pub mod capability;
 pub mod client;
+pub mod graft;
+pub mod index;
 pub mod launch;
 pub mod task;
 
@@ -61,6 +63,10 @@ pub use capability::{elevation_unavailable, ElevationCapabilities, NON_WINDOWS_R
 pub use client::{
     default_client, ElevationClient, ElevationOutcome, ElevationSession, FakeElevationClient,
     FakeOutcome, Gate, UnavailableElevationClient,
+};
+pub use index::{
+    scan_not_finished, ElevationGraft, ElevationIndex, FakeElevationIndex, SqliteElevationIndex,
+    ELEVATION_SCAN_NOT_FINISHED,
 };
 pub use launch::{
     check_helper_path, HelperPathRefusal, LaunchPolicy, HELPER_FILE_NAME, PIPE_NAME_PREFIX,
@@ -236,9 +242,18 @@ impl ElevationService {
     /// cause — including declining — and `Err` only when no task could be
     /// created at all.
     ///
-    /// Scan existence is checked by `commands::elevation::start` before this
-    /// is called; this service holds no catalog.
-    pub fn start(&self, scan_id: ScanId, root: String, now_ms: i64) -> AppResult<ElevationTask> {
+    /// Scan existence, and whether the scan has finished, are checked by
+    /// `commands::elevation::start` before this is called; this service holds
+    /// no catalog. `index` is where the enumerated entries actually land — a
+    /// parameter rather than a field for the same reason: this struct's own
+    /// docs promise it holds nothing that could reach a scan database.
+    pub fn start(
+        &self,
+        scan_id: ScanId,
+        root: String,
+        now_ms: i64,
+        index: &dyn ElevationIndex,
+    ) -> AppResult<ElevationTask> {
         let capabilities = self.capabilities();
         if !capabilities.supported {
             return Err(elevation_unavailable(
@@ -274,7 +289,12 @@ impl ElevationService {
             tasks.insert(
                 task_id.clone(),
                 TaskEntry {
-                    task: ElevationTask::requesting(task_id.clone(), scan_id, root.clone(), now_ms),
+                    task: ElevationTask::requesting(
+                        task_id.clone(),
+                        scan_id.clone(),
+                        root.clone(),
+                        now_ms,
+                    ),
                     session: None,
                     cancel_requested: false,
                 },
@@ -303,21 +323,62 @@ impl ElevationService {
             entry.task.running();
         })?;
 
-        let result = session.run();
+        // Opened after consent, not before: opening can fail for reasons no
+        // UAC prompt can prevent (the scan finished, or the root's row is
+        // gone, between `commands::elevation::start`'s check and now), and a
+        // helper the user already consented to must not be left running for
+        // a graft that will never receive anything.
+        let mut graft = match index.open(&scan_id, &root) {
+            Ok(graft) => graft,
+            Err(err) => {
+                session.cancel();
+                let finished_at = crate::scan::time::now_ms();
+                return self.transition(&task_id, |entry| {
+                    entry.session = None;
+                    entry.task.failed(err, finished_at);
+                });
+            }
+        };
+
+        let result = session.run(graft.sink());
+        let entries_seen = graft.entries_seen();
         let cancelled = self
             .tasks()
             .get(&task_id)
             .is_some_and(|entry| entry.cancel_requested);
         let finished_at = crate::scan::time::now_ms();
+        // Re-finalizing runs regardless of outcome: rows the walk already
+        // batched into the sink are committed either way, and a scan that
+        // never gets its indexes/totals rebuilt would serve stale aggregates
+        // for every row this session did manage to write (issue #27).
+        let finish_result = graft.finish(finished_at);
+
         self.transition(&task_id, |entry| {
             entry.session = None;
-            match (&result, cancelled) {
+            // `completed` sets this too, but `failed`/`cancelled` do not take
+            // a count of their own — this is what makes the count survive
+            // either of those transitions.
+            entry.task.record_entries(entries_seen);
+            match (&result, &finish_result, cancelled) {
                 // A cancelled session reports whatever the OS made of being
                 // terminated; what the user needs to read is that they stopped
-                // it, so the cancellation wins over that message.
-                (_, true) => entry.task.cancelled(finished_at),
-                (Ok(entries), false) => entry.task.completed(*entries, finished_at),
-                (Err(err), false) => entry.task.failed(err.clone(), finished_at),
+                // it, so the cancellation wins over that message. But a
+                // failure re-finalizing the scan is a second, independent
+                // problem (issue #27) and must not vanish just because the
+                // task still reads as cancelled — it rides along as this
+                // task's one `failure`, the only place left for it.
+                (_, _, true) => entry
+                    .task
+                    .cancelled(finish_result.as_ref().err().cloned(), finished_at),
+                // The session's own error is the headline either way; a
+                // finalize failure on top of it is folded into `details`
+                // rather than replacing it or being dropped.
+                (Err(err), _, false) => entry.task.failed(
+                    fold_finish_failure(err.clone(), &finish_result),
+                    finished_at,
+                ),
+                (Ok(()), Err(err), false) => entry.task.failed(err.clone(), finished_at),
+                (Ok(()), Ok(()), false) => entry.task.completed(entries_seen, finished_at),
             }
         })
     }
@@ -362,6 +423,27 @@ impl ElevationService {
 /// time, and unique within a process without a UUID dependency.
 fn new_task_id(counter: u64, now_ms: i64) -> String {
     format!("el-{now_ms:x}-{:03x}", counter & 0xfff)
+}
+
+/// Folds a `graft.finish()` failure into `err`, the error a failed session
+/// already produced, so re-finalizing on top of an already-failing session
+/// never silently loses the second failure (issue #27: scan errors are
+/// preserved, never silently skipped, and a stale scan's aggregates are the
+/// same kind of gap). `err` stays the headline message — the session is why
+/// the task failed — the finalize failure is appended to `details` instead
+/// of replacing it.
+fn fold_finish_failure(mut err: AppError, finish_result: &AppResult<()>) -> AppError {
+    if let Err(finish_err) = finish_result {
+        let extra = format!(
+            "Re-finalizing the scan afterwards also failed: {}",
+            finish_err.message
+        );
+        err.details = Some(match err.details.take() {
+            Some(existing) => format!("{existing}\n{extra}"),
+            None => extra,
+        });
+    }
+    err
 }
 
 #[cfg(test)]
@@ -441,7 +523,12 @@ mod tests {
     fn a_consented_task_runs_to_completion_and_reports_every_state() {
         let (service, events) = service(Arc::new(FakeElevationClient::enumerating(9)));
         let task = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         assert_eq!(task.state, ElevationTaskState::Completed);
         assert_eq!(task.entries_seen, 9);
@@ -463,7 +550,12 @@ mod tests {
             FakeOutcome::Declined,
         ])));
         let task = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .expect("declining must not surface as an error");
         assert_eq!(task.state, ElevationTaskState::Declined);
         assert_eq!(task.failure, None);
@@ -481,7 +573,12 @@ mod tests {
             FakeOutcome::LaunchFailed("helper missing".into()),
         ])));
         let task = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         assert_eq!(task.state, ElevationTaskState::Failed);
         assert_eq!(
@@ -497,12 +594,85 @@ mod tests {
             FakeOutcome::Failed("the helper exited with code 13".into()),
         ])));
         let task = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         assert_eq!(task.state, ElevationTaskState::Failed);
         assert_eq!(
             task.failure.as_ref().and_then(|f| f.details.as_deref()),
             Some("the helper exited with code 13")
+        );
+    }
+
+    /// Issue #27: a session failure is the headline, but a `graft.finish()`
+    /// failure on top of it must not silently vanish — it rides along in
+    /// `details` rather than being dropped.
+    #[test]
+    fn a_finalize_failure_on_top_of_a_session_failure_is_not_lost() {
+        let (service, _) = service(Arc::new(FakeElevationClient::scripted(vec![
+            FakeOutcome::Failed("the helper exited with code 13".into()),
+        ])));
+        let index = FakeElevationIndex::failing_finish(AppError::internal(
+            "SCAN_FINALIZE_FAILED",
+            "could not rebuild totals",
+        ));
+        let task = service
+            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000, &index)
+            .unwrap();
+        assert_eq!(task.state, ElevationTaskState::Failed);
+        let details = task
+            .failure
+            .as_ref()
+            .and_then(|f| f.details.as_deref())
+            .expect("a failure must still be recorded");
+        assert!(
+            details.contains("the helper exited with code 13"),
+            "the session's own reason must stay, not be replaced: {details}"
+        );
+        assert!(
+            details.contains("could not rebuild totals"),
+            "the finalize failure must not be lost: {details}"
+        );
+    }
+
+    /// Issue #27: a cancelled task still reads as cancelled, but a
+    /// `graft.finish()` failure that happens while wrapping up a
+    /// cancellation must not vanish just because there is no session error
+    /// to attach it to.
+    #[test]
+    fn a_finalize_failure_after_cancellation_is_not_lost() {
+        let client = Arc::new(FakeElevationClient::enumerating(5).blocking_sessions());
+        let (service, events) = service(Arc::clone(&client) as Arc<dyn ElevationClient>);
+        let index = FakeElevationIndex::failing_finish(AppError::internal(
+            "SCAN_FINALIZE_FAILED",
+            "could not rebuild totals",
+        ));
+
+        let runner = Arc::clone(&service);
+        let handle = std::thread::spawn(move || {
+            runner.start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000, &index)
+        });
+
+        wait_until("the task never reached `running`", || {
+            events.states().contains(&ElevationTaskState::Running)
+        });
+        let task_id = events.events()[0].task.task_id.clone();
+        service.cancel(&task_id).unwrap();
+
+        let task = handle.join().expect("start thread panicked").unwrap();
+        assert_eq!(
+            task.state,
+            ElevationTaskState::Cancelled,
+            "the cancellation is still what happened, not a failure"
+        );
+        assert_eq!(
+            task.failure.as_ref().map(|f| f.code.as_str()),
+            Some("SCAN_FINALIZE_FAILED"),
+            "the finalize failure must still be on the record, not discarded"
         );
     }
 
@@ -513,10 +683,20 @@ mod tests {
         let client = Arc::new(FakeElevationClient::enumerating(1));
         let (service, _) = service(Arc::clone(&client) as Arc<dyn ElevationClient>);
         service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         service
-            .start(ScanId::new("scan-1"), "C:\\Program Files".into(), 2_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Program Files".into(),
+                2_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         assert_eq!(
             client.calls(),
@@ -532,7 +712,12 @@ mod tests {
     fn an_unsupported_platform_refuses_before_creating_a_task() {
         let (service, events) = service(Arc::new(UnavailableElevationClient::non_windows()));
         let err = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .expect_err("must refuse");
         assert_eq!(err.code, "ELEVATION_UNAVAILABLE");
         assert!(events.events().is_empty(), "no task, no events");
@@ -542,7 +727,12 @@ mod tests {
     fn a_root_is_required() {
         let (service, _) = service(Arc::new(FakeElevationClient::enumerating(1)));
         let err = service
-            .start(ScanId::new("scan-1"), "   ".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "   ".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .expect_err("must refuse");
         assert_eq!(err.code, "ELEVATION_ROOT_REQUIRED");
     }
@@ -564,7 +754,12 @@ mod tests {
     fn cancelling_a_finished_task_is_idempotent() {
         let (service, _) = service(Arc::new(FakeElevationClient::enumerating(4)));
         let task = service
-            .start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
             .unwrap();
         let again = service.cancel(&task.task_id).unwrap();
         assert_eq!(again.state, ElevationTaskState::Completed);
@@ -589,7 +784,12 @@ mod tests {
 
         let runner = Arc::clone(&service);
         let handle = std::thread::spawn(move || {
-            runner.start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            runner.start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
         });
 
         wait_until("the task never reached `running`", || {
@@ -627,7 +827,12 @@ mod tests {
 
         let runner = Arc::clone(&service);
         let handle = std::thread::spawn(move || {
-            runner.start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            runner.start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
         });
 
         wait_until("the task never reached `requesting`", || {
@@ -652,14 +857,24 @@ mod tests {
 
         let runner = Arc::clone(&service);
         let handle = std::thread::spawn(move || {
-            runner.start(ScanId::new("scan-1"), "C:\\Windows".into(), 1_000)
+            runner.start(
+                ScanId::new("scan-1"),
+                "C:\\Windows".into(),
+                1_000,
+                &FakeElevationIndex::new(),
+            )
         });
         wait_until("the first task never started", || {
             !events.events().is_empty()
         });
 
         let err = service
-            .start(ScanId::new("scan-1"), "C:\\Program Files".into(), 2_000)
+            .start(
+                ScanId::new("scan-1"),
+                "C:\\Program Files".into(),
+                2_000,
+                &FakeElevationIndex::new(),
+            )
             .expect_err("a second prompt must be refused");
         assert_eq!(err.code, "ELEVATION_TASK_ACTIVE");
         assert_eq!(MAX_ACTIVE_ELEVATIONS, 1);
