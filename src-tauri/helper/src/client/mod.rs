@@ -990,7 +990,18 @@ mod tests {
                         ));
                     }
                     let request: Request = frame.decode().unwrap();
-                    let Op::EnumerateDir { path } = &request.op;
+                    // `Op` has exactly one variant in a default build and five
+                    // under `--features elevated-writes`. A plain binding stops
+                    // compiling in the second case; a `let ... else` is an
+                    // unreachable-else lint in the first. A match whose
+                    // catch-all carries the same cfg as the verbs it covers is
+                    // the one form that compiles in both, which is what the
+                    // Windows job builds.
+                    let path = match &request.op {
+                        Op::EnumerateDir { path } => path,
+                        #[cfg(feature = "elevated-writes")]
+                        other => panic!("the client only ever sends EnumerateDir, got {other:?}"),
+                    };
                     let result = if self.done.contains(path) {
                         OpResult::Done
                     } else if let Some(code) = self.refuse.get(path) {
