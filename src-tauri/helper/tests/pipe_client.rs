@@ -274,7 +274,11 @@ fn the_client_connects_completes_the_handshake_and_enumerates() {
     .expect("a real helper must answer the real client");
 
     assert_eq!(outcome.dirs_requested, 2);
-    assert_eq!(outcome.entries_seen, 2);
+    // Every entry the helper reports, directories included: `docs` and `a.txt`
+    // under the root, then `report.txt` under `docs`. The same shape is pinned
+    // at 3 by `client::tests` and by the against-the-real-Session test, so a
+    // count of 2 here would have contradicted both.
+    assert_eq!(outcome.entries_seen, 3);
     assert_eq!(outcome.refusals, 0);
     let root = sandbox.root_string();
     assert!(sink.events().iter().any(|e| matches!(
