@@ -132,7 +132,7 @@ PIPE_REJECT_REMOTE_CLIENTS` and `nMaxInstances = 1`. The name carries 128 bits
    crate depends on nothing but `serde`, `serde_json` and — Windows-only —
    `windows`, so it cross-compiles cleanly, and
    `cargo clippy -p omnispace-helper --target x86_64-pc-windows-msvc
-   --all-targets -- -D warnings` type-checks every Win32 signature in
+--all-targets -- -D warnings` type-checks every Win32 signature in
    `client::pipe` — the PID assertion included — on a developer's own machine,
    in seconds, before anything is pushed. The dependency direction from
    decision 2 is unchanged: the app crate calls into the helper crate's public
@@ -348,7 +348,7 @@ process claiming to be it is refused before a `Hello` is ever sent), both
 routes into a protocol mismatch, a directory that vanishes mid-session,
 cancelling a blocked read, and a clean shutdown with no requests sent. Like
 `client::pipe` itself, the file is cross-compiled and clippy-clean on macOS;
-the Windows job is its first *execution*, not its first compile, and there is
+the Windows job is its first _execution_, not its first compile, and there is
 no SKIP path for it — unlike the split-token fixture above, both ends here run
 at whatever integrity the test process itself has, so nothing in it depends on
 being elevated.
