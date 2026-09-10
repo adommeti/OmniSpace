@@ -146,6 +146,13 @@ jobs:
 
       - run: cargo fmt --all --check
         working-directory: src-tauri
+      # `tauri-build` resolves every declared `externalBin` from the app crate's
+      # build script, so the sidecar must exist before anything compiles that
+      # crate -- clippy included, not just the bundling steps far below (issue
+      # #25). `beforeBuildCommand` would rebuild it later anyway; running it
+      # here is what keeps the earlier cargo steps compiling at all.
+      - name: Build the privileged helper sidecar
+        run: pnpm helper:sidecar
       - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: src-tauri
       - run: cargo test --workspace
@@ -160,18 +167,6 @@ jobs:
       - name: Windows scanner integration tests (verbose so SKIP notes are visible)
         run: cargo test --test windows_scanner -- --nocapture
         working-directory: src-tauri
-
-      # `beforeBuildCommand` in tauri.conf.json is `pnpm build:tauri`, which
-      # already runs `pnpm helper:sidecar` before the frontend build, so both
-      # `tauri build` invocations below would produce the sidecar on their
-      # own. This step is not there to make that happen -- it is there so a
-      # broken sidecar build fails here, by name, in the seconds it takes
-      # `cargo build -p omnispace-helper` to run, rather than failing (or, if
-      # the externalBin check ever stopped being strict, silently shipping a
-      # helper-less installer -- issue #25 again) partway into the much
-      # slower NSIS or WiX packaging step below.
-      - name: Build the privileged helper sidecar
-        run: pnpm helper:sidecar
 
       # WiX and NSIS are fetched by the Tauri CLI into the runner's own cache on
       # first use, so this step is slow once per machine and fast afterwards.

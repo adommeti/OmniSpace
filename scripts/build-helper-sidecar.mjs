@@ -72,9 +72,37 @@ function hostTriple() {
   return match[1];
 }
 
+/**
+ * Resolves the directory cargo actually writes to. It is not always
+ * `src-tauri/target`: CI parks `CARGO_TARGET_DIR` outside the workspace so the
+ * build cache survives a clean checkout, and `scripts/windows/package-release.ps1`
+ * resolves the bundle location the same way and for the same reason. Assuming
+ * the in-tree path produces a sidecar that is never found on exactly the
+ * machines that matter.
+ */
+function targetDirectory() {
+  let output;
+  try {
+    output = execFileSync(
+      "cargo",
+      ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", cargoManifest],
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+    );
+  } catch (error) {
+    fail("Could not run `cargo metadata` to locate the target directory.", error.message);
+  }
+  try {
+    const { target_directory: dir } = JSON.parse(output);
+    if (!dir) fail("`cargo metadata` reported no target_directory.");
+    return dir;
+  } catch (error) {
+    fail("Could not parse `cargo metadata` output.", error.message);
+  }
+}
+
 const triple = hostTriple();
 const exeSuffix = triple.includes("windows") ? ".exe" : "";
-const builtBinary = join(tauriDir, "target", "release", `omnispace-helper${exeSuffix}`);
+const builtBinary = join(targetDirectory(), "release", `omnispace-helper${exeSuffix}`);
 const sidecarPath = join(binariesDir, `omnispace-helper-${triple}${exeSuffix}`);
 
 console.log(`Building omnispace-helper for host triple ${triple} (default features only)...`);
