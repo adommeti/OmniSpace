@@ -146,6 +146,13 @@ jobs:
 
       - run: cargo fmt --all --check
         working-directory: src-tauri
+      # `tauri-build` resolves every declared `externalBin` from the app crate's
+      # build script, so the sidecar must exist before anything compiles that
+      # crate -- clippy included, not just the bundling steps far below (issue
+      # #25). `beforeBuildCommand` would rebuild it later anyway; running it
+      # here is what keeps the earlier cargo steps compiling at all.
+      - name: Build the privileged helper sidecar
+        run: pnpm helper:sidecar
       - run: cargo clippy --workspace --all-targets -- -D warnings
         working-directory: src-tauri
       - run: cargo test --workspace

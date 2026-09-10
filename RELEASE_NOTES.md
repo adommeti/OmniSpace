@@ -15,22 +15,6 @@ a test environment before deploying it broadly.
 These must be closed before a `1.0.0` tag. They are listed first because they
 change what the shipped artifact actually does.
 
-### Elevated re-scan returns no results
-
-**Impact: high. Access-denied folders stay denied.**
-
-Requesting elevation from the scan Errors view raises a correctly scoped UAC
-prompt and launches the privileged helper, but the application never opens the
-named-pipe conversation the helper implements. The session is launch-only, so
-the elevated pass reports `entriesSeen: 0` and contributes nothing to the scan
-(`src-tauri/src/elevation/client.rs`). Two related gaps compound it: the helper
-executable is not bundled by the installer at all, so the capability probe
-reports `supported: false` in any packaged build; and the privileged write
-verbs are compiled out by default pending code signing.
-
-Treat elevation as **not available** in this release. Scan with an account that
-already has read access to the paths you care about.
-
 ### No MSI package
 
 **Impact: medium. Affects deployment method, not function.**
@@ -65,91 +49,100 @@ Carried forward from the V1 audit, and true as shipped.
    This is required rather than preferred: the elevation launch-site check
    refuses `%LOCALAPPDATA%`, so a per-user install would permanently foreclose
    the elevation path.
+5. **Elevation covers read-only enumeration, in a machine-wide install, and
+   nothing wider.** The privileged helper now ships as a sidecar beside the
+   application in the MSI and NSIS installs, so requesting an elevated re-scan
+   of a denied folder works. Three things bound that: the helper is unsigned,
+   so the elevation prompt itself reads "Unknown publisher" until a
+   certificate exists; the destructive verbs (delete, move, copy, rename as
+   administrator) are compiled out of every build regardless of signing; and
+   the portable zip carries no helper at all — its install directory is
+   user-writable, and the launch-site check refuses to run a helper from one.
 
 **Scanning and analysis**
 
-5. **Long paths need both halves.** The application manifest declares
+6. **Long paths need both halves.** The application manifest declares
    `longPathAware`, so scanning handles paths beyond `MAX_PATH`
    unconditionally. File _operations_ additionally require the machine-wide
    `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem\LongPathsEnabled`, which
    Windows ships disabled, because `SHCreateItemFromParsingName` rejects `\\?\`
    prefixes and so has no extended-length escape hatch.
-6. **Allocated size is never inferred.** Where the filesystem does not report
+7. **Allocated size is never inferred.** Where the filesystem does not report
    it, the application displays `Unavailable` or a `≥` lower bound rather than
    substituting logical size. A scan's allocated total is omitted entirely
    unless every file reported one.
-7. **Hard links are disclosed, not deduplicated.** Additional links are counted
+8. **Hard links are disclosed, not deduplicated.** Additional links are counted
    as entries and reported separately, so a subtree containing hard links does
    not silently under-report.
-8. **Owner data requires the Admin scan profile** and is Windows-only. Other
+9. **Owner data requires the Admin scan profile** and is Windows-only. Other
    profiles leave the Owners view empty rather than guessing.
-9. **Scans can only be paused during enumeration.** Once a scan reaches
-   aggregation, enrichment or finalization, pause is refused.
-10. **Interrupted scans are not resumable.** Crash recovery preserves and
+10. **Scans can only be paused during enumeration.** Once a scan reaches
+    aggregation, enrichment or finalization, pause is refused.
+11. **Interrupted scans are not resumable.** Crash recovery preserves and
     finalizes partial results so they stay queryable, and marks the scan Failed.
     It does not continue where the scan stopped.
-11. **Last-access times, alternate data streams and compression flags are not
+12. **Last-access times, alternate data streams and compression flags are not
     collected.**
 
 **Duplicates**
 
-12. **Duplicate detection is read-only reporting.** No delete, move or
+13. **Duplicate detection is read-only reporting.** No delete, move or
     quarantine action exists within the feature, nothing is preselected, and no
     copy is ever nominated as the one to keep. Act on the results through the
     Files view.
-13. **Minimum file size is the only content filter.** There are no extension or
+14. **Minimum file size is the only content filter.** There are no extension or
     filename filters, and subtree scoping is not exposed in the interface.
-14. **Recoverable bytes count distinct files.** Hard links to the same physical
+15. **Recoverable bytes count distinct files.** Hard links to the same physical
     data are not counted as reclaimable space.
 
 **File operations**
 
-15. **There is no undo and no restore.** Recoverability is stated before you
+16. **There is no undo and no restore.** Recoverability is stated before you
     commit — `NothingRemoved`, `OsRecycleBin`, `MovedElsewhere` or
     `NotRecoverable` — but recovering from the Recycle Bin or a quarantine
     folder is a manual step outside the application.
-16. **There is no protected-path guard.** Nothing refuses a drive root,
+17. **There is no protected-path guard.** Nothing refuses a drive root,
     `C:\Windows` or `Program Files`. The preview and the typed confirmation for
     permanent deletion are the only safeguards.
-17. **Operations are limited to 10,000 items per batch**, one batch at a time.
+18. **Operations are limited to 10,000 items per batch**, one batch at a time.
 
 **Import and export**
 
-18. **CSV export of Files or Errors stops being correct past 1,000,000 rows.**
+19. **CSV export of Files or Errors stops being correct past 1,000,000 rows.**
     The page cursor advances beyond a clamped offset and repeats the same page.
     Keep CSV exports of those two datasets under a million rows.
-19. **Extension and Owner exports are top-500, not exhaustive.**
-20. **Extension, Age and Owner exports honour only the scope**, not the full
+20. **Extension and Owner exports are top-500, not exhaustive.**
+21. **Extension, Age and Owner exports honour only the scope**, not the full
     set of grid filters. Only Files and Errors exports reflect the current view
     exactly.
-21. **XLSX sheets truncate at 1,048,575 rows**, a format limit. The export's
+22. **XLSX sheets truncate at 1,048,575 rows**, a format limit. The export's
     info sheet says so and directs you to CSV.
-22. **Drag-and-drop import is not wired.** Use the file picker.
+23. **Drag-and-drop import is not wired.** Use the file picker.
 
 **AI analyst**
 
-23. **The analyst is read-only and cannot be talked into being otherwise.** The
+24. **The analyst is read-only and cannot be talked into being otherwise.** The
     boundary is enforced by the type system rather than by prompt instructions:
     the tool context carries only read interfaces, so no mutation tool exists
     to call. Eleven tools are registered, all of them queries against the scan
     index.
-24. **File contents never leave the machine.** Nothing is ever opened or read.
+25. **File contents never leave the machine.** Nothing is ever opened or read.
     **Full file and folder paths, filenames, sizes, dates, owner names and SIDs
     do leave the machine** and are sent to the configured provider when the AI
     is enabled. The in-application disclosure states this before first use.
-25. **An API key and an external provider are required.** The AI is off until
+26. **An API key and an external provider are required.** The AI is off until
     configured, and the rest of the application is fully functional without it.
 
 **Verification**
 
-26. **Windows performance is unmeasured.** Every published benchmark figure
+27. **Windows performance is unmeasured.** Every published benchmark figure
     comes from macOS running an in-process synthetic generator. No number in
     this project describes NTFS, Win32 enumeration, SMB or a cold cache.
-27. **One Windows environment has been tested.** There is no coverage of
+28. **One Windows environment has been tested.** There is no coverage of
     Windows 10 versus 11 versus Server, of a domain-joined host, of a real SMB
     share, or of a volume without a Recycle Bin. Those code paths are written
     and reviewed; they are not exercised anywhere.
-28. **Accessibility has not been verified with real assistive technology.**
+29. **Accessibility has not been verified with real assistive technology.**
     Keyboard and contrast verification was performed on macOS Chromium. No
     NVDA, JAWS or Narrator testing has been done, and Windows high-contrast
     mode and OS text scaling are unverified.

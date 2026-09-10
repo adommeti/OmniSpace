@@ -11,8 +11,10 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:tauri": "pnpm helper:sidecar && vite",
     "build": "tsc -b && vite build",
-    "build:tauri": "tsc -b && vite build --mode tauri",
+    "build:tauri": "pnpm helper:sidecar && tsc -b && vite build --mode tauri",
+    "helper:sidecar": "node scripts/build-helper-sidecar.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "lint": "eslint .",
