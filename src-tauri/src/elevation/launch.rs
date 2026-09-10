@@ -63,6 +63,10 @@ pub enum HelperPathRefusal {
     UnderLocalAppData,
     /// Has a `Downloads` component anywhere in it.
     UnderDownloads,
+    /// A component has the shape of a Windows 8.3 short name, so the name we
+    /// were given may not be the name the directory bans above compared
+    /// against.
+    ShortNameComponent,
     /// On a removable, optical or mapped volume.
     RemovableVolume,
 }
@@ -105,6 +109,10 @@ impl HelperPathRefusal {
             Self::UnderDownloads => {
                 "The helper is under a Downloads folder, which is the least trustworthy place a \
                  binary can be run from."
+            }
+            Self::ShortNameComponent => {
+                "The helper path contains an 8.3 short file name, which can stand for a \
+                 different, longer directory name than the one it displays."
             }
             Self::RemovableVolume => {
                 "The helper is on a removable or mapped volume, whose contents can change between \
@@ -199,6 +207,32 @@ fn component_is_malformed(component: &str) -> bool {
     RESERVED_DOS_NAMES.contains(&stem)
 }
 
+/// Whether `component` has the shape of a Windows 8.3 "short" file name: a
+/// stem of up to 8 characters ending in `~` and one or more digits, optionally
+/// followed by an extension (`DOWNLO~1`, `PROGRA~1.EXE`).
+///
+/// `std::env::current_exe` wraps `GetModuleFileNameW`, which hands back the
+/// path exactly as the process was launched rather than its canonical long
+/// form. A launch via an old shortcut, a scheduled task, or a script can
+/// therefore produce a component like `downlo~1` for a real `Downloads`
+/// directory, and that string never equals the literal `downloads` the check
+/// above compares against — the location bans go dark without ever failing
+/// loudly. Refusing the shape outright is the fail-safe direction: a genuine
+/// directory that happens to be named `REPORT~1` gets refused too, which is a
+/// far cheaper mistake than a Downloads folder sailing through under a name
+/// that never matches.
+fn component_has_short_name_shape(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    if stem.is_empty() || stem.len() > 8 {
+        return false;
+    }
+    let Some(tilde) = stem.find('~') else {
+        return false;
+    };
+    let digits = &stem[tilde + 1..];
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 // ---------------------------------------------------------------------------
 // The policy
 // ---------------------------------------------------------------------------
@@ -272,6 +306,12 @@ pub fn check_helper_path(
     // absolute path, and the env-var form would miss it.
     if parts.iter().any(|c| c == "downloads") {
         return Err(HelperPathRefusal::UnderDownloads);
+    }
+    // The backstop for all three location bans above: an 8.3 short name
+    // component means the string we were handed may not be the string those
+    // literal comparisons needed to see. See `component_has_short_name_shape`.
+    if parts.iter().any(|c| component_has_short_name_shape(c)) {
+        return Err(HelperPathRefusal::ShortNameComponent);
     }
 
     // Sibling, not descendant: `app\bin\helper.exe` is refused too. A
@@ -445,6 +485,7 @@ pub mod windows {
 
     use windows::core::{HRESULT, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Storage::FileSystem::GetLongPathNameW;
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, TerminateProcess, WaitForSingleObject, INFINITE,
     };
@@ -454,6 +495,50 @@ pub mod windows {
 
     fn wide(value: &str) -> Vec<u16> {
         OsStr::new(value).encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Longest path this call will accept back from Windows. Generous rather
+    /// than exact: the point is to never truncate a real answer, not to size
+    /// the buffer tightly.
+    const LONG_PATH_BUFFER_LEN: usize = 32_768;
+
+    /// Resolve `path` to its long form (`BOB~1` back to `Bob Smith`).
+    ///
+    /// `std::env::current_exe` wraps `GetModuleFileNameW`, which returns the
+    /// path exactly as the process was launched rather than its canonical
+    /// form — a shortcut, a scheduled task, or an old script can hand this
+    /// build an 8.3 short name. [`check_helper_path`]'s own short-name refusal
+    /// is the backstop for when this call is skipped or its result discarded;
+    /// it is not a substitute for calling this first, because that backstop
+    /// cannot tell a short-named `Downloads` folder from a directory that is
+    /// legitimately named `REPORT~1` — normalising first is what lets a real
+    /// launch still succeed.
+    ///
+    /// Failure is returned rather than papered over: proceeding with the
+    /// unnormalised string would reopen exactly the hole this exists to close.
+    pub fn to_long_path_name(path: &str) -> Result<String, String> {
+        let wide_path = wide(path);
+        let mut buffer = vec![0u16; LONG_PATH_BUFFER_LEN];
+        // SAFETY: `wide_path` is NUL-terminated and outlives the call; `buffer`
+        // is a live, uniquely-owned slice, and its length is what is passed as
+        // the buffer size.
+        let len = unsafe { GetLongPathNameW(PCWSTR(wide_path.as_ptr()), Some(&mut buffer)) };
+        if len == 0 {
+            return Err(format!(
+                "The helper path could not be resolved to its long form: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let len = len as usize;
+        if len >= buffer.len() {
+            // The buffer above is sized for any path this build supports; a
+            // real answer that does not fit it is refused, not retried with a
+            // bigger one.
+            return Err(
+                "The helper path's long form is longer than this build supports.".to_string(),
+            );
+        }
+        Ok(String::from_utf16_lossy(&buffer[..len]))
     }
 
     /// This process's id and creation time, to be passed to the helper so it
@@ -685,6 +770,67 @@ mod tests {
         );
     }
 
+    /// The bypass this module exists to close: `GetModuleFileNameW` (what
+    /// `std::env::current_exe` wraps) returns the path exactly as launched, so
+    /// a shortcut or scheduled task naming an 8.3 short form hands the checks
+    /// above a `downlo~1` that never equals their literal `downloads`. Both
+    /// Both `app_dir` and `helper_path` carry the short form here, as they
+    /// would from a real launch: that is what makes this a bypass of the
+    /// `Downloads` ban specifically, rather than a path that would be caught
+    /// anyway by `NotSiblingOfApp`.
+    #[test]
+    fn a_short_name_downloads_component_is_still_downloads() {
+        let app_dir = "C:\\Users\\bob\\DOWNLO~1\\OmniSpace";
+        let helper = "C:\\Users\\bob\\DOWNLO~1\\OmniSpace\\omnispace-helper.exe";
+        assert_eq!(
+            check_helper_path(app_dir, helper, &policy()),
+            Err(HelperPathRefusal::ShortNameComponent)
+        );
+    }
+
+    /// Refusing the shape catches a legitimately named directory too. That is
+    /// accepted as the cheaper mistake: see `component_has_short_name_shape`.
+    #[test]
+    fn a_component_shaped_like_a_short_name_is_refused_even_when_it_is_the_real_name() {
+        assert_eq!(
+            refusal("C:\\Program Files\\OmniSpace\\REPORT~1\\omnispace-helper.exe"),
+            HelperPathRefusal::ShortNameComponent
+        );
+    }
+
+    /// The extension is not part of the shape being matched: a component can
+    /// carry one, or not, without changing the answer.
+    #[test]
+    fn a_short_name_shape_is_recognised_with_or_without_an_extension() {
+        for path in [
+            "C:\\Program Files\\OmniSpace\\PROGRA~1\\omnispace-helper.exe",
+            "C:\\Program Files\\OmniSpace\\PROGRA~1.EXE\\omnispace-helper.exe",
+        ] {
+            assert_eq!(
+                refusal(path),
+                HelperPathRefusal::ShortNameComponent,
+                "{path}"
+            );
+        }
+    }
+
+    /// A tilde alone does not make a short name: there must be at least one
+    /// digit after it, and nothing but digits.
+    #[test]
+    fn a_tilde_without_trailing_digits_is_not_a_short_name() {
+        assert_eq!(check_helper_path(APP_DIR, HELPER, &policy()), Ok(()));
+        for path in [
+            "C:\\Program Files\\OmniSpace\\Vendor~Notes\\omnispace-helper.exe",
+            "C:\\Program Files\\OmniSpace\\Trailing~\\omnispace-helper.exe",
+        ] {
+            assert_eq!(
+                check_helper_path(APP_DIR, path, &policy()),
+                Err(HelperPathRefusal::NotSiblingOfApp),
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn network_paths_are_refused_in_both_separator_styles() {
         for path in [
@@ -773,6 +919,7 @@ mod tests {
             HelperPathRefusal::UnderTemp,
             HelperPathRefusal::UnderLocalAppData,
             HelperPathRefusal::UnderDownloads,
+            HelperPathRefusal::ShortNameComponent,
             HelperPathRefusal::RemovableVolume,
         ] {
             let reason = refusal.reason();

@@ -378,7 +378,7 @@ mod windows_client {
     use super::super::graft::{failure_for_exit_code, map_client_error};
     use super::super::launch::{
         check_helper_path, helper_command_line, helper_path_beside, new_pipe_name, parent_dir,
-        windows::{caller_identity, launch_elevated, ElevatedProcess},
+        windows::{caller_identity, launch_elevated, to_long_path_name, ElevatedProcess},
         LaunchPolicy,
     };
     use super::{session_failed, ElevationClient, ElevationOutcome, ElevationSession};
@@ -398,6 +398,14 @@ mod windows_client {
                 .map_err(|e| format!("The running application path is unknown: {e}"))?
                 .to_string_lossy()
                 .into_owned();
+            // `current_exe` can hand back an 8.3 short name (see
+            // `to_long_path_name`), and `check_helper_path`'s own refusal of
+            // that shape is a backstop, not a normaliser — it cannot tell a
+            // short-named `Downloads` from a directory that is really named
+            // `REPORT~1`. Normalising here, before either derived path is
+            // built, is what lets a real launch from a short-named path still
+            // work instead of tripping that backstop.
+            let exe = to_long_path_name(&exe)?;
             let app_dir = parent_dir(&exe)
                 .ok_or_else(|| "The running application has no parent directory.".to_string())?
                 .to_string();
