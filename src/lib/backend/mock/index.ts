@@ -64,9 +64,11 @@ export interface MockBackendOptions {
   /**
    * How the simulated Windows prompt — and the session that follows it — is
    * answered. `"declined"` is a normal outcome; `"helperMismatch"` models a
-   * helper that does not match this build (issue #27 acceptance criterion 4).
+   * helper that does not match this build (issue #27 acceptance criterion 4);
+   * `"rootNotInScan"` models the graft finding no row for the root once it
+   * opens the scan database.
    */
-  elevationOutcome?: "accepted" | "declined" | "helperMismatch";
+  elevationOutcome?: "accepted" | "declined" | "helperMismatch" | "rootNotInScan";
   /** Simulate a code-signed helper. Defaults to false, matching every real build today. */
   elevationSigned?: boolean;
   /**
@@ -229,6 +231,15 @@ function elevationError(error: unknown): AppError {
     ELEVATION_HELPER_MISMATCH: {
       category: "internal",
       message: "The privileged helper does not match this build.",
+    },
+    // The graft's own root, resolved once it opens the scan database — not
+    // the unelevated scan lookup ELEVATION_SCAN_NOT_FOUND already covers.
+    // Reached after the (simulated) UAC prompt, mirroring
+    // elevation::index::root_not_in_scan; the mock's `rootNotInScan` outcome
+    // models it.
+    ELEVATION_ROOT_NOT_IN_SCAN: {
+      category: "validation",
+      message: "This folder is not part of the scan the elevation was requested for.",
     },
     SCAN_DB_NOT_FOUND: { category: "database", message: "The scan database does not exist" },
   };
