@@ -151,7 +151,21 @@ PIPE_REJECT_REMOTE_CLIENTS` and `nMaxInstances = 1`. The name carries 128 bits
    `GetNamedPipeClientSessionId`; then user-SID equality by
    `ImpersonateNamedPipeClient` → `OpenThreadToken` → `GetTokenInformation`,
    with `RevertToSelf` in a `Drop` guard so it cannot be skipped on an error
-   path; then the peer image path via `QueryFullProcessImageNameW`. The app
+   path. ~~then the peer image path via `QueryFullProcessImageNameW`.~~ That
+   fifth step was never built: `Server::authenticate`
+   (`src-tauri/helper/src/pipe.rs`) returns `Ok(())` as soon as the user-SID
+   check above passes, and the four checks in this paragraph are the whole of
+   authentication as it exists today. The struck clause is left visible
+   rather than deleted because a reader who remembers "and the image path"
+   should be able to land here and see that this ADR described a step before
+   it was written, not after. Capturing the image path is real work, not a
+   check this design lacks by oversight: it buys nothing on its own, since
+   the PID plus creation-time check above already pins the process instance
+   uniquely, and a captured value with no consumer is dead code. It becomes
+   necessary as part of issue #26's prerequisite 3 (Authenticode signer
+   pinning, which needs a resolved image path before it can verify a
+   signature) and prerequisite 4 (the audit record), and belongs there, with
+   its consumer, rather than here as something already shipped. The app
    checks the helper by asserting `GetNamedPipeServerProcessId` equals
    `GetProcessId(hProcess)` from its own `ShellExecuteEx` call, which is what
    closes the residual squat window.

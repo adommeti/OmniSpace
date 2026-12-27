@@ -188,4 +188,24 @@ describe("elevation mock parity with the Rust elevation service", () => {
     });
     backend.dispose();
   });
+
+  // Rust twin: elevation::index::tests::opening_an_unknown_root_is_refused,
+  // reached in the service via ElevationIndex::open once the graft attaches
+  // (elevation::index::root_not_in_scan / elevation::graft::ELEVATION_ROOT_NOT_IN_SCAN).
+  it("ends a task failed with the Rust root-not-in-scan code and message", async () => {
+    const backend = mock({ elevationOutcome: "rootNotInScan" });
+    const started = await backend.startElevatedScan({ scanId: SCAN, root: ROOT });
+    expect(started.state).toBe("running");
+    backend.tick(3);
+    // As above: read the settled task back through a no-op cancel of an
+    // already-terminal task, rather than relying on `start`'s return value.
+    const settled = await backend.cancelElevatedTask({ taskId: started.taskId });
+    expect(settled.state).toBe("failed");
+    expect(settled.failure).toMatchObject({
+      code: "ELEVATION_ROOT_NOT_IN_SCAN",
+      category: "validation",
+      message: "This folder is not part of the scan the elevation was requested for.",
+    });
+    backend.dispose();
+  });
 });
