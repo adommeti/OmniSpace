@@ -28,9 +28,12 @@ export interface MockElevationOptions {
    * answered. `helperMismatch` models a helper that does not match this
    * build (issue #27 acceptance criterion 4): the task reaches `failed`
    * carrying `ELEVATION_HELPER_MISMATCH`, exercisable on a Mac even though a
-   * real mismatch only happens on Windows.
+   * real mismatch only happens on Windows. `rootNotInScan` models the graft
+   * finding no row for the root once it opens the scan database — the task
+   * reaches `failed` carrying `ELEVATION_ROOT_NOT_IN_SCAN`
+   * (elevation::index::root_not_in_scan).
    */
-  outcome?: "accepted" | "declined" | "helperMismatch";
+  outcome?: "accepted" | "declined" | "helperMismatch" | "rootNotInScan";
   /** Whether the simulated helper is code-signed. False everywhere today (ADR-015 decision 5). */
   signed?: boolean;
 }
@@ -47,6 +50,15 @@ const HELPER_MISMATCH_FAILURE: AppError = {
   code: "ELEVATION_HELPER_MISMATCH",
   category: "internal",
   message: "The privileged helper does not match this build.",
+  retryable: false,
+};
+
+// Verbatim copy of the AppError elevation::index::root_not_in_scan produces
+// when ElevationIndex::open finds no row for the root in this scan.
+const ROOT_NOT_IN_SCAN_FAILURE: AppError = {
+  code: "ELEVATION_ROOT_NOT_IN_SCAN",
+  category: "validation",
+  message: "This folder is not part of the scan the elevation was requested for.",
   retryable: false,
 };
 
@@ -186,17 +198,22 @@ export class MockElevationEngine {
       }
       const entriesSeen = task.entriesSeen + ENTRIES_PER_TICK;
       if (left <= 1) {
-        // A helper that does not match this build still enumerates whatever
-        // it enumerated before the mismatch ended the session — entriesSeen
-        // is not reset to zero, exactly as `ElevationTask::record_entries`
-        // preserves it ahead of `failed` in the Rust service.
-        const mismatch = this.options.outcome === "helperMismatch";
+        // Either failure mode still enumerates whatever it enumerated before
+        // the session ended — entriesSeen is not reset to zero, exactly as
+        // `ElevationTask::record_entries` preserves it ahead of `failed` in
+        // the Rust service.
+        const failure =
+          this.options.outcome === "helperMismatch"
+            ? HELPER_MISMATCH_FAILURE
+            : this.options.outcome === "rootNotInScan"
+              ? ROOT_NOT_IN_SCAN_FAILURE
+              : null;
         const done: ElevationTask = {
           ...task,
-          state: mismatch ? "failed" : "completed",
+          state: failure ? "failed" : "completed",
           entriesSeen,
           completedAt: this.now().getTime(),
-          failure: mismatch ? { ...HELPER_MISMATCH_FAILURE } : null,
+          failure: failure ? { ...failure } : null,
         };
         this.remaining.delete(taskId);
         this.tasks.set(taskId, done);
